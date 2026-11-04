@@ -47,6 +47,9 @@ secrets.yaml
 # Claude Code
 .claude/
 
+# graphify knowledge-graph output
+graphify-out/
+
 # Markdown files (except README.md) — mirrors the assay convention
 *.md
 !README.md
