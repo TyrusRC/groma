@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/TyrusRC/groma/internal/audit"
 	"github.com/TyrusRC/groma/internal/checks"
@@ -15,6 +16,10 @@ import (
 	"github.com/TyrusRC/groma/internal/discovery"
 	"github.com/TyrusRC/groma/internal/nvd"
 )
+
+// hygieneTimeout bounds each TLS/SSH inspection handshake. Short on
+// purpose: these are extra per-port probes, not the main scan budget.
+const hygieneTimeout = 4 * time.Second
 
 // analyzeHost runs the post-discovery pipeline for one host: legacy
 // protocol checks, YAML CVE matching, optional NVD lookup, default-
@@ -58,7 +63,86 @@ func analyzeHost(ctx context.Context, host string, hd *hostDiscovery, checkList 
 		}
 	}
 
+	if scanTLSCheck || scanSSHAlgos {
+		findings = append(findings, checkHygiene(scanCtx, host, hd)...)
+	}
+
 	return findings
+}
+
+// weaknessMeta maps a discovery.Weakness Code to the finding metadata the
+// probe layer deliberately doesn't carry (severity, title, CWE,
+// remediation), keeping that policy here in the scan layer.
+var weaknessMeta = map[string]struct {
+	Sev         core.Severity
+	Title       string
+	CWE         string
+	Remediation string
+}{
+	"tls-cert-expired":       {core.SeverityMedium, "Expired TLS certificate", "CWE-298", "Reissue the certificate and automate renewal before expiry."},
+	"tls-cert-not-yet-valid": {core.SeverityLow, "TLS certificate not yet valid", "CWE-298", "Check the certificate's validity window and the host clock."},
+	"tls-cert-self-signed":   {core.SeverityLow, "Self-signed TLS certificate", "CWE-295", "Replace with a certificate from a trusted CA, or add it to the trust store if the self-signing is intentional."},
+	"tls-weak-protocol":      {core.SeverityMedium, "Deprecated TLS protocol supported", "CWE-326", "Disable TLS 1.0 and 1.1; require TLS 1.2 or newer."},
+	"ssh-weak-kex":           {core.SeverityMedium, "Weak SSH key exchange offered", "CWE-326", "Disable SHA-1 and 1024-bit-group key exchanges; prefer curve25519-sha256."},
+	"ssh-weak-cipher":        {core.SeverityMedium, "Weak SSH cipher offered", "CWE-327", "Disable arcfour, CBC-mode and 3DES ciphers; prefer AES-GCM or chacha20-poly1305."},
+	"ssh-weak-mac":           {core.SeverityLow, "Weak SSH MAC offered", "CWE-328", "Disable MD5-based and 96-bit MACs; prefer the hmac-sha2-*-etm algorithms."},
+}
+
+// checkHygiene runs the actively-proven TLS and SSH configuration probes
+// over a host's open TCP ports and turns each observed weakness into a
+// finding. Every weakness here is something the server actually did (an
+// expired cert it served, a deprecated protocol it negotiated, a weak
+// algorithm it offered) — never version-inferred — so none carries
+// false-positive risk.
+func checkHygiene(ctx context.Context, host string, hd *hostDiscovery) core.Findings {
+	svcByPort := make(map[int]string, len(hd.svcCandidates))
+	for _, c := range hd.svcCandidates {
+		if c.Protocol == "tcp" {
+			svcByPort[c.Port] = c.Service
+		}
+	}
+
+	var out core.Findings
+	for _, r := range hd.portResults {
+		if !r.Open {
+			continue
+		}
+		if scanTLSCheck {
+			for _, w := range discovery.InspectTLS(ctx, host, r.Port, hygieneTimeout) {
+				out = append(out, weaknessFinding(host, svcByPort[r.Port], w))
+			}
+		}
+		if scanSSHAlgos && looksSSH(r.Port, svcByPort[r.Port], r.Banner) {
+			for _, w := range discovery.InspectSSH(ctx, host, r.Port, hygieneTimeout) {
+				out = append(out, weaknessFinding(host, "ssh", w))
+			}
+		}
+	}
+	return out
+}
+
+// looksSSH decides whether a port is worth an SSH-transport probe: the
+// default port, a banner that opens with the SSH identification string, or
+// a service the fingerprinter already called ssh. (InspectSSH is itself
+// silent on a non-SSH port, so this just avoids a wasted connection.)
+func looksSSH(port int, service, banner string) bool {
+	return port == 22 ||
+		strings.Contains(strings.ToLower(service), "ssh") ||
+		strings.HasPrefix(banner, "SSH-")
+}
+
+func weaknessFinding(host, service string, w discovery.Weakness) *core.Finding {
+	m := weaknessMeta[w.Code]
+	f := core.NewFinding(w.Code, m.Sev)
+	f.Tool = "groma"
+	f.Host, f.Port, f.Protocol, f.Service = host, w.Port, "tcp", service
+	f.Title = m.Title
+	f.Evidence = w.Detail
+	if m.CWE != "" {
+		f.CWE = []string{m.CWE}
+	}
+	f.Remediation = m.Remediation
+	return f
 }
 
 // runCompliance opens its own SSH connection (sharing the same

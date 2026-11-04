@@ -20,12 +20,12 @@ import (
 )
 
 var (
-	scanPorts       string
-	scanFast        bool
-	scanChecksDir   string
-	scanFormat      string
-	scanFailOn         string
-	scanFailOnUnproven bool
+	scanPorts           string
+	scanFast            bool
+	scanChecksDir       string
+	scanFormat          string
+	scanFailOn          string
+	scanFailOnUnproven  bool
 	scanScanType        string
 	scanPing            bool
 	scanUDP             bool
@@ -34,8 +34,8 @@ var (
 	scanHostConcurrency int
 	scanTargetFile      string
 	scanRate            int
-	scanHaruspexURL string
-	scanNoTriage    bool
+	scanHaruspexURL     string
+	scanNoTriage        bool
 
 	scanSSHAudit           bool
 	scanSSHPort            int
@@ -43,6 +43,9 @@ var (
 	scanSSHInsecureHostKey bool
 
 	scanCheckDefaultCreds bool
+
+	scanTLSCheck bool
+	scanSSHAlgos bool
 
 	scanCompliancePath string
 
@@ -80,6 +83,8 @@ func init() {
 	scanCmd.Flags().StringVar(&scanSSHKnownHosts, "ssh-known-hosts", "", "known_hosts path for --ssh-audit host key verification (default: ~/.ssh/known_hosts)")
 	scanCmd.Flags().BoolVar(&scanSSHInsecureHostKey, "ssh-insecure-host-key", false, "skip SSH host key verification for --ssh-audit (opt-in, lab/first-connect targets only — vulnerable to MITM)")
 	scanCmd.Flags().BoolVar(&scanCheckDefaultCreds, "check-default-creds", true, "bounded default-credential check for discovered services (on by default; --check-default-creds=false to skip); well-known vendor defaults only, stops on first hit, never sprays")
+	scanCmd.Flags().BoolVar(&scanTLSCheck, "tls-check", true, "inspect TLS ports for expired/self-signed certificates and deprecated protocols (TLS 1.0/1.1); on by default, actively-proven findings only")
+	scanCmd.Flags().BoolVar(&scanSSHAlgos, "ssh-algos", true, "inspect SSH servers for deprecated key-exchange/cipher/MAC algorithms via a pre-auth KEXINIT read; on by default")
 	scanCmd.Flags().StringVar(&scanCompliancePath, "compliance", "", "path to a Tenable .audit CIS/DISA-STIG compliance policy to run over SSH (needs the same GROMA_SSH_* credentials as --ssh-audit; CMD_EXEC and FILE_CHECK only — see internal/compliance)")
 	scanCmd.Flags().BoolVar(&scanNVD, "nvd", true, "query the NIST NVD API for CVEs matching discovered service CPEs (on by default, fail-open and cached; --nvd=false to skip for a fully offline scan; set GROMA_NVD_API_KEY for higher rate limits)")
 	scanCmd.Flags().StringVar(&scanNVDKey, "nvd-api-key", "", "NVD API key for higher rate limits (50 req/30s vs 5); also reads GROMA_NVD_API_KEY env var")
@@ -93,6 +98,7 @@ func init() {
 	// from the default help so a new user never has to read them.
 	for _, hidden := range []string{
 		"scan-type", "udp", "nvd", "check-default-creds",
+		"tls-check", "ssh-algos",
 		"ssh-audit", "ssh-port", "ssh-known-hosts", "ssh-insecure-host-key",
 		"checks", "concurrency", "host-concurrency", "rate", "timeout",
 		"nvd-api-key", "nvd-cache", "haruspex-url", "no-triage",
