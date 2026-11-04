@@ -221,8 +221,11 @@ func hostKeyCallback(opts Options) (ssh.HostKeyCallback, error) {
 
 // queryPackages runs ONE fixed, non-interpolated command per package
 // manager probe — never a string built from caller input, so there is no
-// command-injection surface. dpkg is tried first (Debian/Ubuntu), then
-// rpm (RHEL/CentOS/Fedora/SUSE).
+// command-injection surface. Probed in order: dpkg (Debian/Ubuntu), rpm
+// (RHEL/CentOS/Fedora/SUSE — SUSE is rpm-based, so zypper needs no
+// separate probe), apk (Alpine), pacman (Arch). The first probe that
+// returns output wins; a manager absent on the host exits non-zero and is
+// skipped.
 func queryPackages(client *ssh.Client) (map[string]string, string, error) {
 	if out, err := runCommand(client, `dpkg-query -W -f='${Package}\t${Version}\n' 2>/dev/null`); err == nil && strings.TrimSpace(out) != "" {
 		return parsePackageList(out), "dpkg", nil
@@ -230,7 +233,13 @@ func queryPackages(client *ssh.Client) (map[string]string, string, error) {
 	if out, err := runCommand(client, `rpm -qa --qf '%{NAME}\t%{VERSION}-%{RELEASE}\n' 2>/dev/null`); err == nil && strings.TrimSpace(out) != "" {
 		return parsePackageList(out), "rpm", nil
 	}
-	return nil, "", fmt.Errorf("no supported package manager found (tried dpkg-query, rpm)")
+	if out, err := runCommand(client, `apk info -v 2>/dev/null`); err == nil && strings.TrimSpace(out) != "" {
+		return parseApkList(out), "apk", nil
+	}
+	if out, err := runCommand(client, `pacman -Q 2>/dev/null`); err == nil && strings.TrimSpace(out) != "" {
+		return parsePacmanList(out), "pacman", nil
+	}
+	return nil, "", fmt.Errorf("no supported package manager found (tried dpkg-query, rpm, apk, pacman)")
 }
 
 func runCommand(client *ssh.Client, cmd string) (string, error) {
@@ -255,6 +264,57 @@ func parsePackageList(raw string) map[string]string {
 		}
 		name, version, ok := strings.Cut(line, "\t")
 		if !ok || name == "" || version == "" {
+			continue
+		}
+		pkgs[name] = version
+	}
+	return pkgs
+}
+
+// parseApkList parses `apk info -v` output, one package per line in
+// "<name>-<version>-r<rel>" form (e.g. "openssl-3.1.4-r5",
+// "py3-foo-1.2-r0"). A package name may itself contain dashes, but apk
+// always appends a "-r<rel>" build suffix and the upstream version never
+// contains a dash, so the last two dash-separated fields are always the
+// version and release — everything before them is the name. Lines that
+// don't fit that shape are skipped.
+func parseApkList(raw string) map[string]string {
+	pkgs := make(map[string]string)
+	sc := bufio.NewScanner(strings.NewReader(raw))
+	for sc.Scan() {
+		// apk info -v prints only the package token, but guard against any
+		// trailing field by taking the first whitespace-delimited token.
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		line = strings.Fields(line)[0]
+		parts := strings.Split(line, "-")
+		if len(parts) < 3 {
+			continue
+		}
+		name := strings.Join(parts[:len(parts)-2], "-")
+		version := parts[len(parts)-2] + "-" + parts[len(parts)-1]
+		if name == "" || version == "" {
+			continue
+		}
+		pkgs[name] = version
+	}
+	return pkgs
+}
+
+// parsePacmanList parses `pacman -Q` output, one "<name> <version>" pair
+// per line (e.g. "openssl 3.1.4-1"). Malformed lines are skipped.
+func parsePacmanList(raw string) map[string]string {
+	pkgs := make(map[string]string)
+	sc := bufio.NewScanner(strings.NewReader(raw))
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 2 {
+			continue
+		}
+		name, version := fields[0], fields[1]
+		if name == "" || version == "" {
 			continue
 		}
 		pkgs[name] = version

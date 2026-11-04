@@ -20,6 +20,43 @@ func TestParsePackageList(t *testing.T) {
 	}
 }
 
+func TestParseApkList(t *testing.T) {
+	// apk info -v: "<name>-<version>-r<rel>", names may contain dashes, and
+	// a name may even start with a digit (7zip). The last two dash fields
+	// are always version and release.
+	raw := "openssl-3.1.4-r5\npy3-requests-2.31.0-r1\n7zip-23.01-r0\n\nmalformed\n"
+	pkgs := parseApkList(raw)
+
+	if len(pkgs) != 3 {
+		t.Fatalf("expected 3 packages (blank/short lines skipped), got %d: %+v", len(pkgs), pkgs)
+	}
+	for name, want := range map[string]string{
+		"openssl":      "3.1.4-r5",
+		"py3-requests": "2.31.0-r1",
+		"7zip":         "23.01-r0",
+	} {
+		if pkgs[name] != want {
+			t.Errorf("apk %s: expected %q, got %q", name, want, pkgs[name])
+		}
+	}
+}
+
+func TestParsePacmanList(t *testing.T) {
+	// pacman -Q: "<name> <version>", version carries the pkgrel after a dash.
+	raw := "openssl 3.1.4-1\nopenssh 9.5p1-1\n\nmalformed_no_version\n"
+	pkgs := parsePacmanList(raw)
+
+	if len(pkgs) != 2 {
+		t.Fatalf("expected 2 packages (blank/short lines skipped), got %d: %+v", len(pkgs), pkgs)
+	}
+	if pkgs["openssl"] != "3.1.4-1" {
+		t.Errorf("expected openssl=3.1.4-1, got %q", pkgs["openssl"])
+	}
+	if pkgs["openssh"] != "9.5p1-1" {
+		t.Errorf("expected openssh=9.5p1-1, got %q", pkgs["openssh"])
+	}
+}
+
 func TestAuthMethodsEmptyWithoutCredsOrAgent(t *testing.T) {
 	t.Setenv("SSH_AUTH_SOCK", "")
 	methods, err := authMethods(Credentials{})
