@@ -17,6 +17,7 @@ Network vulnerability scanner. Discovers open ports, fingerprints services, chec
 - **Compliance** — Tenable `.audit` CIS/DISA-STIG policies over SSH.
 - **Triage** — optional [Haruspex](https://github.com/TyrusRC/haruspex) confidence scoring, fail-open.
 - **Output** — text (grouped by host, worst-first, color in a terminal), JSON, SARIF 2.1.0, CSV (formula-injection safe) and a self-contained HTML page.
+- **Resume** — `--resume scan.ckpt` records each finished host as it completes; re-running the same command skips them, so an interrupted subnet scan continues instead of restarting. Hosts whose sweep was incomplete are re-scanned, and a checkpoint made with different scan options is ignored.
 - **Diff** — `groma diff old.json new.json` lists what is new, resolved, or changed in severity between two scans; `--fail-on-new <sev>` gates CI on regressions only.
 
 ## Install
@@ -75,6 +76,7 @@ The common ones — most scans need none of them:
 --ports <spec>          port list/range (nmap format, default 1-65535)
 --fast                  top-N ports only
 --ping                  skip targets that don't answer a quick TCP probe (sparse subnets)
+--resume <file>         checkpoint file: skip hosts already finished in a previous run
 --target-file <file>    read targets (one host/CIDR/range per line; '-' = stdin)
 --compliance <file>     run a Tenable .audit CIS/DISA-STIG policy over SSH
 --fail-on <sev>         exit 2 on a confirmed finding at/above severity (low|medium|high|critical)

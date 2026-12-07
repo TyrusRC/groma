@@ -47,6 +47,9 @@ type hostDiscovery struct {
 	portResults   []discovery.PortResult
 	observations  []checks.Observation
 	svcCandidates []svcCandidate
+	// incomplete marks a host whose port sweep did not finish; it is never
+	// checkpointed, so --resume scans it again.
+	incomplete bool
 }
 
 // scanTargets runs the whole pipeline over every host and returns all
@@ -90,7 +93,39 @@ func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check,
 	if verbose {
 		fmt.Fprintln(os.Stderr, "groma: native TCP-connect scanner")
 	}
-	discovered, incomplete = discoverNative(ctx, hosts)
+	// --resume: hosts already finished in a previous (interrupted) run are
+	// restored from the checkpoint instead of being scanned again.
+	var cp *checkpoint
+	resumed := map[string]*hostRecord{}
+	toScan := hosts
+	if scanResume != "" {
+		var err error
+		cp, err = openCheckpoint(scanResume)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "groma: %v\n", err)
+			return nil, true
+		}
+		defer cp.close()
+		toScan = toScan[:0:0]
+		for _, h := range hosts {
+			if rec, ok := cp.done[h]; ok {
+				resumed[h] = rec
+			} else {
+				toScan = append(toScan, h)
+			}
+		}
+		if len(resumed) > 0 {
+			fmt.Fprintf(os.Stderr, "groma: --resume: %d host(s) restored from %s, %d to scan\n", len(resumed), scanResume, len(toScan))
+		}
+	}
+	if len(toScan) > 0 {
+		discovered, incomplete = discoverNative(ctx, toScan)
+	} else {
+		discovered = map[string]*hostDiscovery{}
+	}
+	for h, rec := range resumed {
+		discovered[h] = &hostDiscovery{observations: rec.Observations, portResults: rec.PortResults}
+	}
 
 	// Phase 2: analysis, bounded across hosts. Results land in a slice
 	// indexed by host order so output is deterministic.
@@ -103,12 +138,19 @@ func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check,
 		if hd == nil {
 			continue
 		}
+		if rec, ok := resumed[host]; ok {
+			perHost[i] = rec.Findings
+			continue
+		}
 		wg.Add(1)
 		pool <- struct{}{}
 		go func(i int, host string, hd *hostDiscovery) {
 			defer wg.Done()
 			defer func() { <-pool }()
 			perHost[i] = analyzeHost(ctx, host, hd, checkList, compliancePolicy)
+			if cp != nil && !hd.incomplete {
+				cp.add(host, perHost[i], hd)
+			}
 			if n := atomic.AddInt64(&done, 1); len(hosts) > 1 {
 				fmt.Fprintf(os.Stderr, "groma: analyzed %d/%d host(s)\r", n, len(hosts))
 			}
@@ -301,14 +343,17 @@ func discoverNative(ctx context.Context, hosts []string) (map[string]*hostDiscov
 				Limiter:     limiter, // shared global rate cap (nil = unlimited)
 			}
 			results, err := sc.Scan(scanCtx, host, ports)
+			hostIncomplete := false
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "groma: %s: %v\n", host, err)
-				mu.Lock()
-				incomplete = true
-				mu.Unlock()
+				hostIncomplete = true
 			}
 			hd := &hostDiscovery{portResults: results}
 			if warnIfNoResponse(host, results) {
+				hostIncomplete = true
+			}
+			hd.incomplete = hostIncomplete
+			if hostIncomplete {
 				mu.Lock()
 				incomplete = true
 				mu.Unlock()

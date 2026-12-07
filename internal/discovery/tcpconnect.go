@@ -43,7 +43,7 @@ type PortResult struct {
 	// Err is set (with Checked=false) when the dial failed for a reason that
 	// says nothing about the port — DNS failure, unreachable network,
 	// exhausted file descriptors or local ports. Status is unknown.
-	Err    error
+	Err    error  `json:"-"`
 	Banner string // first printable line a service sent unprompted, if any
 	Raw    []byte // the first bytes it sent, for binary greetings (MySQL) // first line a service sent unprompted, if any (trimmed)
 }
