@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/TyrusRC/groma/internal/core"
@@ -33,7 +34,14 @@ type PortResult struct {
 	Port    int
 	Open    bool
 	Checked bool
-	Banner  string // first line a service sent unprompted, if any (trimmed)
+	// Filtered is true when every dial attempt timed out: the port is
+	// dropped/filtered rather than refused. Open=false, Checked=true.
+	Filtered bool
+	// Err is set (with Checked=false) when the dial failed for a reason that
+	// says nothing about the port — DNS failure, unreachable network,
+	// exhausted file descriptors or local ports. Status is unknown.
+	Err    error
+	Banner string // first line a service sent unprompted, if any (trimmed)
 }
 
 // ToFinding renders an open port as an informational core.Finding — a
@@ -164,10 +172,18 @@ func (s *Scanner) Scan(ctx context.Context, host string, ports []int) ([]PortRes
 	wg.Wait()
 
 	unchecked := 0
+	var firstErr error
 	for _, r := range results {
 		if !r.Checked {
 			unchecked++
+			if firstErr == nil && r.Err != nil {
+				firstErr = r.Err
+			}
 		}
+	}
+	if firstErr != nil {
+		return results, fmt.Errorf("scan incomplete: %d of %d port(s) could not be probed (status unknown, not confirmed closed); first error: %w",
+			unchecked, len(results), firstErr)
 	}
 	if unchecked > 0 {
 		return results, fmt.Errorf("scan incomplete: %d of %d port(s) were never reached before the context ended (status unknown, not confirmed closed)",
@@ -206,11 +222,24 @@ func (s *Scanner) scanOne(ctx context.Context, host string, port int) PortResult
 		if errors.As(err, &netErr) && netErr.Timeout() {
 			continue
 		}
-		return PortResult{Port: port, Open: false, Checked: true}
+		if isDefinitiveClose(err) {
+			return PortResult{Port: port, Open: false, Checked: true}
+		}
+		// Anything else (DNS failure, network/host unreachable, EMFILE,
+		// EADDRNOTAVAIL) is a local or path problem, not an answer from the
+		// port. Reporting it as "closed" turned a typo'd hostname into a
+		// sub-second "no findings" scan, so mark it unknown instead.
+		return PortResult{Port: port, Open: false, Checked: false, Err: err}
 	}
 	// Every attempt timed out: the port is filtered/dropped. We did fully
 	// attempt it, so this is a confirmed negative, not "never reached".
-	return PortResult{Port: port, Open: false, Checked: true}
+	return PortResult{Port: port, Open: false, Checked: true, Filtered: true}
+}
+
+// isDefinitiveClose reports whether a dial error is the target itself
+// answering "closed" (RST on connect, or reset during the handshake).
+func isDefinitiveClose(err error) bool {
+	return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET)
 }
 
 func trimBanner(s string) string {

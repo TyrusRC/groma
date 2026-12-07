@@ -195,7 +195,7 @@ func runScan(cmd *cobra.Command, args []string) error {
 	// silently presenting "no open ports" for a scan that never finished is
 	// the one false negative a scanner must never hand the user unflagged.
 	if incomplete {
-		fmt.Fprintln(os.Stderr, "groma: WARNING: scan did not complete — results may be partial. A host exceeded the --timeout budget or the target rate-limited/dropped probes; treat an empty or small result as unverified. Re-run with a higher --timeout, fewer targets at once, or (as root) --scan-type syn.")
+		fmt.Fprintln(os.Stderr, "groma: WARNING: scan did not complete — results may be partial. A host exceeded the --timeout budget, did not resolve or answer, or the target rate-limited/dropped probes; treat an empty or small result as unverified. Re-run with a higher --timeout, fewer targets at once, or (as root) --scan-type syn.")
 	}
 
 	fail, count, err := evaluateGate(allFindings, scanFailOn, scanFailOnUnproven)

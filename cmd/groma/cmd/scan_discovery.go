@@ -445,6 +445,16 @@ func discoverNative(ctx context.Context, hosts []string) (map[string]*hostDiscov
 			scanCtx, cancel := context.WithTimeout(ctx, scanTimeout)
 			defer cancel()
 
+			// Resolve once up front: a name that does not resolve is a
+			// target error, not a host with 65535 closed ports.
+			if err := checkResolvable(scanCtx, host); err != nil {
+				fmt.Fprintf(os.Stderr, "groma: %s: cannot resolve host: %v\n", host, err)
+				mu.Lock()
+				incomplete = true
+				mu.Unlock()
+				return
+			}
+
 			sc := &discovery.Scanner{
 				DialTimeout: base.DialTimeout,
 				BannerWait:  base.BannerWait,
@@ -460,6 +470,11 @@ func discoverNative(ctx context.Context, hosts []string) (map[string]*hostDiscov
 				mu.Unlock()
 			}
 			hd := &hostDiscovery{portResults: results}
+			if warnIfNoResponse(host, results) {
+				mu.Lock()
+				incomplete = true
+				mu.Unlock()
+			}
 			for _, r := range results {
 				if !r.Open {
 					continue
@@ -487,6 +502,32 @@ func discoverNative(ctx context.Context, hosts []string) (map[string]*hostDiscov
 	}
 	wg.Wait()
 	return out, incomplete
+}
+
+// checkResolvable returns an error if host is a name that does not resolve.
+// IP literals always pass.
+func checkResolvable(ctx context.Context, host string) error {
+	if _, err := netip.ParseAddr(host); err == nil {
+		return nil
+	}
+	_, err := net.DefaultResolver.LookupHost(ctx, host)
+	return err
+}
+
+// warnIfNoResponse prints a warning and returns true when every probed port
+// timed out and none opened: the host is down, unreachable, or firewalled
+// on all ports, which is indistinguishable from "clean" in an empty report.
+func warnIfNoResponse(host string, results []discovery.PortResult) bool {
+	if len(results) == 0 {
+		return false
+	}
+	for _, r := range results {
+		if r.Open || !r.Filtered {
+			return false
+		}
+	}
+	fmt.Fprintf(os.Stderr, "groma: WARNING: %s did not answer on any of %d probed port(s) (all timed out) — host may be down, unreachable, or firewalled; verify the target and your network path.\n", host, len(results))
+	return true
 }
 
 // addUDPServices probes common UDP services and records each one that

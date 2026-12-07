@@ -12,6 +12,7 @@ package targets
 import (
 	"fmt"
 	"net/netip"
+	"net/url"
 	"strconv"
 	"strings"
 )
@@ -32,6 +33,7 @@ const MaxTargets = 65536
 //
 //	10.0.0.5            a single IPv4/IPv6 address
 //	example.com         a hostname (passed through, resolved at dial time)
+//	https://example.com/x  a URL (reduced to its hostname)
 //	10.0.0.0/24         a CIDR block (network and broadcast included, as
 //	                    nmap and naabu do)
 //	10.0.0.1-50         a last-octet range
@@ -60,6 +62,13 @@ func Expand(specs []string) ([]string, error) {
 		if spec == "" {
 			continue
 		}
+		if strings.Contains(spec, "://") {
+			host, err := hostFromURL(spec)
+			if err != nil {
+				return nil, err
+			}
+			spec = host
+		}
 		switch {
 		case strings.Contains(spec, "/"):
 			if err := expandCIDR(spec, add); err != nil {
@@ -83,6 +92,18 @@ func Expand(specs []string) ([]string, error) {
 		}
 	}
 	return out, nil
+}
+
+// hostFromURL extracts the hostname from a URL target such as
+// "https://example.com/path". Scanning is host-level, so the scheme, port
+// and path are dropped; passing the raw URL to the dialer would fail to
+// resolve and look like a host with no open ports.
+func hostFromURL(spec string) (string, error) {
+	u, err := url.Parse(spec)
+	if err != nil || u.Hostname() == "" {
+		return "", fmt.Errorf("invalid URL target %q: no host found", spec)
+	}
+	return u.Hostname(), nil
 }
 
 // isRange reports whether spec is an IP range ("A-B") rather than a

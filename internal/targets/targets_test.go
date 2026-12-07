@@ -22,6 +22,16 @@ func TestExpand(t *testing.T) {
 			want:  []string{"scanme.nmap.org"},
 		},
 		{
+			name:  "url is reduced to its hostname",
+			specs: []string{"https://www.example.com/", "http://example.com:8080/a?b=1"},
+			want:  []string{"www.example.com", "example.com"},
+		},
+		{
+			name:  "url with ipv6 literal",
+			specs: []string{"http://[::1]:80/"},
+			want:  []string{"::1"},
+		},
+		{
 			name:  "cidr /30 includes network and broadcast",
 			specs: []string{"10.0.0.0/30"},
 			want:  []string{"10.0.0.0", "10.0.0.1", "10.0.0.2", "10.0.0.3"},

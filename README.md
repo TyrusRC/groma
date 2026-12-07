@@ -4,10 +4,10 @@ Network vulnerability scanner. Discovers open ports, fingerprints services, chec
 
 ## Features
 
-- **Targets** — hosts, CIDR blocks, and IP ranges; `--target-file` (or stdin) for lists. Hosts scan in parallel under one global connection budget.
+- **Targets** — hosts, URLs (reduced to their hostname), CIDR blocks, and IP ranges; `--target-file` (or stdin) for lists. Hosts scan in parallel under one global connection budget.
 - **Full range by default** — all 65535 TCP ports, not a top-N sample.
 - **Native engine by default** — groma's own TCP-connect scanner runs every scan; no external binary required. [naabu](https://github.com/projectdiscovery/naabu) is used only for an explicit `--scan-type syn` (faster on large ranges, needs root), and even then its empty results are re-checked natively.
-- **Accurate, not sprayed** — every open port is confirmed with a real handshake; the connect timeout adapts to the target's measured RTT, so slow hosts aren't missed and fast ones aren't slowed; dropped probes are retried and duplicates collapsed. A scan that can't finish in its budget is flagged **incomplete** rather than reported as a clean host.
+- **Accurate, not sprayed** — every open port is confirmed with a real handshake; the connect timeout adapts to the target's measured RTT, so slow hosts aren't missed and fast ones aren't slowed; dropped probes are retried and duplicates collapsed. A scan that can't finish in its budget, a hostname that doesn't resolve, or a host that never answers on any port is flagged **incomplete** with a warning rather than reported as a clean host.
 - **Gentle when it needs to be** — full speed by default, but `--rate` caps new connections/sec (spread evenly, no burst) so a scan can stay under a defended host's rate-based block instead of getting the source IP banned.
 - **Service fingerprinting** — active NULL → HTTP → TLS probing with nmap-style banner matching.
 - **UDP** — protocol-specific probes for DNS, NTP, and SNMP (`--udp`); a port is reported only on a valid reply, never a blind UDP sweep.
@@ -32,6 +32,8 @@ cd groma
 go build -o groma ./cmd/groma
 ```
 
+Re-run the `go install` line (or rebuild) to pick up fixes; an older binary may still use the naabu path.
+
 Optional: [naabu](https://github.com/projectdiscovery/naabu) on `$PATH`, only for `--scan-type syn` (faster SYN sweeps on large ranges). Not needed for normal scans.
 
 ## Usage
@@ -46,6 +48,7 @@ scan.
 ./groma scan 10.0.0.5
 ./groma scan 10.0.0.0/24
 ./groma scan 10.0.0.1-50
+./groma scan https://example.com/   # a URL is scanned as its hostname
 ./groma scan --target-file targets.txt
 ```
 
