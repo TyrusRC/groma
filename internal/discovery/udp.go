@@ -31,6 +31,14 @@ var udpProbes = []udpProbe{
 	{port: 53, service: "dns", payload: dnsQuery, valid: validDNSResponse},
 	{port: 123, service: "ntp", payload: ntpRequest, valid: validNTPResponse},
 	{port: 161, service: "snmp", payload: snmpGetPublic, valid: validSNMPResponse},
+	{port: 69, service: "tftp", payload: tftpReadRequest, valid: validTFTPResponse},
+	{port: 137, service: "netbios-ns", payload: nbstatQuery, valid: validNBSTATResponse},
+	{port: 623, service: "ipmi", payload: rmcpPing, valid: validRMCPPong},
+	{port: 1194, service: "openvpn", payload: openvpnHardReset, valid: validOpenVPNReset},
+	{port: 1900, service: "ssdp", payload: ssdpSearch, valid: validSSDPResponse},
+	{port: 5060, service: "sip", payload: sipOptions, valid: validSIPResponse},
+	{port: 5353, service: "mdns", payload: mdnsQuery, valid: validDNSResponse},
+	{port: 11211, service: "memcached", payload: memcachedUDPVersion, valid: validMemcachedUDP},
 }
 
 // UDPResult is one responding UDP service.
@@ -180,4 +188,128 @@ func validSNMPResponse(sent, got []byte) bool {
 	// A genuine reply is a GetResponse PDU (BER tag 0xa2), not the
 	// GetRequest (0xa0) we sent — require it, plus the community echo.
 	return bytes.Contains(got, []byte{0xa2}) && strings.Contains(string(got), "public")
+}
+
+// --- TFTP: a read request for a file that does not exist. A server answers
+// with an ERROR packet (opcode 5, usually "file not found") or DATA
+// (opcode 3); either proves TFTP is listening. ---
+
+const tftpProbeFile = "groma-probe-nonexistent"
+
+func tftpReadRequest() []byte {
+	b := []byte{0x00, 0x01} // RRQ
+	b = append(b, tftpProbeFile...)
+	b = append(b, 0x00)
+	b = append(b, "octet"...)
+	return append(b, 0x00)
+}
+
+func validTFTPResponse(sent, got []byte) bool {
+	if len(got) < 4 || bytes.Equal(got, sent) {
+		return false
+	}
+	return got[0] == 0x00 && (got[1] == 0x05 || got[1] == 0x03)
+}
+
+// --- NetBIOS name service: a node-status (NBSTAT) wildcard query. A reply
+// echoes the transaction id with the response bit set. ---
+
+func nbstatQuery() []byte {
+	msg := []byte{
+		0xa1, 0xb2, // txid
+		0x00, 0x00, // flags: query
+		0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x20, // name length 32
+	}
+	msg = append(msg, "CKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"...) // encoded "*"
+	msg = append(msg, 0x00)
+	return append(msg, 0x00, 0x21, 0x00, 0x01) // NBSTAT, IN
+}
+
+func validNBSTATResponse(sent, got []byte) bool {
+	return len(got) >= 12 && got[0] == sent[0] && got[1] == sent[1] && got[2]&0x80 != 0
+}
+
+// --- IPMI/RMCP: an ASF presence ping. A BMC answers with a presence pong
+// (message type 0x40). An exposed BMC is a notable finding in itself. ---
+
+func rmcpPing() []byte {
+	return []byte{
+		0x06, 0x00, 0xff, 0x06, // RMCP header: v1.0, seq, class ASF
+		0x00, 0x00, 0x11, 0xbe, // IANA enterprise: ASF
+		0x80, 0x00, 0x00, 0x00, // message type: presence ping
+	}
+}
+
+func validRMCPPong(_, got []byte) bool {
+	return len(got) >= 12 && got[0] == 0x06 && got[3] == 0x06 && got[8] == 0x40
+}
+
+// --- OpenVPN: a P_CONTROL_HARD_RESET_CLIENT_V2. The server's reset (opcode
+// 8) acknowledges our session id, which a non-OpenVPN service cannot
+// reproduce. ---
+
+var openvpnSessionID = []byte{0x67, 0x72, 0x6f, 0x6d, 0x61, 0x76, 0x70, 0x6e}
+
+func openvpnHardReset() []byte {
+	b := []byte{0x07 << 3}
+	b = append(b, openvpnSessionID...)
+	b = append(b, 0x00)                      // no acks
+	return append(b, 0x00, 0x00, 0x00, 0x00) // packet id 0
+}
+
+func validOpenVPNReset(sent, got []byte) bool {
+	if len(got) < 14 || bytes.Equal(got, sent) || got[0]>>3 != 8 {
+		return false
+	}
+	return bytes.Contains(got[1:], openvpnSessionID)
+}
+
+// --- SSDP/UPnP: a unicast M-SEARCH. ---
+
+func ssdpSearch() []byte {
+	return []byte("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: ssdp:all\r\n\r\n")
+}
+
+func validSSDPResponse(_, got []byte) bool {
+	s := strings.ToUpper(string(got))
+	return strings.HasPrefix(s, "HTTP/1.1 200") && (strings.Contains(s, "\nST:") || strings.Contains(s, "\nUSN:"))
+}
+
+// --- SIP: an OPTIONS request; any SIP status line proves a SIP server. ---
+
+func sipOptions() []byte {
+	return []byte("OPTIONS sip:groma@invalid SIP/2.0\r\n" +
+		"Via: SIP/2.0/UDP groma.invalid:5060;branch=z9hG4bKgroma\r\n" +
+		"Max-Forwards: 70\r\nTo: <sip:groma@invalid>\r\nFrom: <sip:groma@invalid>;tag=groma\r\n" +
+		"Call-ID: groma-probe\r\nCSeq: 1 OPTIONS\r\nContent-Length: 0\r\n\r\n")
+}
+
+func validSIPResponse(_, got []byte) bool {
+	return strings.HasPrefix(string(got), "SIP/2.0 ")
+}
+
+// --- mDNS: a unicast query for the DNS-SD service list; a responder
+// answers a legacy unicast query echoing the id (validated with the DNS
+// response check). ---
+
+func mdnsQuery() []byte {
+	msg := []byte{0x13, 0x37, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
+	for _, label := range []string{"_services", "_dns-sd", "_udp", "local"} {
+		msg = append(msg, byte(len(label)))
+		msg = append(msg, label...)
+	}
+	msg = append(msg, 0x00)
+	return append(msg, 0x00, 0x0c, 0x00, 0x01) // PTR, IN
+}
+
+// --- memcached over UDP: 8-byte frame header then "version". An exposed
+// UDP memcached is both a data exposure and a DDoS-amplification risk. ---
+
+func memcachedUDPVersion() []byte {
+	return append([]byte{0x13, 0x37, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00}, "version\r\n"...)
+}
+
+func validMemcachedUDP(sent, got []byte) bool {
+	return len(got) > 8 && got[0] == sent[0] && got[1] == sent[1] && bytes.HasPrefix(got[8:], []byte("VERSION "))
 }

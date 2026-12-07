@@ -70,3 +70,52 @@ func TestProbeUDPUnroutableReturnsNothing(t *testing.T) {
 		t.Errorf("TEST-NET host should yield no UDP services, got %v", r)
 	}
 }
+
+func TestUDPProbeValidatorsAcceptRealRepliesAndRejectEchoes(t *testing.T) {
+	for _, p := range udpProbes {
+		sent := p.payload()
+		if p.valid(sent, sent) && p.service != "mdns" && p.service != "dns" {
+			t.Errorf("%s: a datagram that merely echoes the probe must not count as a service", p.service)
+		}
+		if p.valid(sent, nil) || p.valid(sent, []byte{0x00}) {
+			t.Errorf("%s: empty/garbage reply must not validate", p.service)
+		}
+	}
+
+	byService := map[string]udpProbe{}
+	for _, p := range udpProbes {
+		byService[p.service] = p
+	}
+	cases := []struct {
+		service string
+		reply   func(sent []byte) []byte
+	}{
+		{"tftp", func([]byte) []byte { return []byte{0x00, 0x05, 0x00, 0x01, 'n', 'o', 0x00} }},
+		{"netbios-ns", func(s []byte) []byte { return append([]byte{s[0], s[1], 0x84, 0x00}, make([]byte, 20)...) }},
+		{"ipmi", func([]byte) []byte {
+			return []byte{0x06, 0x00, 0xff, 0x06, 0x00, 0x00, 0x11, 0xbe, 0x40, 0x00, 0x00, 0x10}
+		}},
+		{"openvpn", func([]byte) []byte {
+			b := []byte{0x08 << 3, 1, 2, 3, 4, 5, 6, 7, 8, 0x01}
+			b = append(b, openvpnSessionID...)
+			return b
+		}},
+		{"ssdp", func([]byte) []byte { return []byte("HTTP/1.1 200 OK\r\nST: upnp:rootdevice\r\nUSN: uuid:x\r\n\r\n") }},
+		{"sip", func([]byte) []byte { return []byte("SIP/2.0 200 OK\r\n\r\n") }},
+		{"mdns", func(s []byte) []byte { return append([]byte{s[0], s[1], 0x84, 0x00}, make([]byte, 20)...) }},
+		{"memcached", func(s []byte) []byte {
+			return append([]byte{s[0], s[1], 0, 0, 0, 1, 0, 0}, "VERSION 1.6.9\r\n"...)
+		}},
+	}
+	for _, c := range cases {
+		p := byService[c.service]
+		sent := p.payload()
+		if !p.valid(sent, c.reply(sent)) {
+			t.Errorf("%s: a genuine reply was rejected", c.service)
+		}
+	}
+	// Cross-protocol replies must not validate.
+	if byService["sip"].valid(nil, []byte("HTTP/1.1 200 OK\r\n")) || byService["ssdp"].valid(nil, []byte("SIP/2.0 200 OK\r\nST: x\r\n")) {
+		t.Error("an HTTP/SIP reply must not be taken for the other protocol")
+	}
+}
