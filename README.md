@@ -6,10 +6,10 @@ Network vulnerability scanner. Discovers open ports, fingerprints services, chec
 
 - **Targets** — hosts, URLs (reduced to their hostname), CIDR blocks, and IP ranges; `--target-file` (or stdin) for lists. Hosts scan in parallel under one global connection budget.
 - **Full range by default** — all 65535 TCP ports, not a top-N sample.
-- **Native engine by default** — groma's own TCP-connect scanner runs every scan; no external binary required. [naabu](https://github.com/projectdiscovery/naabu) is used only for an explicit `--scan-type syn` (faster on large ranges, needs root), and even then its empty results are re-checked natively.
-- **Accurate, not sprayed** — every open port is confirmed with a real handshake; the connect timeout adapts to the target's measured RTT, so slow hosts aren't missed and fast ones aren't slowed; dropped probes are retried and duplicates collapsed. A scan that can't finish in its budget, a hostname that doesn't resolve, or a host that never answers on any port is flagged **incomplete** with a warning rather than reported as a clean host.
+- **Native engine** — groma's own TCP-connect scanner runs every scan; no external scanner (naabu, nmap) and no root required.
+- **Accurate, not sprayed** — every open port is confirmed with a real handshake; the connect timeout adapts to the target's measured RTT, so slow hosts aren't missed and fast ones aren't slowed; a full-range sweep dials every port once (common ports first), then re-dials only the timed-out ones within the remaining time budget, so a firewall that drops unused ports neither stalls the scan nor hides open ports behind a lost SYN; duplicates are collapsed. A scan that can't finish in its budget, a hostname that doesn't resolve, or a host that never answers on any port is flagged **incomplete** with a warning rather than reported as a clean host.
 - **Gentle when it needs to be** — full speed by default, but `--rate` caps new connections/sec (spread evenly, no burst) so a scan can stay under a defended host's rate-based block instead of getting the source IP banned.
-- **Service fingerprinting** — active NULL → HTTP → TLS probing with nmap-style banner matching.
+- **Service fingerprinting** — active NULL → port-guided (Redis, memcached, PostgreSQL, RDP) → HTTP → TLS probing with nmap-style banner matching, including binary MySQL/MariaDB greetings. A TLS mail port (SMTPS/IMAPS/POP3S) is identified by its greeting, not mislabelled `https`; one identified port never stops its neighbours from being probed.
 - **UDP** — protocol-specific probes for DNS, NTP, and SNMP (`--udp`); a port is reported only on a valid reply, never a blind UDP sweep.
 - **CVE matching** — built-in YAML checks plus live NVD lookup with CPE matching and on-disk caching (`--nvd`). Fewer false positives: a CVE is never emitted without a concrete version, duplicates across sources are collapsed, and version-based matches on distro-packaged hosts are flagged *unproven* (distros backport fixes) — `--ssh-audit` confirms against real package versions.
 - **Default credentials** — wire protocols and common HTTP services, vendor defaults only ([SecLists](https://github.com/danielmiessler/SecLists)).
@@ -32,9 +32,9 @@ cd groma
 go build -o groma ./cmd/groma
 ```
 
-Re-run the `go install` line (or rebuild) to pick up fixes; an older binary may still use the naabu path.
+Re-run the `go install` line (or rebuild) to pick up fixes; an older binary may still use the removed naabu path.
 
-Optional: [naabu](https://github.com/projectdiscovery/naabu) on `$PATH`, only for `--scan-type syn` (faster SYN sweeps on large ranges). Not needed for normal scans.
+No external scanner is needed.
 
 ## Usage
 
@@ -55,8 +55,8 @@ scan.
 It adapts to its environment on its own:
 
 - **Default** → the native connect scanner: reliable, deterministic, no
-  external binary. For very large ranges, `--scan-type syn` (needs root
-  and naabu) is faster and auto-verifies each hit.
+  external binary and no root. The round-trip time to the target sizes the
+  dial timeout automatically.
 - **`GROMA_SSH_*` set** → runs the credentialed package audit too, which
   confirms version-based findings against the real installed versions.
 
@@ -87,7 +87,7 @@ e.g. `--nvd=false` / `--check-default-creds=false` / `--udp=false` for a
 lean or offline scan, `--scan-type`, `--fail-on-unproven`, and the tuning
 flags (`--concurrency`, `--rate`, `--timeout`, …). `--rate` caps new
 connections/sec, spread evenly — set it to probe a host gently enough not to
-trip a rate-based block (it also passes through to naabu on a SYN scan).
+trip a rate-based block.
 
 ### Writing a check
 
@@ -124,8 +124,6 @@ internal/
   compliance/           .audit CIS/DISA-STIG parser + evaluator
   haruspex/             finding triage client
   reporting/            text / JSON / SARIF output
-  tools/naabu/          naabu CLI wrapper (optional SYN scans only)
-  tools/nmap/           nmap XML parser (optional enrichment)
   sysnet/               ulimit-aware concurrency
 checks/examples/        example CVE YAML checks
 ```

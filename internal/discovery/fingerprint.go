@@ -1,6 +1,7 @@
 package discovery
 
 import (
+	"bytes"
 	"regexp"
 	"strings"
 )
@@ -38,9 +39,14 @@ var bannerRules = []bannerRule{
 	},
 	// FTP: "220 ProFTPD 1.3.5e Server" / "220 (vsFTPd 3.0.3)"
 	{
-		re:      regexp.MustCompile(`(?i)220[- ].*ProFTPD\s+(\S+)`),
+		re:      regexp.MustCompile(`(?i)220[- ].*ProFTPD\s+(\d[\w.]*)`),
 		product: "ProFTPD",
 		verIdx:  1,
+		cpeFmt:  "cpe:/a:proftpd:proftpd",
+	},
+	{
+		re:      regexp.MustCompile(`(?i)220[- ].*ProFTPD`),
+		product: "ProFTPD",
 		cpeFmt:  "cpe:/a:proftpd:proftpd",
 	},
 	{
@@ -55,7 +61,7 @@ var bannerRules = []bannerRule{
 		cpeFmt:  "cpe:/a:pureftpd:pure-ftpd",
 	},
 	{
-		re:      regexp.MustCompile(`(?i)220[- ].*FileZilla Server\s+(\S+)`),
+		re:      regexp.MustCompile(`(?i)220[- ].*FileZilla Server\s+(?:version\s+)?(\d[\w.]*)`),
 		product: "FileZilla Server",
 		verIdx:  1,
 	},
@@ -66,7 +72,7 @@ var bannerRules = []bannerRule{
 		cpeFmt:  "cpe:/a:postfix:postfix",
 	},
 	{
-		re:      regexp.MustCompile(`(?i)220[- ].*\bExim\b\s+(\S+)`),
+		re:      regexp.MustCompile(`(?i)220[- ].*\bExim\b\s+(\d[\d.]*)`),
 		product: "Exim",
 		verIdx:  1,
 		cpeFmt:  "cpe:/a:exim:exim",
@@ -77,7 +83,7 @@ var bannerRules = []bannerRule{
 		cpeFmt:  "cpe:/a:microsoft:exchange_server",
 	},
 	{
-		re:      regexp.MustCompile(`(?i)220[- ].*\bSendmail\b[/ ]*(\S*)`),
+		re:      regexp.MustCompile(`(?i)220[- ].*\bSendmail\b[/ ]*(\d[\d.]*)?`),
 		product: "Sendmail",
 		verIdx:  1,
 		cpeFmt:  "cpe:/a:sendmail:sendmail",
@@ -93,7 +99,36 @@ var bannerRules = []bannerRule{
 		verIdx:  1,
 		cpeFmt:  "cpe:/a:mariadb:mariadb",
 	},
-	// HTTP: "HTTP/1.1 200 OK" followed by Server header in banner
+	{
+		re:      regexp.MustCompile(`(?i)220[- ].*Microsoft FTP Service`),
+		product: "Microsoft FTP Service",
+	},
+	// HTTP: "HTTP/1.1 200 OK" followed by Server header in banner.
+	// Apache-Coyote (Tomcat) must precede the Apache rule, which would
+	// otherwise claim it as Apache httpd with no version.
+	{
+		re:      regexp.MustCompile(`(?i)Server:\s*Apache-Coyote(?:/(\S+))?`),
+		product: "Tomcat",
+		verIdx:  0,
+		cpeFmt:  "cpe:/a:apache:tomcat",
+	},
+	{
+		re:      regexp.MustCompile(`(?i)Server:\s*lighttpd(?:/(\S+))?`),
+		product: "lighttpd",
+		verIdx:  1,
+		cpeFmt:  "cpe:/a:lighttpd:lighttpd",
+	},
+	{
+		re:      regexp.MustCompile(`(?i)Server:\s*Jetty\(?(\d+(?:\.\d+)+)`),
+		product: "Jetty",
+		verIdx:  1,
+		cpeFmt:  "cpe:/a:eclipse:jetty",
+	},
+	{
+		re:      regexp.MustCompile(`(?i)Server:\s*Caddy`),
+		product: "Caddy",
+		cpeFmt:  "cpe:/a:caddyserver:caddy",
+	},
 	{
 		re:      regexp.MustCompile(`(?i)Server:\s*Apache(?:/(\S+))?`),
 		product: "Apache",
@@ -135,6 +170,17 @@ var bannerRules = []bannerRule{
 		product: "Dovecot",
 		cpeFmt:  "cpe:/a:dovecot:dovecot",
 	},
+	{
+		re:      regexp.MustCompile(`(?i)^(?:\* OK|\+OK).*\bCourier\b`),
+		product: "Courier",
+		cpeFmt:  "cpe:/a:courier-mta:courier-imap",
+	},
+	{
+		re:      regexp.MustCompile(`(?i)^(?:\* OK|\+OK).*\bCyrus\s+(?:IMAP|POP3)[^\d\r\n]*v?(\d[\d.]*)`),
+		product: "Cyrus IMAP",
+		verIdx:  1,
+		cpeFmt:  "cpe:/a:cmu:cyrus_imap_server",
+	},
 	// Redis (banner on connect): "-NOAUTH ..." or raw RESP
 	// Redis doesn't send a greeting; we rely on port-based guessing for it.
 }
@@ -166,7 +212,7 @@ func FingerprintBanner(banner string) *ServiceInfo {
 
 // FingerprintByPort returns a best-guess service name for well-known ports
 // when no banner fingerprint is available. This is the fallback for the
-// native scanner path (no naabu) — it maps ports to service names so the
+// native scanner — it maps ports to service names so the
 // default-credential checker and CVE engine have something to work with.
 // Modeled after nmap-services.
 func FingerprintByPort(port int) string {
@@ -179,6 +225,8 @@ func FingerprintByPort(port int) string {
 		return "telnet"
 	case 25, 587:
 		return "smtp"
+	case 465:
+		return "smtps"
 	case 53:
 		return "dns"
 	case 80:
@@ -250,4 +298,44 @@ func FingerprintByPort(port int) string {
 	default:
 		return ""
 	}
+}
+
+// FingerprintRaw identifies a binary, server-first greeting that a text
+// banner match cannot read. Today that is the MySQL/MariaDB handshake:
+// <3-byte length><seq><protocol 0x0a><NUL-terminated version string>...
+func FingerprintRaw(raw []byte) *ServiceInfo {
+	if len(raw) < 7 || raw[4] != 0x0a {
+		return nil
+	}
+	end := bytes.IndexByte(raw[5:], 0)
+	if end < 3 {
+		return nil
+	}
+	version := string(raw[5 : 5+end])
+	for _, c := range []byte(version) {
+		if c < 0x20 || c > 0x7e {
+			return nil
+		}
+	}
+	if m := mysqlVersionRe.FindStringSubmatch(version); m == nil {
+		return nil
+	}
+	// MariaDB prefixes its version with a replication-compat "5.5.5-" string.
+	version = strings.TrimPrefix(version, "5.5.5-")
+	if strings.Contains(strings.ToLower(version), "mariadb") {
+		v := mysqlVersionRe.FindString(version)
+		return &ServiceInfo{Product: "MariaDB", Version: v, CPEs: []string{"cpe:/a:mariadb:mariadb"}}
+	}
+	return &ServiceInfo{Product: "MySQL", Version: mysqlVersionRe.FindString(version), CPEs: []string{"cpe:/a:mysql:mysql"}}
+}
+
+var mysqlVersionRe = regexp.MustCompile(`^\d+\.\d+\.\d+`)
+
+// Fingerprint identifies the service behind an open port from what the
+// scan grabbed unprompted: the text banner first, then a binary greeting.
+func (r PortResult) Fingerprint() *ServiceInfo {
+	if si := FingerprintBanner(r.Banner); si != nil {
+		return si
+	}
+	return FingerprintRaw(r.Raw)
 }

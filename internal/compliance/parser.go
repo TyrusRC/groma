@@ -14,7 +14,7 @@
 // Unix ones (BANNER_CHECK, PROCESS_CHECK) are parsed but evaluate to an
 // explicit UNSUPPORTED result rather than being silently skipped or
 // scored as a pass — "honest about what it didn't check" is the same
-// rule internal/discovery and internal/tools/naabu already follow for a
+// rule internal/discovery already follows for a
 // scan that didn't reach every port.
 //
 // This is deliberately NOT a full .audit interpreter: no @VARIABLE@

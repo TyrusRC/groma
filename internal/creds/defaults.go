@@ -286,7 +286,7 @@ const attemptDelay = 300 * time.Millisecond
 // the pair list to try (normally DefaultPairs[service]).
 type Checker func(ctx context.Context, host string, port int, attempts []Pair) (*Hit, error)
 
-// Checkers maps a fingerprinted service name (as naabu/the native
+// Checkers maps a fingerprinted service name (as the native
 // scanner reports it) to its default-credential prober. A service not in
 // this map is simply skipped — not every protocol groma can fingerprint
 // has a check implemented yet (e.g. MySQL's native auth handshake);

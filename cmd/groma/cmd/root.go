@@ -22,17 +22,15 @@ var rootCmd = &cobra.Command{
 service versions, and matches them against a declarative YAML check
 library to find known vulnerabilities.
 
-Port discovery uses naabu when it's installed on $PATH (fast, with
-native service-version fingerprinting) and falls back to groma's own
-zero-dependency TCP-connect scanner otherwise. Either way the default
-is every TCP port, 1-65535 — groma never silently narrows to a top-N
-subset unless you ask it to with --fast.
+Port discovery uses groma's own zero-dependency TCP-connect scanner.
+The default is every TCP port, 1-65535 — groma never silently narrows
+to a top-N subset unless you ask it to with --fast.
 
 Examples:
   # Scan a single host, every TCP port (the default)
   groma scan 10.0.0.5
 
-  # Faster, narrower first pass (naabu's/groma's own top-N ports)
+  # Faster, narrower first pass (top-N ports)
   groma scan --fast 10.0.0.5
 
   # Load a check library and emit JSON

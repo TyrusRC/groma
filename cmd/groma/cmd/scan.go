@@ -68,14 +68,14 @@ func init() {
 	scanCmd.Flags().StringVar(&scanFormat, "format", "text", "output format: text, json, sarif")
 	scanCmd.Flags().StringVar(&scanFailOn, "fail-on", "", "exit code 2 if a finding at or above this severity is found (none|low|medium|high|critical); unproven version-based findings are excluded unless --fail-on-unproven")
 	scanCmd.Flags().BoolVar(&scanFailOnUnproven, "fail-on-unproven", false, "also count unproven (version-based, possibly backport-patched) findings toward --fail-on")
-	scanCmd.Flags().DurationVar(&scanTimeout, "timeout", 5*time.Minute, "scan timeout budget per host (the naabu batch gets host-count × this)")
-	scanCmd.Flags().IntVar(&scanConcurrency, "concurrency", 0, "worker concurrency passed to naabu (0 = auto, ulimit-aware)")
+	scanCmd.Flags().DurationVar(&scanTimeout, "timeout", 5*time.Minute, "scan timeout budget per host")
+	scanCmd.Flags().IntVar(&scanConcurrency, "concurrency", 0, "max in-flight connections across the whole scan (0 = auto, ulimit-aware)")
 	scanCmd.Flags().IntVar(&scanHostConcurrency, "host-concurrency", 0, "how many hosts to analyse in parallel (0 = auto); the native scanner's connection budget is bounded globally and separately")
 	scanCmd.Flags().StringVar(&scanTargetFile, "target-file", "", "read additional targets (one host/CIDR/range per line; '-' reads stdin) in addition to any given as arguments")
-	scanCmd.Flags().StringVar(&scanScanType, "scan-type", "auto", "scan type: auto/connect (native engine, the reliable default) or syn (faster on large ranges, needs naabu + root)")
+	scanCmd.Flags().StringVar(&scanScanType, "scan-type", "auto", "scan type: auto/connect (the native TCP-connect engine); syn is accepted for compatibility and runs connect")
 	scanCmd.Flags().BoolVar(&scanPing, "ping", false, "host discovery: skip targets that don't answer a quick TCP probe (faster on sparse subnets; a host firewalled on all common ports will be skipped, so off by default)")
 	scanCmd.Flags().BoolVar(&scanUDP, "udp", true, "probe common UDP services (DNS, NTP, SNMP) with protocol-specific probes (on by default; only ports that give a valid reply are reported — no blind UDP sweep)")
-	scanCmd.Flags().IntVar(&scanRate, "rate", 0, "max new connections/sec, spread evenly (0 = unlimited). Caps the native engine and is passed to naabu as its packets/sec rate. Set it to scan a host gently enough not to trip a rate-based block.")
+	scanCmd.Flags().IntVar(&scanRate, "rate", 0, "max new connections/sec, spread evenly (0 = unlimited). Set it to scan a host gently enough not to trip a rate-based block.")
 	scanCmd.Flags().StringVar(&scanHaruspexURL, "haruspex-url", "", "Haruspex decision server base URL for finding triage (default: http://127.0.0.1:3000)")
 	scanCmd.Flags().BoolVar(&scanNoTriage, "no-triage", false, "skip Haruspex triage even if a server is reachable")
 	scanCmd.Flags().BoolVar(&scanSSHAudit, "ssh-audit", false, "credentialed local check: SSH into the host and version-match its installed packages (needs GROMA_SSH_USER + GROMA_SSH_PASSWORD/GROMA_SSH_KEY env vars, or a running ssh-agent)")
@@ -195,7 +195,7 @@ func runScan(cmd *cobra.Command, args []string) error {
 	// silently presenting "no open ports" for a scan that never finished is
 	// the one false negative a scanner must never hand the user unflagged.
 	if incomplete {
-		fmt.Fprintln(os.Stderr, "groma: WARNING: scan did not complete — results may be partial. A host exceeded the --timeout budget, did not resolve or answer, or the target rate-limited/dropped probes; treat an empty or small result as unverified. Re-run with a higher --timeout, fewer targets at once, or (as root) --scan-type syn.")
+		fmt.Fprintln(os.Stderr, "groma: WARNING: scan did not complete — results may be partial. A host exceeded the --timeout budget, did not resolve or answer, or the target rate-limited/dropped probes; treat an empty or small result as unverified. Re-run with a higher --timeout or fewer targets at once.")
 	}
 
 	fail, count, err := evaluateGate(allFindings, scanFailOn, scanFailOnUnproven)
@@ -249,21 +249,13 @@ func writeReport(report *reporting.Report) error {
 
 // resolveAutoDefaults adapts the scan to its environment so a bare
 // `groma scan <target>` does the right thing with no flags: default to the
-// reliable, naabu-free native connect scanner, and run the credentialed
+// native connect scanner, and run the credentialed
 // audit automatically when SSH credentials are present in the environment.
 func resolveAutoDefaults(cmd *cobra.Command) {
 	if strings.EqualFold(scanScanType, "auto") {
-		// Default to connect (native engine) regardless of privileges.
-		// SYN is faster on large ranges but requires naabu, whose results
-		// are non-deterministic and PATH/privilege-fragile; it stays an
-		// explicit opt-in (--scan-type syn) rather than a silent default.
 		scanScanType = "connect"
 		if verbose {
-			hint := ""
-			if os.Geteuid() == 0 {
-				hint = " (run --scan-type syn for a faster SYN sweep via naabu)"
-			}
-			fmt.Fprintf(os.Stderr, "groma: scan-type auto → connect (native)%s\n", hint)
+			fmt.Fprintln(os.Stderr, "groma: scan-type auto → connect (native)")
 		}
 	}
 

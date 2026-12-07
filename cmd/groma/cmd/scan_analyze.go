@@ -310,7 +310,7 @@ func queryNVD(ctx context.Context, observations []checks.Observation) core.Findi
 			continue
 		}
 		for _, cpe := range obs.CPEs {
-			// Convert CPE 2.2 URI (from naabu/banner fingerprint) to CPE
+			// Convert CPE 2.2 URI (from the banner fingerprint) to CPE
 			// 2.3 format that NVD API 2.0 requires, splicing in the
 			// observed version.
 			cpe23 := nvd.CPE22to23(cpe, obs.Version)

@@ -35,7 +35,7 @@ const MaxTargets = 65536
 //	example.com         a hostname (passed through, resolved at dial time)
 //	https://example.com/x  a URL (reduced to its hostname)
 //	10.0.0.0/24         a CIDR block (network and broadcast included, as
-//	                    nmap and naabu do)
+//	                    nmap does)
 //	10.0.0.1-50         a last-octet range
 //	10.0.0.1-10.0.0.50  a full-address range
 //

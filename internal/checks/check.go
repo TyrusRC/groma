@@ -1,7 +1,7 @@
 // Package checks implements groma's declarative vulnerability-check
 // format: one YAML file per check, matched against an Observation (a
 // host's identified service — product/version/CPE, however it was
-// discovered: naabu's -sV fingerprint, a future banner-grab source, or
+// discovered: a banner fingerprint, an active probe, or
 // anything else). This mirrors vigil's nuclei-compatible YAML templates
 // in spirit and in the info/classification field names, so an operator
 // who already writes vigil templates recognizes the shape immediately.
@@ -79,9 +79,9 @@ func (v VersionConstraint) isSet() bool {
 }
 
 // Observation is a discovered service — the thing a Check is matched
-// against. It is a neutral shape, not naabu.Result directly, so any
+// against. It is a neutral shape, not a scanner's raw result type, so any
 // future source of product/version/CPE data can feed the same check
-// engine; see naabu_bridge.go for the naabu adapter.
+// engine: see banner_bridge.go and probe_bridge.go.
 type Observation struct {
 	Host     string
 	Port     int

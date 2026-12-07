@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/TyrusRC/groma/internal/core"
-	"github.com/TyrusRC/groma/internal/tools/naabu"
 )
 
 func apacheCheck() *Check {
@@ -152,21 +151,6 @@ func TestEvaluateReturnsOneFindingPerMatchingPair(t *testing.T) {
 	}
 	if findings[0].Host != "a" {
 		t.Errorf("expected the finding to be for host 'a', got %q", findings[0].Host)
-	}
-}
-
-func TestObservationsFromNaabuSkipsPortsWithNoServiceData(t *testing.T) {
-	results := []naabu.Result{
-		{Port: 21, Product: "vsftpd", Version: "3.0.3"},
-		{Port: 443, Product: "", CPEs: nil}, // no fingerprint data — nothing to match on
-		{Port: 22, CPEs: []string{"cpe:/a:openbsd:openssh:9.0"}},
-	}
-	obs := ObservationsFromNaabu("10.0.0.5", results)
-	if len(obs) != 2 {
-		t.Fatalf("expected 2 observations (port 443 has no product/cpe to match), got %d: %+v", len(obs), obs)
-	}
-	if obs[0].Host != "10.0.0.5" || obs[0].Port != 21 || obs[0].Product != "vsftpd" {
-		t.Errorf("observation 0 mismapped: %+v", obs[0])
 	}
 }
 

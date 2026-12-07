@@ -9,7 +9,7 @@
 // different kind of check — the laziness win here is recognizing that and
 // not building parallel YAML/version-comparison logic for it. Point a
 // check's `service.product` at a package name (e.g. "openssl",
-// "openssh-server") instead of a naabu-fingerprinted service and it works
+// "openssh-server") instead of a fingerprinted service and it works
 // unchanged.
 //
 // Scope: Linux targets only, via dpkg (Debian/Ubuntu) or rpm (RHEL/
@@ -130,7 +130,7 @@ func Dial(ctx context.Context, host string, creds Credentials, opts Options) (*s
 
 // Query SSHes into host and returns one checks.Observation per installed
 // package it could enumerate. Protocol is always "local" on the returned
-// observations (distinguishes a credentialed hit from a naabu/network
+// observations (distinguishes a credentialed hit from a network
 // one in reporting) and Port is 0 (not meaningful for a package).
 func Query(ctx context.Context, host string, creds Credentials, opts Options) ([]checks.Observation, error) {
 	client, err := Dial(ctx, host, creds, opts)

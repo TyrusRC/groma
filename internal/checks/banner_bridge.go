@@ -5,15 +5,15 @@ import "github.com/TyrusRC/groma/internal/discovery"
 // ObservationsFromBanners converts native TCP-connect scan results into
 // Observations by fingerprinting banners against known service patterns
 // (modeled after nmap service probes). This is the native-scanner
-// counterpart to ObservationsFromNaabu — it gives the YAML CVE engine
-// something to match against even when naabu is not installed.
+// counterpart to ObservationsFromProbes — it gives the YAML CVE engine
+// something to match against from the scan's passive banner grab.
 func ObservationsFromBanners(host string, results []discovery.PortResult) []Observation {
 	out := make([]Observation, 0, len(results))
 	for _, r := range results {
 		if !r.Open {
 			continue
 		}
-		si := discovery.FingerprintBanner(r.Banner)
+		si := r.Fingerprint()
 		if si == nil {
 			continue
 		}

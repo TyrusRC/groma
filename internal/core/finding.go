@@ -28,7 +28,7 @@ type Finding struct {
 	Port     int    `json:"port,omitempty"`
 	Protocol string `json:"protocol,omitempty"` // tcp | udp
 	Service  string `json:"service,omitempty"`  // e.g. "ftp", "telnet" (from banner/port)
-	Product  string `json:"product,omitempty"`  // e.g. "vsftpd" (naabu -sV fingerprint; empty without it)
+	Product  string `json:"product,omitempty"`  // e.g. "vsftpd" (fingerprinted product; empty if unidentified)
 	Version  string `json:"version,omitempty"`
 
 	Evidence string `json:"evidence,omitempty"` // what was actually observed, never destructive proof

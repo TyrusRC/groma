@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -10,18 +11,18 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/TyrusRC/groma/internal/checks"
 	"github.com/TyrusRC/groma/internal/compliance"
 	"github.com/TyrusRC/groma/internal/core"
 	"github.com/TyrusRC/groma/internal/discovery"
-	"github.com/TyrusRC/groma/internal/tools/naabu"
 )
 
 // svcCandidate is an open port paired with the best service-name guess
-// groma has for it (naabu's fingerprint, or a well-known-port fallback
-// when no fingerprint is available) — enough to decide whether a
+// groma has for it (its banner/probe fingerprint, or a well-known-port
+// fallback when no fingerprint is available) — enough to decide whether a
 // default-credential check applies, without needing full -sV data.
 type svcCandidate struct {
 	Port     int
@@ -30,7 +31,7 @@ type svcCandidate struct {
 }
 
 // guessServiceByPort maps well-known ports to service names for hosts
-// scanned without naabu's -sV. Covers every service that has a
+// without a banner fingerprint. Covers every service that has a
 // registered default-credential checker in internal/creds, plus common
 // services whose port number is unambiguous (modeled after nmap-services).
 func guessServiceByPort(port int) string {
@@ -52,18 +53,16 @@ type hostDiscovery struct {
 // findings in stable host order (regardless of completion order).
 //
 // It runs in two phases so each stays correctly resource-bounded:
-//  1. Discovery. With naabu installed, ONE process scans every host (its
-//     own rate limiter stays authoritative). Without it, the native
-//     TCP-connect scanner runs across hosts sharing a single global
-//     connection budget, so total in-flight connections never scale with
-//     the number of hosts.
+//  1. Discovery. The native TCP-connect scanner runs across hosts sharing
+//     a single global connection budget, so total in-flight connections
+//     never scale with the number of hosts.
 //  2. Analysis. Per-host service probing, CVE matching, credential checks
 //     and compliance run in a bounded worker pool.
 //
 // scanTargets runs the whole pipeline and returns every finding in stable
 // host order plus an incomplete flag. incomplete is true when discovery
-// did not finish for at least one host (a naabu timeout/error, or native
-// ports left unreached); the caller fails a CI gate closed on it rather
+// did not finish for at least one host (a host that did not resolve or answer,
+// or ports left unreached); the caller fails a CI gate closed on it rather
 // than reporting a truncated scan as clean.
 func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check, compliancePolicy *compliance.Policy) (core.Findings, bool) {
 	if scanPing {
@@ -81,32 +80,17 @@ func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check,
 		discovered map[string]*hostDiscovery
 		incomplete bool
 	)
-	// Engine by scan type. The native TCP-connect scanner is the default:
-	// it is fully under groma's control, deterministic, and needs no
-	// external binary — so a bare `groma scan` never depends on naabu,
-	// whose results proved flaky and privilege/PATH-fragile. naabu is used
-	// ONLY for an explicit --scan-type syn, the one thing the native
-	// connect scanner cannot do; even then its blind spots are verified
-	// natively.
+	// The native TCP-connect scanner is the only engine: it is fully under
+	// groma's control and deterministic, and needs no external binary or
+	// privileges. A SYN scan would need raw sockets, so --scan-type syn is
+	// accepted for compatibility but runs the connect scanner.
 	if st := strings.ToLower(scanScanType); st == "syn" || st == "s" {
-		if n := naabu.New(); n.IsAvailable() {
-			if verbose {
-				fmt.Fprintln(os.Stderr, "groma: SYN scan via naabu (with native verification of empty results)")
-			}
-			discovered, incomplete = discoverWithNaabu(ctx, n, hosts)
-			discovered, incomplete = verifyNaabuMisses(ctx, hosts, discovered, incomplete)
-		} else {
-			// SYN needs naabu (raw sockets); the native scanner is
-			// connect-only. Say so loudly rather than silently downgrading.
-			fmt.Fprintln(os.Stderr, "groma: WARNING: --scan-type syn needs naabu, which was not found; running the native connect scanner instead. Install naabu or put it on PATH (note: sudo's secure_path drops ~/go/bin).")
-			discovered, incomplete = discoverNative(ctx, hosts)
-		}
-	} else {
-		if verbose {
-			fmt.Fprintln(os.Stderr, "groma: native TCP-connect scanner")
-		}
-		discovered, incomplete = discoverNative(ctx, hosts)
+		fmt.Fprintln(os.Stderr, "groma: note: --scan-type syn is no longer supported (the external engine was removed); running the native connect scanner")
 	}
+	if verbose {
+		fmt.Fprintln(os.Stderr, "groma: native TCP-connect scanner")
+	}
+	discovered, incomplete = discoverNative(ctx, hosts)
 
 	// Phase 2: analysis, bounded across hosts. Results land in a slice
 	// indexed by host order so output is deterministic.
@@ -179,131 +163,24 @@ func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check,
 	return all.Dedup(), incomplete
 }
 
-// canonHost returns a stable key for matching a scanner-reported address
-// against our target list. IP literals are normalised through netip so
-// differing textual forms (IPv6 zero-compression, casing, brackets) still
-// match; hostnames pass through unchanged.
-func canonHost(s string) string {
-	t := strings.TrimPrefix(strings.TrimSuffix(s, "]"), "[")
-	if a, err := netip.ParseAddr(t); err == nil {
-		return a.String()
+// nativeDialTimeout shortens the default dial timeout to fit a measured RTT.
+// With no measurement (rtt <= 0) the default is kept: a host that did not
+// answer the probe may just be slow, so there is no evidence to cut it.
+func nativeDialTimeout(def, rtt time.Duration) time.Duration {
+	if rtt <= 0 {
+		return def
 	}
-	return s
-}
-
-// discoverWithNaabu runs one naabu process over every host and groups the
-// results back per host. The second return value is true if naabu did not
-// finish (timeout or non-zero exit), so the scan is incomplete.
-func discoverWithNaabu(ctx context.Context, n *naabu.Naabu, hosts []string) (map[string]*hostDiscovery, bool) {
-	// --timeout is a per-host budget. One naabu process scans every host,
-	// so the batch gets host-count × that budget — otherwise a subnet
-	// scan would silently truncate at one host's worth of time and report
-	// unscanned hosts as clean, the exact false-negative a CI gate must
-	// never produce.
-	timeout := time.Duration(len(hosts)) * scanTimeout
-	scanCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	opts := naabuOptionsFor()
-	// Size the connect timeout to the measured RTT rather than a fixed
-	// value: too short drops a slow host's handshakes (missed ports), too
-	// long blows this time budget on a drop-heavy host (truncated scan,
-	// also missed ports). Only connect scans dial a full handshake; a SYN
-	// scan keeps the option default.
-	if opts.ScanType == "c" {
-		opts.TimeoutMS = adaptiveConnectTimeoutMS(scanCtx, hosts)
-		if verbose {
-			fmt.Fprintf(os.Stderr, "groma: adaptive connect timeout: %dms\n", opts.TimeoutMS)
-		}
+	if t := time.Duration(connectTimeoutForRTT(rtt)) * time.Millisecond; t < def {
+		return t
 	}
-
-	incomplete := false
-	results, err := n.ScanTargets(scanCtx, hosts, opts)
-	if err != nil {
-		// Partial results on timeout/non-zero exit are still usable —
-		// surface the incompleteness, don't discard real findings.
-		fmt.Fprintf(os.Stderr, "groma: %v\n", err)
-		incomplete = true
-	}
-
-	// naabu reports the target it was given in the Host field (IP when
-	// scanned by IP); fall back to IP so every result lands somewhere.
-	byHost := map[string][]naabu.Result{}
-	// Match naabu's reported address back to our target spec by canonical
-	// form: an IPv6 target expands to netip's canonical text but naabu may
-	// echo it bracketed, zero-expanded or upper-cased, and a raw string
-	// compare would bucket the result under a key the analysis loop (which
-	// ranges over hosts) never reads — silently dropping every port.
-	known := make(map[string]string, len(hosts))
-	for _, h := range hosts {
-		known[canonHost(h)] = h
-	}
-	for _, r := range results {
-		key := r.Host
-		if orig, ok := known[canonHost(r.Host)]; ok {
-			key = orig
-		} else if orig, ok := known[canonHost(r.IP)]; ok {
-			key = orig
-		}
-		byHost[key] = append(byHost[key], r)
-	}
-
-	// Build each host's discovery and run its active service/UDP probes in
-	// a bounded pool. naabu already found the ports in one process; the
-	// per-host probing that follows is network-bound, so running it
-	// serially would make a subnet scan take host-count × the probe time —
-	// the native path parallelizes the identical work, and so must this.
-	out := make(map[string]*hostDiscovery, len(hosts))
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	pool := make(chan struct{}, hostPoolSize(len(hosts)))
-	for _, host := range hosts {
-		wg.Add(1)
-		pool <- struct{}{}
-		go func(host string) {
-			defer wg.Done()
-			defer func() { <-pool }()
-
-			hd := &hostDiscovery{}
-			for _, r := range byHost[host] {
-				hd.findings = append(hd.findings, r.ToFinding(host))
-				hd.portResults = append(hd.portResults, discovery.PortResult{Port: r.Port, Open: true, Checked: true, Banner: r.Banner})
-				svc := strings.ToLower(r.Service)
-				if svc == "" {
-					svc = guessServiceByPort(r.Port)
-				}
-				hd.svcCandidates = append(hd.svcCandidates, svcCandidate{Port: r.Port, Protocol: "tcp", Service: svc})
-			}
-			hd.observations = checks.ObservationsFromNaabu(host, byHost[host])
-			enrichWithProbes(scanCtx, host, hd)
-			if scanUDP {
-				addUDPServices(scanCtx, host, hd)
-			}
-
-			mu.Lock()
-			out[host] = hd
-			mu.Unlock()
-		}(host)
-	}
-	wg.Wait()
-	return out, incomplete
-}
-
-// adaptiveConnectTimeoutMS probes the target's round-trip time and sizes
-// naabu's connect timeout to it. A fixed timeout cannot win: short enough
-// to finish a full-range sweep on a drop-heavy host within the budget is
-// too short to catch a slow host's handshakes, and long enough for the
-// slow host truncates the sweep on the drop-heavy one — both lose ports.
-// This is nmap's approach: fast host, short timeout; slow host, long one.
-func adaptiveConnectTimeoutMS(ctx context.Context, hosts []string) int {
-	return connectTimeoutForRTT(sampleRTT(ctx, hosts))
+	return def
 }
 
 // connectTimeoutForRTT maps a measured RTT to a connect timeout in
 // milliseconds: 3x the RTT for handshake headroom, floored at 1s so a
 // fast host still tolerates a hiccup and capped at 4s so one slow host
 // cannot blow the time budget. A zero RTT (nothing answered the probe)
-// yields a conservative 1.5s that keeps a full-range sweep in budget.
+// yields a conservative 1.5s.
 func connectTimeoutForRTT(rtt time.Duration) int {
 	if rtt <= 0 {
 		return 1500
@@ -318,7 +195,7 @@ func connectTimeoutForRTT(rtt time.Duration) int {
 	return ms
 }
 
-// sampleRTT returns the fastest successful TCP connect time to a common
+// sampleRTT returns the fastest TCP connect-or-refuse time to a common
 // port across a sample of the hosts, or 0 if none answer within the cap.
 // The fastest success approximates the base RTT; the connect timeout is
 // then scaled off it.
@@ -341,10 +218,11 @@ func sampleRTT(ctx context.Context, hosts []string) time.Duration {
 				start := time.Now()
 				var d net.Dialer
 				conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(h, strconv.Itoa(p)))
-				if err != nil {
-					return
+				if err == nil {
+					conn.Close()
+				} else if !errors.Is(err, syscall.ECONNREFUSED) {
+					return // a refusal is still an answer, and times the round trip
 				}
-				conn.Close()
 				select {
 				case best <- time.Since(start):
 				default:
@@ -357,58 +235,6 @@ func sampleRTT(ctx context.Context, hosts []string) time.Duration {
 		return d
 	}
 	return 0
-}
-
-// verifyNaabuMisses re-scans, with the native connect scanner, any host
-// naabu reported no open ports on. naabu is non-deterministic on
-// high-latency or SYN-rate-limiting hosts: it can exit 0 having found
-// nothing on a host that is actually up (observed live: the same host
-// returning 0, then 3, open ports across back-to-back runs), and groma
-// would otherwise report that live host as clean — the one false negative
-// a security scanner must never produce. The native pass uses a longer
-// timeout and retries, so it catches what naabu's faster probes dropped.
-//
-// It is gated on a liveness probe so a genuinely empty subnet is not
-// re-scanned wholesale: only hosts that answer a common-port knock (with
-// a generous timeout, so a slow host is not mistaken for dead) are
-// re-scanned. NOTE: a host whose only open ports are unusual ones not in
-// the liveness set will still be judged down here — the inherent limit of
-// knock-based liveness, shared with nmap's default host discovery.
-func verifyNaabuMisses(ctx context.Context, hosts []string, discovered map[string]*hostDiscovery, incomplete bool) (map[string]*hostDiscovery, bool) {
-	var empty []string
-	for _, h := range hosts {
-		if hd := discovered[h]; hd == nil || countOpen(hd.portResults) == 0 {
-			empty = append(empty, h)
-		}
-	}
-	if len(empty) == 0 {
-		return discovered, incomplete
-	}
-	alive := discovery.FilterAlive(ctx, empty, 3*time.Second, hostPoolSize(len(empty)))
-	if len(alive) == 0 {
-		return discovered, incomplete
-	}
-	if verbose {
-		fmt.Fprintf(os.Stderr, "groma: naabu found no ports on %d live host(s); verifying with the native scanner\n", len(alive))
-	}
-	native, ninc := discoverNative(ctx, alive)
-	for h, hd := range native {
-		if hd != nil && countOpen(hd.portResults) > 0 {
-			discovered[h] = hd
-		}
-	}
-	return discovered, incomplete || ninc
-}
-
-// countOpen returns how many of results are open ports.
-func countOpen(results []discovery.PortResult) int {
-	n := 0
-	for _, r := range results {
-		if r.Open {
-			n++
-		}
-	}
-	return n
 }
 
 // discoverNative scans every host with the native TCP-connect scanner,
@@ -424,6 +250,18 @@ func discoverNative(ctx context.Context, hosts []string) (map[string]*hostDiscov
 	}
 
 	base := discovery.NewScanner()
+	if scanConcurrency > 0 {
+		base.Concurrency = scanConcurrency
+	}
+	// Size the dial timeout to the measured RTT (nmap's approach: fast host,
+	// short timeout; slow host, long one). A fixed timeout either drops a
+	// slow host's handshakes or, on a drop-heavy host, spends the whole
+	// budget waiting out filtered ports. It only ever shortens the default,
+	// and only on evidence: if nothing answers the probe, the default stands.
+	base.DialTimeout = nativeDialTimeout(base.DialTimeout, sampleRTT(ctx, hosts))
+	if verbose {
+		fmt.Fprintf(os.Stderr, "groma: dial timeout %v, concurrency %d\n", base.DialTimeout, base.Concurrency)
+	}
 	gate := make(chan struct{}, max(1, base.Concurrency))
 	// One shared rate cap across every host (nil/unlimited unless --rate set),
 	// so the limit is a total connections-per-second budget for the scan, not
@@ -481,7 +319,7 @@ func discoverNative(ctx context.Context, hosts []string) (map[string]*hostDiscov
 				}
 				hd.findings = append(hd.findings, r.ToFinding(host))
 				svc := ""
-				if si := discovery.FingerprintBanner(r.Banner); si != nil {
+				if si := r.Fingerprint(); si != nil {
 					svc = strings.ToLower(si.Product)
 				}
 				if svc == "" {
@@ -545,16 +383,19 @@ func addUDPServices(ctx context.Context, host string, hd *hostDiscovery) {
 }
 
 // enrichWithProbes runs active service probes (nmap technique: NULL →
-// HTTP → TLS) when discovery found open ports but no service
-// observations, and folds the identified services back into the
-// observations and credential candidates.
+// port-guided → HTTP → TLS) on every open port whose service the passive
+// banner grab did not already identify, and folds the results back into the
+// observations and credential candidates. Ports that already have an
+// observation are left alone, but never block probing of their neighbours:
+// an SSH banner on one port says nothing about the HTTPS server on another.
 func enrichWithProbes(ctx context.Context, host string, hd *hostDiscovery) {
-	if len(hd.observations) != 0 || len(hd.portResults) == 0 {
-		return
+	identified := make(map[int]bool, len(hd.observations))
+	for _, o := range hd.observations {
+		identified[o.Port] = true
 	}
 	open := 0
 	for _, r := range hd.portResults {
-		if r.Open {
+		if r.Open && !identified[r.Port] {
 			open++
 		}
 	}
@@ -564,8 +405,8 @@ func enrichWithProbes(ctx context.Context, host string, hd *hostDiscovery) {
 	if verbose {
 		fmt.Fprintf(os.Stderr, "groma: %s: active service probes on %d open port(s)\n", host, open)
 	}
-	svcMap := discovery.ProbeResults(ctx, host, hd.portResults)
-	hd.observations = checks.ObservationsFromProbes(host, hd.portResults, svcMap)
+	svcMap := discovery.ProbeResultsSkipping(ctx, host, hd.portResults, identified)
+	hd.observations = append(hd.observations, checks.ObservationsFromProbes(host, hd.portResults, svcMap)...)
 	for i, c := range hd.svcCandidates {
 		if si, ok := svcMap[c.Port]; ok && si != nil && si.Product != "" {
 			hd.svcCandidates[i].Service = strings.ToLower(si.Product)
@@ -588,39 +429,8 @@ func hostPoolSize(n int) int {
 	return auto
 }
 
-func naabuOptionsFor() naabu.Options {
-	opts := naabu.FullRangeOptions()
-	if scanFast {
-		opts = naabu.DefaultOptions()
-	}
-	if scanPorts != "" {
-		opts.Ports = scanPorts
-	}
-	switch strings.ToLower(scanScanType) {
-	case "syn", "s":
-		opts.ScanType = "s"
-		// SYN retransmits are stateless and cheap (no socket is held, so
-		// they do not cost time budget the way connect retries do). On a
-		// host that drops probes under load a single try reads a dropped
-		// SYN-ACK as "closed" and loses real ports, so retry harder here —
-		// the opposite of the connect path, which keeps retries low to
-		// finish a full-range sweep in budget.
-		opts.Retries = naabu.SynRetries
-	case "connect", "c", "":
-		opts.ScanType = "c"
-	}
-	if scanRate > 0 {
-		opts.Rate = scanRate
-	}
-	if scanConcurrency > 0 {
-		opts.Concurrency = scanConcurrency
-	}
-	return opts
-}
-
-// nativePortList resolves the port set for the no-naabu fallback path.
-// Unlike naabu (which takes an nmap-format port string directly), the
-// native scanner needs an explicit []int, so --ports is parsed here.
+// nativePortList resolves the port set for the native scanner, which needs an explicit []int,
+// so --ports (nmap format) is parsed here.
 func nativePortList() ([]int, error) {
 	if scanPorts != "" {
 		return parsePortSpec(scanPorts)

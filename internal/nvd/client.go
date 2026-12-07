@@ -380,7 +380,7 @@ func (c *Client) writeCache(cpeName string, matches []CVEMatch) {
 	_ = os.WriteFile(path, data, 0o600)
 }
 
-// CPE22to23 converts a CPE 2.2 URI (as nmap/naabu and groma's banner
+// CPE22to23 converts a CPE 2.2 URI (as nmap and groma's banner
 // fingerprinter produce) to the CPE 2.3 formatted string that the NVD
 // API 2.0 requires. version is spliced into the version field; empty
 // means wildcard.
