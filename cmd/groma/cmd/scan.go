@@ -73,7 +73,7 @@ func init() {
 	scanCmd.Flags().IntVar(&scanConcurrency, "concurrency", 0, "max in-flight connections across the whole scan (0 = auto, ulimit-aware)")
 	scanCmd.Flags().IntVar(&scanHostConcurrency, "host-concurrency", 0, "how many hosts to analyse in parallel (0 = auto); the native scanner's connection budget is bounded globally and separately")
 	scanCmd.Flags().StringVar(&scanTargetFile, "target-file", "", "read additional targets (one host/CIDR/range per line; '-' reads stdin) in addition to any given as arguments")
-	scanCmd.Flags().StringVar(&scanScanType, "scan-type", "auto", "scan type: auto/connect (the native TCP-connect engine); syn is accepted for compatibility and runs connect")
+	scanCmd.Flags().StringVar(&scanScanType, "scan-type", "auto", "scan type: auto/connect (TCP-connect, no privileges) or syn (raw-socket half-open scan: Linux, IPv4, needs root/CAP_NET_RAW; falls back to connect otherwise)")
 	scanCmd.Flags().BoolVar(&scanPing, "ping", false, "host discovery: skip targets that don't answer a quick TCP probe (faster on sparse subnets; a host firewalled on all common ports will be skipped, so off by default)")
 	scanCmd.Flags().BoolVar(&scanUDP, "udp", true, "probe common UDP services (DNS, NTP, SNMP) with protocol-specific probes (on by default; only ports that give a valid reply are reported — no blind UDP sweep)")
 	scanCmd.Flags().IntVar(&scanRate, "rate", 0, "max new connections/sec, spread evenly (0 = unlimited). Set it to scan a host gently enough not to trip a rate-based block.")

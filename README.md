@@ -6,7 +6,7 @@ Network vulnerability scanner. Discovers open ports, fingerprints services, chec
 
 - **Targets** — hosts, URLs (reduced to their hostname), CIDR blocks, and IP ranges; `--target-file` (or stdin) for lists. Hosts scan in parallel under one global connection budget.
 - **Full range by default** — all 65535 TCP ports, not a top-N sample.
-- **Native engine** — groma's own TCP-connect scanner runs every scan; no external scanner (naabu, nmap) and no root required.
+- **Native engines** — groma's own TCP-connect scanner runs every scan by default (no external scanner, no root). `--scan-type syn` selects a native raw-socket half-open SYN scanner (Linux, IPv4, needs root or `CAP_NET_RAW`): replies are validated with a per-scan sequence cookie, silent ports are re-probed, and every SYN-open port is confirmed and banner-grabbed with a real handshake. Without privileges or on IPv6 it warns once and uses connect.
 - **Accurate, not sprayed** — every open port is confirmed with a real handshake; the connect timeout adapts to the target's measured RTT, so slow hosts aren't missed and fast ones aren't slowed; a full-range sweep dials every port once (common ports first), then re-dials only the timed-out ones within the remaining time budget, so a firewall that drops unused ports neither stalls the scan nor hides open ports behind a lost SYN; duplicates are collapsed. A scan that can't finish in its budget, a hostname that doesn't resolve, or a host that never answers on any port is flagged **incomplete** with a warning rather than reported as a clean host.
 - **Gentle when it needs to be** — full speed by default, but `--rate` caps new connections/sec (spread evenly, no burst) so a scan can stay under a defended host's rate-based block instead of getting the source IP banned.
 - **Service fingerprinting** — active NULL → port-guided (Redis, memcached, PostgreSQL, RDP) → HTTP → TLS probing with nmap-style banner matching, including binary MySQL/MariaDB greetings. A TLS mail port (SMTPS/IMAPS/POP3S) is identified by its greeting, not mislabelled `https`; one identified port never stops its neighbours from being probed.
@@ -57,7 +57,7 @@ scan.
 It adapts to its environment on its own:
 
 - **Default** → the native connect scanner: reliable, deterministic, no
-  external binary and no root. The round-trip time to the target sizes the
+  external binary and no root. `--scan-type syn` (as root) swaps in the SYN scanner. The round-trip time to the target sizes the
   dial timeout automatically.
 - **`GROMA_SSH_*` set** → runs the credentialed package audit too, which
   confirms version-based findings against the real installed versions.

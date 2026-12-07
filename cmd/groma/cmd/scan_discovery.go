@@ -83,16 +83,18 @@ func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check,
 		discovered map[string]*hostDiscovery
 		incomplete bool
 	)
-	// The native TCP-connect scanner is the only engine: it is fully under
-	// groma's control and deterministic, and needs no external binary or
-	// privileges. A SYN scan would need raw sockets, so --scan-type syn is
-	// accepted for compatibility but runs the connect scanner.
-	if st := strings.ToLower(scanScanType); st == "syn" || st == "s" {
-		fmt.Fprintln(os.Stderr, "groma: note: --scan-type syn is no longer supported (the external engine was removed); running the native connect scanner")
-	}
+	// Engine: the native TCP-connect scanner by default (no privileges, no
+	// external binary). --scan-type syn selects the native raw-socket SYN
+	// scanner, which needs root/CAP_NET_RAW and an IPv4 target; where it is
+	// unavailable each host falls back to connect, with a single warning.
 	if verbose {
-		fmt.Fprintln(os.Stderr, "groma: native TCP-connect scanner")
+		if wantSYN() {
+			fmt.Fprintln(os.Stderr, "groma: native SYN scanner (falls back to connect when raw sockets are unavailable)")
+		} else {
+			fmt.Fprintln(os.Stderr, "groma: native TCP-connect scanner")
+		}
 	}
+
 	// --resume: hosts already finished in a previous (interrupted) run are
 	// restored from the checkpoint instead of being scanned again.
 	var cp *checkpoint
@@ -342,7 +344,19 @@ func discoverNative(ctx context.Context, hosts []string) (map[string]*hostDiscov
 				Gate:        gate,    // shared global concurrency budget
 				Limiter:     limiter, // shared global rate cap (nil = unlimited)
 			}
-			results, err := sc.Scan(scanCtx, host, ports)
+			var results []discovery.PortResult
+			var err error
+			if wantSYN() && !synDisabled.Load() {
+				results, err = sc.ScanSYN(scanCtx, host, ports)
+				if errors.Is(err, discovery.ErrSYNUnavailable) {
+					if synDisabled.CompareAndSwap(false, true) {
+						fmt.Fprintf(os.Stderr, "groma: WARNING: %v; using the connect scanner instead\n", err)
+					}
+					results, err = sc.Scan(scanCtx, host, ports)
+				}
+			} else {
+				results, err = sc.Scan(scanCtx, host, ports)
+			}
 			hostIncomplete := false
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "groma: %s: %v\n", host, err)
@@ -385,6 +399,16 @@ func discoverNative(ctx context.Context, hosts []string) (map[string]*hostDiscov
 	}
 	wg.Wait()
 	return out, incomplete
+}
+
+// synDisabled is set once a SYN scan proves unavailable (no raw sockets), so
+// the remaining hosts skip straight to connect without repeating the warning.
+var synDisabled atomic.Bool
+
+// wantSYN reports whether --scan-type asks for the raw-socket SYN scanner.
+func wantSYN() bool {
+	st := strings.ToLower(scanScanType)
+	return st == "syn" || st == "s"
 }
 
 // checkResolvable returns an error if host is a name that does not resolve.
