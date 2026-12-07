@@ -154,3 +154,23 @@ func TestEnrichWithProbesProbesOtherPortsEvenWhenOneIsIdentified(t *testing.T) {
 		t.Errorf("the already-identified port keeps exactly its own observation: %+v", hd.observations)
 	}
 }
+
+func TestHasWinRMPortOnlyWhenListenerOpen(t *testing.T) {
+	old := scanWinRMPort
+	defer func() { scanWinRMPort = old }()
+	scanWinRMPort = 0
+	open := func(ports ...int) *hostDiscovery {
+		hd := &hostDiscovery{}
+		for _, p := range ports {
+			hd.portResults = append(hd.portResults, discovery.PortResult{Port: p, Open: true})
+		}
+		return hd
+	}
+	if hasWinRMPort(open(22, 80)) || !hasWinRMPort(open(5986)) || !hasWinRMPort(open(5985, 443)) {
+		t.Error("WinRM audit must run only on hosts with 5985/5986 open")
+	}
+	scanWinRMPort = 15986
+	if hasWinRMPort(open(5986)) || !hasWinRMPort(open(15986)) {
+		t.Error("an explicit --winrm-port replaces the defaults")
+	}
+}

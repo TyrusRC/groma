@@ -43,6 +43,11 @@ var (
 	scanSSHKnownHosts      string
 	scanSSHInsecureHostKey bool
 
+	scanWinRM         bool
+	scanWinRMHTTP     bool
+	scanWinRMInsecure bool
+	scanWinRMPort     int
+
 	scanCheckDefaultCreds bool
 
 	scanTLSCheck bool
@@ -84,6 +89,10 @@ func init() {
 	scanCmd.Flags().IntVar(&scanSSHPort, "ssh-port", 22, "SSH port for --ssh-audit")
 	scanCmd.Flags().StringVar(&scanSSHKnownHosts, "ssh-known-hosts", "", "known_hosts path for --ssh-audit host key verification (default: ~/.ssh/known_hosts)")
 	scanCmd.Flags().BoolVar(&scanSSHInsecureHostKey, "ssh-insecure-host-key", false, "skip SSH host key verification for --ssh-audit (opt-in, lab/first-connect targets only — vulnerable to MITM)")
+	scanCmd.Flags().BoolVar(&scanWinRM, "winrm-audit", false, "credentialed Windows check: inventory installed products over WinRM and version-match them (needs GROMA_WINRM_USER + GROMA_WINRM_PASSWORD env vars; runs only on hosts with 5985/5986 open)")
+	scanCmd.Flags().BoolVar(&scanWinRMHTTP, "winrm-http", false, "use plaintext WinRM on 5985 (NTLM-sealed) instead of HTTPS on 5986")
+	scanCmd.Flags().BoolVar(&scanWinRMInsecure, "winrm-insecure", false, "skip WinRM HTTPS certificate verification (opt-in, lab targets only — vulnerable to MITM)")
+	scanCmd.Flags().IntVar(&scanWinRMPort, "winrm-port", 0, "WinRM port for --winrm-audit (default 5986, or 5985 with --winrm-http)")
 	scanCmd.Flags().BoolVar(&scanCheckDefaultCreds, "check-default-creds", true, "bounded default-credential check for discovered services (on by default; --check-default-creds=false to skip); well-known vendor defaults only, stops on first hit, never sprays")
 	scanCmd.Flags().BoolVar(&scanTLSCheck, "tls-check", true, "inspect TLS ports for expired/self-signed certificates and deprecated protocols (TLS 1.0/1.1); on by default, actively-proven findings only")
 	scanCmd.Flags().BoolVar(&scanSSHAlgos, "ssh-algos", true, "inspect SSH servers for deprecated key-exchange/cipher/MAC algorithms via a pre-auth KEXINIT read; on by default")
@@ -101,6 +110,7 @@ func init() {
 	for _, hidden := range []string{
 		"scan-type", "udp", "nvd", "check-default-creds",
 		"tls-check", "ssh-algos",
+		"winrm-audit", "winrm-http", "winrm-insecure", "winrm-port",
 		"ssh-audit", "ssh-port", "ssh-known-hosts", "ssh-insecure-host-key",
 		"checks", "concurrency", "host-concurrency", "rate", "timeout",
 		"nvd-api-key", "nvd-cache", "haruspex-url", "no-triage",
@@ -269,6 +279,12 @@ func resolveAutoDefaults(cmd *cobra.Command) {
 	// wants a credentialed audit; enable it automatically (it also
 	// confirms version-based findings against real package versions,
 	// resolving the "unproven" ones) unless they set the flag themselves.
+	if !cmd.Flags().Changed("winrm-audit") && os.Getenv("GROMA_WINRM_USER") != "" {
+		scanWinRM = true
+		if verbose {
+			fmt.Fprintln(os.Stderr, "groma: GROMA_WINRM_USER set → running credentialed WinRM audit on Windows hosts")
+		}
+	}
 	if !cmd.Flags().Changed("ssh-audit") && os.Getenv("GROMA_SSH_USER") != "" {
 		scanSSHAudit = true
 		if verbose {

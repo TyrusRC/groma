@@ -14,6 +14,7 @@ Network vulnerability scanner. Discovers open ports, fingerprints services, chec
 - **CVE matching** — built-in YAML checks plus live NVD lookup with CPE matching and on-disk caching (`--nvd`). Fewer false positives: a CVE is never emitted without a concrete version, duplicates across sources are collapsed, and version-based matches on distro-packaged hosts are flagged *unproven* (distros backport fixes) — `--ssh-audit` confirms against real package versions.
 - **Default credentials** — wire protocols and common HTTP services, vendor defaults only ([SecLists](https://github.com/danielmiessler/SecLists)).
 - **Credentialed audit** — SSH in and match installed `dpkg`/`rpm` versions through the same CVE engine.
+- **Windows credentialed audit** — WinRM (NTLM; HTTPS by default, or NTLM-sealed HTTP) inventories the OS build and installed products and matches them through the same check engine. Set `GROMA_WINRM_USER` / `GROMA_WINRM_PASSWORD`; it runs only on hosts with 5985/5986 open. Verified against fixed-script parsing and an unreachable endpoint; not yet exercised against a live Windows host.
 - **Compliance** — Tenable `.audit` CIS/DISA-STIG policies over SSH.
 - **Triage** — optional [Haruspex](https://github.com/TyrusRC/haruspex) confidence scoring, fail-open.
 - **Output** — text (grouped by host, worst-first, color in a terminal), JSON, SARIF 2.1.0, CSV (formula-injection safe) and a self-contained HTML page.

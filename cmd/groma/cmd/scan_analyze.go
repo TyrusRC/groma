@@ -54,6 +54,19 @@ func analyzeHost(ctx context.Context, host string, hd *hostDiscovery, checkList 
 		}
 	}
 
+	if scanWinRM && hasWinRMPort(hd) {
+		winObs, err := audit.QueryWindows(scanCtx, host, audit.WinCredentialsFromEnv(), audit.WinOptions{
+			HTTP:               scanWinRMHTTP,
+			Port:               scanWinRMPort,
+			InsecureSkipVerify: scanWinRMInsecure,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "groma: %s: WinRM audit skipped: %v\n", host, err)
+		} else {
+			findings = append(findings, checks.Evaluate(checkList, winObs)...)
+		}
+	}
+
 	if compliancePolicy != nil {
 		complianceFindings, err := runCompliance(scanCtx, host, compliancePolicy)
 		if err != nil {
@@ -339,4 +352,19 @@ func queryNVD(ctx context.Context, observations []checks.Observation) core.Findi
 		}
 	}
 	return findings
+}
+
+// hasWinRMPort reports whether the host exposes a WinRM listener, so the
+// credentialed audit is attempted only where it can work.
+func hasWinRMPort(hd *hostDiscovery) bool {
+	want := map[int]bool{5985: true, 5986: true}
+	if scanWinRMPort > 0 {
+		want = map[int]bool{scanWinRMPort: true}
+	}
+	for _, r := range hd.portResults {
+		if r.Open && want[r.Port] {
+			return true
+		}
+	}
+	return false
 }
