@@ -16,7 +16,8 @@ Network vulnerability scanner. Discovers open ports, fingerprints services, chec
 - **Credentialed audit** — SSH in and match installed `dpkg`/`rpm` versions through the same CVE engine.
 - **Compliance** — Tenable `.audit` CIS/DISA-STIG policies over SSH.
 - **Triage** — optional [Haruspex](https://github.com/TyrusRC/haruspex) confidence scoring, fail-open.
-- **Output** — text (grouped by host, worst-first, color in a terminal), JSON, SARIF 2.1.0.
+- **Output** — text (grouped by host, worst-first, color in a terminal), JSON, SARIF 2.1.0, CSV (formula-injection safe) and a self-contained HTML page.
+- **Diff** — `groma diff old.json new.json` lists what is new, resolved, or changed in severity between two scans; `--fail-on-new <sev>` gates CI on regressions only.
 
 ## Install
 
@@ -77,7 +78,7 @@ The common ones — most scans need none of them:
 --target-file <file>    read targets (one host/CIDR/range per line; '-' = stdin)
 --compliance <file>     run a Tenable .audit CIS/DISA-STIG policy over SSH
 --fail-on <sev>         exit 2 on a confirmed finding at/above severity (low|medium|high|critical)
---format <fmt>          text | json | sarif
+--format <fmt>          text | json | sarif | csv | html
 -o, --output <file>     output file
 -v, --verbose           verbose output
 ```

@@ -65,7 +65,7 @@ func init() {
 	scanCmd.Flags().StringVar(&scanPorts, "ports", "", "explicit port list/range (nmap format, e.g. \"80,443\" or \"1-1000\"); overrides --fast")
 	scanCmd.Flags().BoolVar(&scanFast, "fast", false, "scan only a top-N ports subset instead of the full 1-65535 default (quicker, NOT exhaustive)")
 	scanCmd.Flags().StringVar(&scanChecksDir, "checks", "", "directory of check YAML files to load and match (default: none — port/service discovery only)")
-	scanCmd.Flags().StringVar(&scanFormat, "format", "text", "output format: text, json, sarif")
+	scanCmd.Flags().StringVar(&scanFormat, "format", "text", "output format: text, json, sarif, csv, html")
 	scanCmd.Flags().StringVar(&scanFailOn, "fail-on", "", "exit code 2 if a finding at or above this severity is found (none|low|medium|high|critical); unproven version-based findings are excluded unless --fail-on-unproven")
 	scanCmd.Flags().BoolVar(&scanFailOnUnproven, "fail-on-unproven", false, "also count unproven (version-based, possibly backport-patched) findings toward --fail-on")
 	scanCmd.Flags().DurationVar(&scanTimeout, "timeout", 5*time.Minute, "scan timeout budget per host")
@@ -236,10 +236,14 @@ func writeReport(report *reporting.Report) error {
 		writeErr = report.WriteJSON(w)
 	case "sarif":
 		writeErr = report.WriteSARIF(w)
+	case "csv":
+		writeErr = report.WriteCSV(w)
+	case "html":
+		writeErr = report.WriteHTML(w)
 	case "text", "":
 		writeErr = report.WriteText(w)
 	default:
-		return fmt.Errorf("unknown --format %q (want text, json, or sarif)", scanFormat)
+		return fmt.Errorf("unknown --format %q (want text, json, sarif, csv, or html)", scanFormat)
 	}
 	if writeErr != nil {
 		return fmt.Errorf("writing report: %w", writeErr)

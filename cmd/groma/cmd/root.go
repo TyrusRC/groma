@@ -39,6 +39,10 @@ Examples:
   # CI gate: fail the build (exit code 2) on a high-or-above finding
   groma scan --checks ./checks --fail-on high 10.0.0.5`,
 	Version: version,
+	// main prints the returned error once; without these cobra also dumps the
+	// usage text and repeats the error on every runtime failure or CI gate.
+	SilenceUsage:  true,
+	SilenceErrors: true,
 }
 
 // Execute adds all child commands to the root command and runs it.
