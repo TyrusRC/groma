@@ -1,0 +1,132 @@
+# Publishes the assets `groma update` expects (see internal/selfupdate/release.go
+# and internal/updater/updater.go):
+#   groma_<GOOS>_<GOARCH>[.exe]   + .sha256 + .sig
+#   groma-checks.tar.gz           + .sha256 + .sig
+# Signatures are detached ed25519 over the raw file bytes. The private key
+# exists only in the `sign` job (repository secret GROMA_SIGNING_KEY); the
+# build jobs never see it.
+#
+# Third-party actions are pinned to a major tag here; pin to full commit SHAs
+# before relying on this for production releases.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test -race ./...
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - { goos: linux, goarch: amd64 }
+          - { goos: linux, goarch: arm64 }
+          - { goos: darwin, goarch: amd64 }
+          - { goos: darwin, goarch: arm64 }
+          - { goos: windows, goarch: amd64 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
+          TAG: ${{ github.ref_name }}
+        run: |
+          ext=""; [ "$GOOS" = windows ] && ext=".exe"
+          mkdir -p dist
+          go build -trimpath \
+            -ldflags "-s -w -X github.com/TyrusRC/groma/cmd/groma/cmd.version=${TAG#v}" \
+            -o "dist/groma_${GOOS}_${GOARCH}${ext}" ./cmd/groma
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/*
+          if-no-files-found: error
+
+  bundle:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Package the check bundle
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir -p dist stage
+          cp checks/examples/*.yaml stage/
+          printf '%s\n' "${TAG#v}" > stage/VERSION
+          tar -C stage --sort=name --owner=0 --group=0 --numeric-owner \
+              -czf dist/groma-checks.tar.gz .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: checks-bundle
+          path: dist/groma-checks.tar.gz
+          if-no-files-found: error
+
+  sign:
+    needs: [build, bundle]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Checksums and signatures
+        env:
+          GROMA_SIGNING_KEY: ${{ secrets.GROMA_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$GROMA_SIGNING_KEY" || { echo "GROMA_SIGNING_KEY secret is not set"; exit 1; }
+          cd artifacts
+          for f in groma_* groma-checks.tar.gz; do
+            sha256sum "$f" | awk '{print $1}' > "$f.sha256"
+          done
+          cd ..
+          go run ./tools/sign sign artifacts/groma_* artifacts/groma-checks.tar.gz
+          ls -l artifacts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: artifacts/*
+          if-no-files-found: error
+
+  publish:
+    needs: sign
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: artifacts
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh release create "$TAG" artifacts/* --repo "$REPO" --title "$TAG" --generate-notes
