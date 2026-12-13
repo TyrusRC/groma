@@ -1,0 +1,165 @@
+# groma network-device signatures.
+#
+# Matched against the MIB-II system group an SNMP agent returns: sysDescr.0
+# (free text) and sysObjectID.0 (the vendor's enterprise OID,
+# 1.3.6.1.4.1.<enterprise>...). Parsed once at startup with strict
+# validation (unknown keys, bad regexes, duplicate names are fatal; see
+# devices.go).
+#
+# Signatures are tried top to bottom and the FIRST match wins, so a specific
+# signature (IOS XE) must precede a broader one (IOS), and the
+# enterprise-only vendor fallbacks come last.
+#
+#   name        unique signature id (lowercase, [a-z0-9_.-])
+#   vendor      vendor name for the report
+#   product     product name; used as the check-engine product, so spell it
+#               the way a check's service.product would. Optional for an
+#               enterprise-only fallback (vendor known, product not).
+#   family      router | switch | firewall | printer | ups | storage | os |
+#               wireless | load-balancer | network
+#   descr       regex on the sanitized sysDescr; an optional (?P<version>...)
+#               group captures the software version
+#   enterprise  IANA private enterprise number the sysObjectID must sit under
+#   cpe         base CPE 2.2 URI (cpe:/part:vendor:product, no version). Set
+#               ONLY when the captured version is the product version that
+#               CPE names; without a cpe no observation is fed to the check
+#               engine or NVD (the device is reported, not CVE-matched).
+#
+# At least one of descr/enterprise is required; when both are set both must
+# match. Only formats verified against real agents belong here: sysDescr is
+# attacker-controlled text, and a wrong version capture is a false CVE.
+version: 1
+
+signatures:
+  # IOS XE, named explicitly: "Cisco IOS XE Software, Version 16.09.04",
+  # "Cisco IOS Software, IOS-XE Software, Catalyst 4500 L3 Switch Software
+  # (cat4500e-UNIVERSALK9-M), Version 03.06.06.E RELEASE SOFTWARE (fc1)",
+  # "Cisco IOS Software [Amsterdam], Catalyst L3 Switch Software
+  # (CAT9K_IOSXE), Version 17.3.4, RELEASE SOFTWARE (fc3)".
+  - name: cisco-ios-xe
+    vendor: Cisco
+    product: Cisco IOS XE
+    family: network
+    descr: '^Cisco (?:IOS[ -]XE Software|IOS Software.*(?:IOS[ -]XE|IOSXE)).*?Version (?P<version>[0-9][0-9A-Za-z.]*[0-9A-Za-z])'
+    cpe: cpe:/o:cisco:ios_xe
+
+  # IOS XE 16.x/17.x often reports only "Cisco IOS Software [Fuji], ASR1000
+  # Software (X86_64_LINUX_IOSD-UNIVERSALK9-M), Version 16.9.4, ...". Classic
+  # IOS never went past 15.x and always uses train notation "15.2(4)M", so a
+  # dotted 16+ version is IOS XE.
+  - name: cisco-ios-xe-dotted
+    vendor: Cisco
+    product: Cisco IOS XE
+    family: network
+    descr: '^Cisco IOS Software.*?Version (?P<version>(?:1[6-9]|[2-9][0-9])\.[0-9]{1,2}\.[0-9]{1,2}[a-z]?)\b'
+    cpe: cpe:/o:cisco:ios_xe
+
+  # Classic IOS: "Cisco IOS Software, C2960 Software (C2960-LANBASEK9-M),
+  # Version 12.2(55)SE5, RELEASE SOFTWARE (fc1)" and the older
+  # "Cisco Internetwork Operating System Software IOS (tm) C2600 Software
+  # (C2600-IK9O3S-M), Version 12.3(26), RELEASE SOFTWARE (fc2)". The version
+  # must be train notation.
+  - name: cisco-ios
+    vendor: Cisco
+    product: Cisco IOS
+    family: network
+    descr: '^Cisco (?:IOS Software|Internetwork Operating System Software).*?Version (?P<version>[0-9]{1,2}\.[0-9]{1,2}\([0-9A-Za-z.]+\)[0-9A-Za-z.]*)'
+    cpe: cpe:/o:cisco:ios
+
+  # NX-OS: "Cisco NX-OS(tm) n9000, Software (n9000-dk9), Version 9.3(9),
+  # RELEASE SOFTWARE Copyright ..." / "... Version 7.3(8)N1(1), ...".
+  - name: cisco-nx-os
+    vendor: Cisco
+    product: Cisco NX-OS
+    family: switch
+    descr: '^Cisco NX-OS.*?Version (?P<version>[0-9]{1,2}\.[0-9]{1,2}\([0-9A-Za-z.]+\)(?:[0-9A-Za-z.]+\([0-9A-Za-z.]+\))?)'
+    cpe: cpe:/o:cisco:nx-os
+
+  # Junos: "Juniper Networks, Inc. ex2200-24t-4g Ethernet Switch, kernel
+  # JUNOS 12.3R6.6, Build date: ..." / "... srx240h internet router, kernel
+  # JUNOS 12.1X44-D35.5 #0: ...".
+  - name: juniper-junos
+    vendor: Juniper
+    product: Juniper Junos
+    family: network
+    descr: '^Juniper Networks, Inc\. .*?\bkernel JUNOS (?P<version>[0-9]{1,2}\.[0-9][0-9A-Za-z.-]*[0-9A-Za-z])'
+    cpe: cpe:/o:juniper:junos
+
+  # MikroTik reports only the board: "RouterOS RB951Ui-2HnD". The RouterOS
+  # version is not in the system group.
+  - name: mikrotik-routeros
+    vendor: MikroTik
+    product: MikroTik RouterOS
+    family: router
+    descr: '^RouterOS \S+'
+    enterprise: 14988
+
+  # HPE ProCurve / Aruba switches: "ProCurve J9086A Switch 2610-24/12PWR,
+  # revision R.11.30, ROM R.10.06 (...)", "HP J9773A 2530-24G-PoEP Switch,
+  # revision YA.16.02.0012, ROM YA.15.13 (...)". No cpe: the CPE naming for
+  # these firmware lines is not consistent in NVD.
+  - name: hp-procurve
+    vendor: HPE
+    product: ProCurve / ArubaOS-Switch
+    family: switch
+    descr: '^(?:ProCurve|HP|Aruba) J[0-9]{4}[A-Z]\b.*?\brevision (?P<version>[A-Z]{1,2}\.[0-9]{1,2}\.[0-9]{1,2}(?:\.[0-9]{1,4})?)'
+
+  # APC Network Management Card: "APC Web/SNMP Management Card (MB:v4.1.0
+  # PF:v6.4.6 PN:apc_hw05_aos_646.bin ...)"; PF is the AOS firmware.
+  - name: apc-nmc
+    vendor: APC
+    product: APC Network Management Card AOS
+    family: ups
+    descr: '^APC Web/SNMP Management Card \(.*?\bPF:v(?P<version>[0-9]+\.[0-9]+\.[0-9]+)'
+
+  # Windows SNMP service: "Hardware: Intel64 Family 6 Model 85 Stepping 7
+  # AT/AT COMPATIBLE - Software: Windows Version 6.3 (Build 9600
+  # Multiprocessor Free)". The NT version is shared by client and server
+  # editions, so no cpe.
+  - name: windows
+    vendor: Microsoft
+    product: Windows
+    family: os
+    descr: '^Hardware: .*Software: Windows Version (?P<version>[0-9]+\.[0-9]+)'
+
+  # Net-SNMP on Linux reports uname: "Linux host 5.10.0-21-amd64 #1 SMP
+  # Debian ...". That is the kernel, not the Net-SNMP version, and distro
+  # kernels backport fixes, so no cpe.
+  - name: linux
+    vendor: Linux
+    product: Linux kernel
+    family: os
+    descr: '^Linux \S+ (?P<version>[0-9]+\.[0-9]+(?:\.[0-9]+)?)'
+
+  # Enterprise-only fallbacks: the vendor is known from sysObjectID, the
+  # product and version are not.
+  - {name: ent-cisco, vendor: Cisco, family: network, enterprise: 9}
+  - {name: ent-hp, vendor: HP, family: network, enterprise: 11}
+  - {name: ent-xerox, vendor: Xerox, family: printer, enterprise: 253}
+  - {name: ent-microsoft, vendor: Microsoft, family: os, enterprise: 311}
+  - {name: ent-apc, vendor: APC, family: ups, enterprise: 318}
+  - {name: ent-ricoh, vendor: Ricoh, family: printer, enterprise: 367}
+  - {name: ent-lexmark, vendor: Lexmark, family: printer, enterprise: 641}
+  - {name: ent-dell, vendor: Dell, family: network, enterprise: 674}
+  - {name: ent-epson, vendor: Epson, family: printer, enterprise: 1248}
+  - {name: ent-kyocera, vendor: Kyocera, family: printer, enterprise: 1347}
+  - {name: ent-canon, vendor: Canon, family: printer, enterprise: 1602}
+  - {name: ent-extreme, vendor: Extreme Networks, family: switch, enterprise: 1916}
+  - {name: ent-foundry, vendor: Brocade (Foundry), family: switch, enterprise: 1991}
+  - {name: ent-huawei, vendor: Huawei, family: network, enterprise: 2011}
+  - {name: ent-ucd-snmp, vendor: Net-SNMP (UCD), family: os, enterprise: 2021}
+  - {name: ent-brother, vendor: Brother, family: printer, enterprise: 2435}
+  - {name: ent-checkpoint, vendor: Check Point, family: firewall, enterprise: 2620}
+  - {name: ent-juniper, vendor: Juniper, family: network, enterprise: 2636}
+  - {name: ent-f5, vendor: F5, family: load-balancer, enterprise: 3375}
+  - {name: ent-netgear, vendor: Netgear, family: switch, enterprise: 4526}
+  - {name: ent-force10, vendor: Force10 (Dell), family: switch, enterprise: 6027}
+  - {name: ent-synology, vendor: Synology, family: storage, enterprise: 6574}
+  - {name: ent-net-snmp, vendor: Net-SNMP, family: os, enterprise: 8072}
+  - {name: ent-sonicwall, vendor: SonicWall, family: firewall, enterprise: 8741}
+  - {name: ent-fortinet, vendor: Fortinet, family: firewall, enterprise: 12356}
+  - {name: ent-aruba, vendor: Aruba, family: wireless, enterprise: 14823}
+  - {name: ent-mikrotik, vendor: MikroTik, family: router, enterprise: 14988}
+  - {name: ent-paloalto, vendor: Palo Alto Networks, family: firewall, enterprise: 25461}
+  - {name: ent-arista, vendor: Arista, family: switch, enterprise: 30065}
+  - {name: ent-ubiquiti, vendor: Ubiquiti, family: network, enterprise: 41112}

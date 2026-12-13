@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/TyrusRC/groma/internal/core"
 	"github.com/TyrusRC/groma/internal/creds"
 	"github.com/TyrusRC/groma/internal/detection/legacyprotocol"
+	"github.com/TyrusRC/groma/internal/devices"
 	"github.com/TyrusRC/groma/internal/discovery"
 	"github.com/TyrusRC/groma/internal/intel"
 	"github.com/TyrusRC/groma/internal/nvd"
@@ -46,8 +48,21 @@ func analyzeHost(ctx context.Context, host string, hd *hostDiscovery, checkList 
 	// NVD is deliberately NOT run here — it runs once for the whole scan
 	// in scanTargets so one rate-limit budget covers every host.
 
+	var snmpFound map[int]string
 	if scanCheckDefaultCreds {
-		findings = append(findings, checkDefaultCreds(scanCtx, host, hd.svcCandidates)...)
+		var credFindings core.Findings
+		credFindings, snmpFound = checkDefaultCreds(scanCtx, host, hd.svcCandidates)
+		findings = append(findings, credFindings...)
+	}
+
+	deviceFindings, deviceObs := identifySNMPDevices(scanCtx, host, hd.svcCandidates, snmpFound, creds.SNMPCommunitiesFromEnv())
+	findings = append(findings, deviceFindings...)
+	if len(deviceObs) > 0 {
+		findings = append(findings, checks.Evaluate(checkList, deviceObs)...)
+		// Appended to the host's observations so the scan-wide NVD pass
+		// (run after every analyzeHost returns) and the --resume
+		// checkpoint both see the device identity.
+		hd.observations = append(hd.observations, deviceObs...)
 	}
 
 	if scanSSHAudit {
@@ -118,6 +133,7 @@ var weaknessMeta = map[string]struct {
 	"ssh-weak-kex":               {core.SeverityMedium, "Weak SSH key exchange offered", "CWE-326", "Disable SHA-1 and 1024-bit-group key exchanges; prefer curve25519-sha256."},
 	"ssh-weak-cipher":            {core.SeverityMedium, "Weak SSH cipher offered", "CWE-327", "Disable arcfour, CBC-mode and 3DES ciphers; prefer AES-GCM or chacha20-poly1305."},
 	"ssh-weak-mac":               {core.SeverityLow, "Weak SSH MAC offered", "CWE-328", "Disable MD5-based and 96-bit MACs; prefer the hmac-sha2-*-etm algorithms."},
+	snmpDeviceFindingID:          {core.SeverityInfo, "Network device identified via SNMP", "", "Restrict SNMP to management networks, prefer SNMPv3 with authPriv, and replace default or guessable community strings."},
 }
 
 // checkHygiene runs the actively-proven TLS and SSH configuration probes
@@ -212,9 +228,9 @@ func runCompliance(ctx context.Context, host string, policy *compliance.Policy) 
 // style: well-known vendor defaults only, stop on first hit, never a
 // spray) against every distinct (port, service) candidate that has a
 // registered checker. Unsupported services are silently skipped — see
-// internal/creds.Checkers.
-func checkDefaultCreds(ctx context.Context, host string, candidates []svcCandidate) core.Findings {
-	var findings core.Findings
+// internal/creds.Checkers. snmpCommunities maps each SNMP port to the
+// default community it accepted, for read-only device identification.
+func checkDefaultCreds(ctx context.Context, host string, candidates []svcCandidate) (findings core.Findings, snmpCommunities map[int]string) {
 	seen := make(map[string]bool)
 	for _, c := range candidates {
 		if c.Service == "" {
@@ -250,8 +266,14 @@ func checkDefaultCreds(ctx context.Context, host string, candidates []svcCandida
 		f.CWE = []string{"CWE-798"}
 		f.Remediation = "Change the default credentials immediately and disable any default accounts that are not required."
 		findings = append(findings, f)
+		if hit.Service == "snmp" {
+			if snmpCommunities == nil {
+				snmpCommunities = map[int]string{}
+			}
+			snmpCommunities[c.Port] = hit.Password
+		}
 	}
-	return findings
+	return findings, snmpCommunities
 }
 
 // markBackportUnproven flags a version-based finding as unconfirmed and
@@ -310,6 +332,7 @@ func lookupNVDWith(ctx context.Context, client nvdQuerier, observations []checks
 		obs   []checks.Observation
 	}
 	seen := map[string]*cpeObs{}
+	trainNoted := map[string]bool{}
 	var order []string
 	for _, obs := range observations {
 		// Without a concrete version the CPE collapses to a product
@@ -319,6 +342,17 @@ func lookupNVDWith(ctx context.Context, client nvdQuerier, observations []checks
 		if strings.TrimSpace(obs.Version) == "" {
 			if verbose {
 				fmt.Fprintf(os.Stderr, "groma: nvd: skipping %s on %s:%d (no version identified)\n", obs.Product, obs.Host, obs.Port)
+			}
+			continue
+		}
+		if devices.HasTrainNotation(obs.Version) {
+			// Cisco train notation ("15.2(4)M") has no safe CPE 2.3 form on
+			// the NVD path (parentheses are refused by its version
+			// allowlist); say so once instead of sending a malformed name.
+			note := obs.Product + " " + obs.Version
+			if !trainNoted[note] {
+				trainNoted[note] = true
+				fmt.Fprintf(os.Stderr, "groma: nvd: skipping %s %s: parenthesised (train-notation) versions are not supported for NVD CPE matching; only bundled checks apply\n", obs.Product, obs.Version)
 			}
 			continue
 		}
@@ -441,4 +475,153 @@ func enrichWithIntelFrom(ctx context.Context, src intel.Source, findings core.Fi
 		fmt.Fprintf(os.Stderr, "groma: intel: %d distinct CVE(s) checked, %d finding(s) in CISA KEV\n", res.CVEs, kev)
 	}
 	return res
+}
+
+// snmpDeviceFindingID is the informational finding for an SNMP-identified
+// network device.
+const snmpDeviceFindingID = "snmp-device-identified"
+
+// snmpDefaultPort is where operator-supplied communities are tried when
+// discovery saw no SNMP agent: discovery's UDP probe only speaks "public",
+// so a device with a private community is otherwise invisible.
+const snmpDefaultPort = 161
+
+// querySNMPSystem is the read-only system-group query (a var for tests).
+var querySNMPSystem = creds.QuerySNMPSystem
+
+// identifySNMPDevices reads the SNMP system group (sysDescr, sysObjectID,
+// sysName, sysUpTime — GetRequest only) from each SNMP port it has a
+// community for: one the default-credential check confirmed (found, by
+// port) or one the operator supplied in GROMA_SNMP_COMMUNITY. Each
+// answering agent yields an informational finding and, when a device
+// signature captured a CPE-backed version, an Observation for the check
+// engine and NVD.
+func identifySNMPDevices(ctx context.Context, host string, candidates []svcCandidate, found map[int]string, envCommunities []string) (core.Findings, []checks.Observation) {
+	ports := snmpPorts(candidates, found, len(envCommunities) > 0)
+	var findings core.Findings
+	var observations []checks.Observation
+	for _, port := range ports {
+		communities := orderedCommunities(found[port], envCommunities)
+		if len(communities) == 0 {
+			continue
+		}
+		info, err := querySNMPSystem(ctx, host, port, communities)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "groma: %s: SNMP device identification on udp/%d: %v\n", host, port, err)
+			continue
+		}
+		if info == nil {
+			continue
+		}
+		f, obs := snmpDeviceResult(host, port, info)
+		findings = append(findings, f)
+		if obs != nil {
+			observations = append(observations, *obs)
+		}
+	}
+	return findings, observations
+}
+
+// snmpPorts returns, ascending and de-duplicated, the SNMP ports to query:
+// every port with a confirmed community, and — only when the operator
+// supplied communities — every SNMP candidate port plus the default port.
+func snmpPorts(candidates []svcCandidate, found map[int]string, haveEnv bool) []int {
+	set := map[int]bool{}
+	for port := range found {
+		set[port] = true
+	}
+	if haveEnv {
+		set[snmpDefaultPort] = true
+		for _, c := range candidates {
+			if c.Service == "snmp" && c.Protocol != "tcp" {
+				set[c.Port] = true
+			}
+		}
+	}
+	ports := make([]int, 0, len(set))
+	for port := range set {
+		ports = append(ports, port)
+	}
+	sort.Ints(ports)
+	return ports
+}
+
+// orderedCommunities puts a confirmed community first, then the operator's,
+// without duplicates.
+func orderedCommunities(confirmed string, env []string) []string {
+	var out []string
+	if confirmed != "" {
+		out = append(out, confirmed)
+	}
+	for _, c := range env {
+		if c != confirmed {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// snmpDeviceResult renders one agent's system group as a finding and, when
+// a device signature produced a CPE-backed version, an observation. Every
+// agent-supplied string is sanitized and capped; the community is masked.
+func snmpDeviceResult(host string, port int, info *creds.SNMPSystemInfo) (*core.Finding, *checks.Observation) {
+	descr := devices.SanitizeDescr(info.SysDescr)
+	name := devices.SanitizeName(info.SysName)
+	objectID := devices.SanitizeName(info.SysObjectID)
+	id, identified := devices.Identify(info.SysDescr, info.SysObjectID)
+
+	m := weaknessMeta[snmpDeviceFindingID]
+	f := core.NewFinding(snmpDeviceFindingID, m.Sev)
+	f.Tool = "groma"
+	f.Host, f.Port, f.Protocol, f.Service = host, port, "udp", "snmp"
+	f.Title = m.Title
+	f.Remediation = m.Remediation
+
+	label := "an unrecognised device"
+	if identified {
+		label = strings.TrimSpace(id.Vendor + " " + strings.TrimPrefix(id.Product, id.Vendor+" "))
+		if id.Product != "" {
+			f.Product = id.Product
+		} else {
+			f.Product = id.Vendor
+		}
+		f.Version = id.Version
+		f.Title = fmt.Sprintf("%s: %s", m.Title, label)
+	}
+	f.Description = fmt.Sprintf("A read-only SNMP query of the system group identified %s.", label)
+	if identified && id.Version != "" {
+		f.Description += fmt.Sprintf(" Reported software version %s (as the agent states it; sysDescr can be altered by the device owner).", id.Version)
+	}
+	if identified && devices.HasTrainNotation(id.Version) {
+		f.Description += " NVD lookup is not supported for this train-notation version; only bundled checks are matched."
+	}
+
+	evidence := []string{fmt.Sprintf("sysDescr %q", descr)}
+	if objectID != "" {
+		evidence = append(evidence, "sysObjectID "+objectID)
+	}
+	if name != "" {
+		evidence = append(evidence, fmt.Sprintf("sysName %q", name))
+	}
+	if info.SysUpTime > 0 {
+		evidence = append(evidence, "sysUpTime "+info.SysUpTime.Truncate(time.Second).String())
+	}
+	if identified {
+		evidence = append(evidence, "signature "+id.Signature+" ("+id.Family+")")
+	}
+	evidence = append(evidence, "community "+creds.MaskCommunity(info.Community))
+	f.Evidence = strings.Join(evidence, "; ")
+
+	if !identified || id.CPE == "" || id.Version == "" {
+		return f, nil
+	}
+	return f, &checks.Observation{
+		Host:     host,
+		Port:     port,
+		Protocol: "udp",
+		Product:  id.Product,
+		Version:  id.Version,
+		CPEs:     []string{id.CPE},
+		Source:   checks.SourceSNMP,
+	}
 }
