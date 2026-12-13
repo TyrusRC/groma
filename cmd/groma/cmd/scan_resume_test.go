@@ -3,6 +3,7 @@ package cmd
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/TyrusRC/groma/internal/checks"
@@ -93,5 +94,70 @@ func TestCheckpointFileIsPrivate(t *testing.T) {
 	info, _ := os.Stat(path)
 	if info.Mode().Perm() != 0o600 {
 		t.Errorf("checkpoint holds scan results; want 0600, got %v", info.Mode().Perm())
+	}
+}
+
+func TestCheckpointSignatureCoversCheckSetPolicyAndAuditOptions(t *testing.T) {
+	oldHash, oldPolicy, oldPort, oldWinRM, oldDir := scanCheckSetHash, scanPolicyHash, scanSSHPort, scanWinRM, scanChecksDir
+	defer func() {
+		scanCheckSetHash, scanPolicyHash, scanSSHPort, scanWinRM, scanChecksDir = oldHash, oldPolicy, oldPort, oldWinRM, oldDir
+	}()
+	base := scanSignature()
+	mutations := map[string]func(){
+		"check set":  func() { scanCheckSetHash = "abc" },
+		"policy":     func() { scanPolicyHash = "def" },
+		"ssh port":   func() { scanSSHPort = 2222 },
+		"winrm":      func() { scanWinRM = !scanWinRM },
+		"checks dir": func() { scanChecksDir = "/x" },
+	}
+	for name, mutate := range mutations {
+		scanCheckSetHash, scanPolicyHash, scanSSHPort, scanWinRM, scanChecksDir = oldHash, oldPolicy, oldPort, oldWinRM, oldDir
+		mutate()
+		if scanSignature() == base {
+			t.Errorf("signature must change when %s changes", name)
+		}
+	}
+}
+
+func TestHashCheckSetIsOrderIndependentAndContentSensitive(t *testing.T) {
+	a := &checks.Check{ID: "a"}
+	b := &checks.Check{ID: "b"}
+	h1, _ := hashCheckSet([]*checks.Check{a, b})
+	h2, _ := hashCheckSet([]*checks.Check{b, a})
+	if h1 != h2 {
+		t.Error("load order must not change the hash")
+	}
+	b2 := &checks.Check{ID: "b"}
+	b2.Info.Name = "edited"
+	h3, _ := hashCheckSet([]*checks.Check{a, b2})
+	if h3 == h1 {
+		t.Error("editing a check must change the hash")
+	}
+}
+
+func TestCheckpointTornLastLineDoesNotCorruptNextRecord(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cp.jsonl")
+	if err := os.WriteFile(path, []byte(`{"signature":"v2|torn`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cp, err := openCheckpoint(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	findings, hd := sampleRecord(t)
+	cp.add("10.0.0.5", findings, hd)
+	cp.close()
+
+	raw, _ := os.ReadFile(path)
+	if !strings.HasSuffix(string(raw), "\n") || !strings.Contains(string(raw), "\n{\"signature\":\"v2|") {
+		t.Fatalf("new record must start on its own line: %q", raw)
+	}
+	again, err := openCheckpoint(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer again.close()
+	if again.done["10.0.0.5"] == nil {
+		t.Error("the record written after a torn line must be readable")
 	}
 }

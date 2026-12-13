@@ -3,6 +3,8 @@ package reporting
 import (
 	"encoding/json"
 	"io"
+	"math"
+	"net"
 	"strconv"
 	"strings"
 
@@ -52,6 +54,7 @@ type sarifRule struct {
 type sarifResult struct {
 	RuleID     string          `json:"ruleId"`
 	Level      string          `json:"level"`
+	Rank       *float64        `json:"rank,omitempty"` // SARIF 0-100 priority; from EPSS when known
 	Message    sarifText       `json:"message"`
 	Locations  []sarifLocation `json:"locations"`
 	Properties map[string]any  `json:"properties,omitempty"`
@@ -148,9 +151,27 @@ func newSARIFResult(id string, f *core.Finding) sarifResult {
 	if f.Service != "" {
 		props["service"] = f.Service
 	}
+	var rank *float64
+	if f.EPSS > 0 {
+		props["epss"] = f.EPSS
+		props["epss-percentile"] = f.EPSSPercentile
+		r := math.Round(f.EPSS*1000) / 10 // 0-100, one decimal
+		rank = &r
+	}
+	if f.KEV {
+		props["kev"] = true
+		if f.KEVDueDate != "" {
+			props["kev-due-date"] = f.KEVDueDate
+		}
+		if len(f.ExploitRefs) > 0 {
+			props["exploit-refs"] = f.ExploitRefs
+		}
+		props["tags"] = []string{"kev"}
+	}
 	return sarifResult{
 		RuleID:  id,
 		Level:   sarifLevel(f.Severity),
+		Rank:    rank,
 		Message: sarifText{Text: msg},
 		Locations: []sarifLocation{{
 			PhysicalLocation: sarifPhysicalLocation{
@@ -163,9 +184,9 @@ func newSARIFResult(id string, f *core.Finding) sarifResult {
 
 func networkURI(f *core.Finding) string {
 	if f.Port == 0 {
-		return "network://" + f.Host
+		return "network://" + bracketIPv6(f.Host)
 	}
-	return "network://" + f.Host + ":" + strconv.Itoa(f.Port)
+	return "network://" + net.JoinHostPort(f.Host, strconv.Itoa(f.Port))
 }
 
 func sarifLevel(s core.Severity) string {
@@ -201,4 +222,12 @@ func ruleID(findingType string) string {
 		return "finding"
 	}
 	return out
+}
+
+// bracketIPv6 wraps a bare IPv6 literal in brackets so it is a valid URI host.
+func bracketIPv6(host string) string {
+	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
+		return "[" + host + "]"
+	}
+	return host
 }

@@ -2,9 +2,12 @@ package cmd
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
+	"sort"
 	"sync"
 
 	"github.com/TyrusRC/groma/internal/checks"
@@ -24,13 +27,50 @@ type hostRecord struct {
 	PortResults  []discovery.PortResult `json:"port_results"`
 }
 
+// Content hashes of the loaded check set and compliance policy, set by
+// runScan once both are loaded. They are part of the signature so editing a
+// check or policy invalidates stale records instead of reusing them.
+var (
+	scanCheckSetHash string
+	scanPolicyHash   string
+)
+
+// hashCheckSet returns a stable digest of the loaded checks' content,
+// independent of load order.
+func hashCheckSet(list []*checks.Check) (string, error) {
+	sorted := append([]*checks.Check{}, list...)
+	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].ID < sorted[j].ID })
+	raw, err := json.Marshal(sorted)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// hashBytes returns the hex SHA-256 of data.
+func hashBytes(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
 // scanSignature identifies the scan options that change what a host's
 // result contains. A checkpoint written under different options is not
 // reused: resuming a --fast scan into a full-range one would silently
 // report the unscanned ports as clean.
+//
+// The --intel options are deliberately absent: KEV/EPSS enrichment runs
+// once over the whole scan after per-host records are restored, so it
+// never changes what a checkpointed host record contains.
 func scanSignature() string {
-	return fmt.Sprintf("v1|ports=%s|fast=%t|udp=%t|creds=%t|tls=%t|sshalgos=%t|sshaudit=%t|compliance=%t",
-		scanPorts, scanFast, scanUDP, scanCheckDefaultCreds, scanTLSCheck, scanSSHAlgos, scanSSHAudit, scanCompliancePath != "")
+	return fmt.Sprintf("v2|ports=%s|fast=%t|type=%s|udp=%t|creds=%t|tls=%t|sshalgos=%t"+
+		"|checks=%s|checkset=%s|compliance=%s|policy=%s"+
+		"|sshaudit=%t|sshport=%d|sshkh=%s|sshinsecure=%t"+
+		"|winrm=%t|winrmhttp=%t|winrminsecure=%t|winrmport=%d|credscope=%s",
+		scanPorts, scanFast, scanScanType, scanUDP, scanCheckDefaultCreds, scanTLSCheck, scanSSHAlgos,
+		scanChecksDir, scanCheckSetHash, scanCompliancePath, scanPolicyHash,
+		scanSSHAudit, scanSSHPort, scanSSHKnownHosts, scanSSHInsecureHostKey,
+		scanWinRM, scanWinRMHTTP, scanWinRMInsecure, scanWinRMPort, scanCredScope)
 }
 
 // checkpoint appends finished hosts to a file as they complete, so an
@@ -73,6 +113,12 @@ func openCheckpoint(path string) (*checkpoint, error) {
 	if err != nil {
 		return nil, fmt.Errorf("opening --resume file %s: %w", path, err)
 	}
+	// A crash can leave a torn final line with no newline; terminate it so
+	// the next record starts on its own line instead of being glued to it.
+	if err := terminateTornLine(path, f); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("repairing --resume file %s: %w", path, err)
+	}
 	cp.f = f
 	return cp, nil
 }
@@ -94,3 +140,26 @@ func (cp *checkpoint) add(host string, findings core.Findings, hd *hostDiscovery
 }
 
 func (cp *checkpoint) close() { _ = cp.f.Close() }
+
+// terminateTornLine writes a newline to f if the file at path is non-empty
+// and does not end with one.
+func terminateTornLine(path string, f *os.File) error {
+	in, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	info, err := in.Stat()
+	if err != nil || info.Size() == 0 {
+		return err
+	}
+	last := make([]byte, 1)
+	if _, err := in.ReadAt(last, info.Size()-1); err != nil {
+		return err
+	}
+	if last[0] == '\n' {
+		return nil
+	}
+	_, err = f.Write([]byte{'\n'})
+	return err
+}

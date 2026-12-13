@@ -100,3 +100,16 @@ func TestReadJSONRoundTripAndRejectsForeignJSON(t *testing.T) {
 		t.Error("a non-groma JSON file must be rejected")
 	}
 }
+
+func TestNeutralizeFormulaCoversWhitespaceAndFullWidth(t *testing.T) {
+	for _, in := range []string{"=1+1", " =1", "\t=1", "\r=1", "\n@x", "  +cmd", "＝1", "＋1", "－1", "＠x", " ＝1", "\t"} {
+		if got := neutralizeFormula(in); got != "'"+in {
+			t.Errorf("%q not neutralized: %q", in, got)
+		}
+	}
+	for _, in := range []string{"", "plain", "a=b", "10.0.0.1", "日本語"} {
+		if got := neutralizeFormula(in); got != in {
+			t.Errorf("%q must be unchanged, got %q", in, got)
+		}
+	}
+}

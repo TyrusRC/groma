@@ -1,6 +1,10 @@
 package core
 
-import "testing"
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
 
 func TestParseSeverity(t *testing.T) {
 	cases := map[string]Severity{
@@ -90,5 +94,71 @@ func TestFindingsDedupKeepsDistinctTypesAndHosts(t *testing.T) {
 	c.Host, c.Port, c.Protocol = "10.0.0.6", 22, "tcp"
 	if out := (Findings{a, b, c}).Dedup(); len(out) != 3 {
 		t.Errorf("distinct (host,port,type) findings must not be merged, got %d", len(out))
+	}
+}
+
+func TestFindingsDedupKeepsDistinctLocalPackages(t *testing.T) {
+	mk := func(proto, product, version string) *Finding {
+		f := NewFinding("cve-2024-0001", SeverityHigh)
+		f.Host, f.Protocol, f.Product, f.Version = "10.0.0.1", proto, product, version
+		return f
+	}
+	local := Findings{mk("local", "openssl", "1.0"), mk("local", "curl", "7.0"), mk("local", "openssl", "1.1"), mk("local", "openssl", "1.0")}.Dedup()
+	if len(local) != 3 {
+		t.Errorf("distinct local packages must survive, exact duplicate must merge: got %d", len(local))
+	}
+	// Network findings keep the original key: product does not split them.
+	net := Findings{mk("tcp", "nginx", "1.0"), mk("tcp", "nginx", "1.1")}.Dedup()
+	if len(net) != 1 {
+		t.Errorf("network findings dedup by location+type, got %d", len(net))
+	}
+}
+
+func TestSortByPriorityKEVThenSeverityThenEPSS(t *testing.T) {
+	findings := Findings{
+		{Type: "crit-low-epss", Severity: SeverityCritical, EPSS: 0.01},
+		{Type: "med-kev", Severity: SeverityMedium, KEV: true},
+		{Type: "crit-high-epss", Severity: SeverityCritical, EPSS: 0.9},
+		{Type: "high", Severity: SeverityHigh},
+	}
+	findings.SortByPriority()
+	want := []string{"med-kev", "crit-high-epss", "crit-low-epss", "high"}
+	for i, w := range want {
+		if findings[i].Type != w {
+			got := make([]string, len(findings))
+			for j, f := range findings {
+				got[j] = f.Type
+			}
+			t.Fatalf("priority order = %v, want %v", got, want)
+		}
+	}
+}
+
+func TestDedupMergesIntelFields(t *testing.T) {
+	a := NewFinding("CVE-2024-6387", SeverityHigh)
+	a.Host, a.Port, a.Protocol = "10.0.0.5", 22, "tcp"
+	b := NewFinding("CVE-2024-6387", SeverityHigh)
+	b.Host, b.Port, b.Protocol = "10.0.0.5", 22, "tcp"
+	b.KEV, b.KEVDueDate, b.EPSS, b.EPSSPercentile = true, "2024-08-01", 0.5, 0.9
+	out := Findings{a, b}.Dedup()
+	if len(out) != 1 || !out[0].KEV || out[0].KEVDueDate != "2024-08-01" || out[0].EPSS != 0.5 || out[0].EPSSPercentile != 0.9 {
+		t.Fatalf("intel fields not merged: %+v", out[0])
+	}
+}
+
+func TestFindingJSONOmitsUnsetIntelFields(t *testing.T) {
+	raw, err := json.Marshal(NewFinding("open_port", SeverityInfo))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"epss", "epss_percentile", "kev", "kev_due_date", "exploit_refs"} {
+		if strings.Contains(string(raw), `"`+key+`"`) {
+			t.Errorf("un-enriched finding JSON contains %q: %s", key, raw)
+		}
+	}
+	// An old report (no intel keys) still decodes.
+	var f Finding
+	if err := json.Unmarshal([]byte(`{"id":"x","type":"CVE-2020-0001","severity":"high","host":"h"}`), &f); err != nil || f.KEV || f.EPSS != 0 {
+		t.Fatalf("old JSON decode: %v %+v", err, f)
 	}
 }

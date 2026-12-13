@@ -2,6 +2,9 @@ package audit
 
 import (
 	"context"
+	"sync"
+
+	"github.com/masterzen/winrm"
 	"testing"
 	"time"
 )
@@ -56,5 +59,36 @@ func TestQueryWindowsRequiresCredentialsAndFailsFastOnUnreachable(t *testing.T) 
 	}
 	if time.Since(start) > 8*time.Second {
 		t.Errorf("took too long to fail: %v", time.Since(start))
+	}
+}
+
+func TestNewWinRMParametersDoesNotShareState(t *testing.T) {
+	before := winrm.DefaultParameters.TransportDecorator
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			p, err := newWinRMParameters(true)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if p == winrm.DefaultParameters {
+				t.Error("params must be a copy of the shared default")
+			}
+			if p.TransportDecorator() == nil {
+				t.Error("nil transport")
+			}
+		}()
+	}
+	wg.Wait()
+	if (before == nil) != (winrm.DefaultParameters.TransportDecorator == nil) {
+		t.Error("shared DefaultParameters was mutated")
+	}
+	a, _ := newWinRMParameters(true)
+	b, _ := newWinRMParameters(true)
+	if a.TransportDecorator() == b.TransportDecorator() {
+		t.Error("each host must get its own transport")
 	}
 }

@@ -25,7 +25,7 @@ var diffCmd = &cobra.Command{
 
 func init() {
 	diffCmd.Flags().StringVar(&diffFormat, "format", "text", "output format: text or json")
-	diffCmd.Flags().StringVar(&diffFailOnNew, "fail-on-new", "", "exit code 2 if a NEW finding at or above this severity appeared (low|medium|high|critical)")
+	diffCmd.Flags().StringVar(&diffFailOnNew, "fail-on-new", "", "exit code 2 if a NEW finding — or one newly listed in CISA KEV — at or above this severity appeared (low|medium|high|critical)")
 	rootCmd.AddCommand(diffCmd)
 }
 
@@ -65,7 +65,9 @@ func runDiff(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	fail, count, err := evaluateGate(d.New, diffFailOnNew, true)
+	// A finding newly listed in CISA KEV is as actionable as a new finding:
+	// exploitation in the wild was confirmed since the baseline.
+	fail, count, err := evaluateGate(d.GateCandidates(), diffFailOnNew, true)
 	if err != nil {
 		return err
 	}

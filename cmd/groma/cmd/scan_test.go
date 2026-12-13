@@ -11,6 +11,8 @@ import (
 	"reflect"
 	"testing"
 	"time"
+
+	"github.com/spf13/cobra"
 )
 
 func TestConnectTimeoutForRTT(t *testing.T) {
@@ -135,7 +137,7 @@ func TestEnrichWithProbesProbesOtherPortsEvenWhenOneIsIdentified(t *testing.T) {
 		portResults:  []discovery.PortResult{{Port: 22, Open: true, Checked: true}, {Port: httpPort, Open: true, Checked: true}},
 		observations: []checks.Observation{{Host: "127.0.0.1", Port: 22, Protocol: "tcp", Product: "OpenSSH", Version: "9.6"}},
 		svcCandidates: []svcCandidate{
-			{Port: 22, Protocol: "tcp", Service: "openssh"},
+			{Port: 22, Protocol: "tcp", Service: "ssh"},
 			{Port: httpPort, Protocol: "tcp", Service: ""},
 		},
 	}
@@ -172,5 +174,124 @@ func TestHasWinRMPortOnlyWhenListenerOpen(t *testing.T) {
 	scanWinRMPort = 15986
 	if hasWinRMPort(open(5986)) || !hasWinRMPort(open(15986)) {
 		t.Error("an explicit --winrm-port replaces the defaults")
+	}
+}
+
+func TestParseCredScopeAndSplit(t *testing.T) {
+	nets, err := parseCredScope("10.0.0.0/24, 192.168.1.5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	in, out := splitByCredScope([]string{"10.0.0.7", "10.0.1.7", "192.168.1.5", "192.168.1.6", "example.com"}, nets)
+	if !reflect.DeepEqual(in, []string{"10.0.0.7", "192.168.1.5"}) {
+		t.Errorf("in scope: %v", in)
+	}
+	if !reflect.DeepEqual(out, []string{"10.0.1.7", "192.168.1.6", "example.com"}) {
+		t.Errorf("out of scope (hostnames fail closed): %v", out)
+	}
+	if _, err := parseCredScope("not-a-cidr"); err == nil {
+		t.Error("garbage scope must be rejected")
+	}
+	if n, err := parseCredScope(""); err != nil || len(n) != 0 {
+		t.Errorf("empty scope means none: %v %v", n, err)
+	}
+}
+
+func TestValidateCredentialPolicyRefusesPasswordWithInsecureHostKey(t *testing.T) {
+	oldAudit, oldInsecure := scanSSHAudit, scanSSHInsecureHostKey
+	defer func() { scanSSHAudit, scanSSHInsecureHostKey = oldAudit, oldInsecure }()
+	scanSSHAudit, scanSSHInsecureHostKey = true, true
+
+	t.Setenv("GROMA_SSH_USER", "u")
+	t.Setenv("GROMA_SSH_PASSWORD", "p")
+	t.Setenv("GROMA_SSH_KEY", "")
+	if err := validateCredentialPolicy(1, true); err == nil {
+		t.Error("password auth with host key checking off must be refused")
+	}
+	t.Setenv("GROMA_SSH_KEY", "/some/key")
+	if err := validateCredentialPolicy(1, true); err != nil {
+		t.Errorf("key auth is allowed: %v", err)
+	}
+}
+
+func TestResolveNVDKeyRejectsFlagAndReadsEnv(t *testing.T) {
+	c := &cobra.Command{}
+	c.Flags().String("nvd-api-key", "", "")
+	t.Setenv("NVD_API_KEY", "envkey")
+	if err := resolveNVDKey(c); err != nil || scanNVDKey != "envkey" {
+		t.Errorf("env key: %v %q", err, scanNVDKey)
+	}
+	_ = c.Flags().Set("nvd-api-key", "secret")
+	if err := resolveNVDKey(c); err == nil {
+		t.Error("the removed flag must be an error")
+	}
+}
+
+func TestHaruspexIsOptIn(t *testing.T) {
+	oldFlag, oldURL, oldNo := scanHaruspex, scanHaruspexURL, scanNoTriage
+	defer func() { scanHaruspex, scanHaruspexURL, scanNoTriage = oldFlag, oldURL, oldNo }()
+	t.Setenv("GROMA_HARUSPEX", "")
+	t.Setenv("GROMA_HARUSPEX_URL", "")
+	scanHaruspex, scanHaruspexURL, scanNoTriage = false, "", false
+	if haruspexEnabled() {
+		t.Error("triage must be off by default")
+	}
+	scanHaruspex = true
+	if !haruspexEnabled() {
+		t.Error("--haruspex must enable triage")
+	}
+	scanNoTriage = true
+	if haruspexEnabled() {
+		t.Error("--no-triage must win")
+	}
+}
+
+func TestOpenSSHBannerYieldsSSHCredentialCandidate(t *testing.T) {
+	// Regression: the candidate key used to be the lowercased product
+	// ("openssh"), which no default-credential checker is registered under,
+	// so SSH default-credential checks silently never ran.
+	r := discovery.PortResult{Port: 22, Open: true, Checked: true, Banner: "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.1"}
+	if got := credServiceKey(bannerServiceInfo(r), r.Port); got != "ssh" {
+		t.Fatalf("port 22 with an OpenSSH banner: got candidate %q, want ssh", got)
+	}
+}
+
+func TestCredServiceKey(t *testing.T) {
+	cases := []struct {
+		name string
+		si   *discovery.ServiceInfo
+		port int
+		want string
+	}{
+		{"proftpd on 2121", discovery.FingerprintBanner("220 ProFTPD 1.3.5 Server"), 2121, "ftp"},
+		{"dropbear on 2222", discovery.FingerprintBanner("SSH-2.0-dropbear_2022.83"), 2222, "ssh"},
+		{"postfix", discovery.FingerprintBanner("220 mx ESMTP Postfix"), 25, "smtp"},
+		{"unnamed ssh", bannerServiceInfo(discovery.PortResult{Banner: "SSH-2.0-libssh_0.9"}), 2200, "ssh"},
+		{"tomcat keeps its app checker", discovery.FingerprintBanner("Server: Apache-Coyote/1.1"), 8080, "tomcat"},
+		{"generic http defers to app port", &discovery.ServiceInfo{Product: "Jetty", Service: "http"}, 3000, "grafana"},
+		{"generic http on plain port", &discovery.ServiceInfo{Product: "nginx", Service: "http"}, 8081, "http"},
+		{"nothing known falls back to port", nil, 6379, "redis"},
+		{"no service field falls back to port", &discovery.ServiceInfo{Product: "Mystery"}, 3306, "mysql"},
+	}
+	for _, c := range cases {
+		if got := credServiceKey(c.si, c.port); got != c.want {
+			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+func TestEnrichWithProbesUsesCanonicalServiceForCredentials(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Server", "Apache-Coyote/1.1")
+	}))
+	defer srv.Close()
+	port := srv.Listener.Addr().(*net.TCPAddr).Port
+	hd := &hostDiscovery{
+		portResults:   []discovery.PortResult{{Port: port, Open: true, Checked: true}},
+		svcCandidates: []svcCandidate{{Port: port, Protocol: "tcp", Service: ""}},
+	}
+	enrichWithProbes(context.Background(), "127.0.0.1", hd)
+	if got := hd.svcCandidates[0].Service; got != "tomcat" {
+		t.Errorf("probed Tomcat should be a tomcat credential candidate, got %q", got)
 	}
 }

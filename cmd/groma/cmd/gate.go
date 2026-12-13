@@ -3,6 +3,7 @@ package cmd
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/TyrusRC/groma/internal/core"
@@ -13,13 +14,20 @@ import (
 // scan apart from a crashed one.
 const gateExitCode = 2
 
-// gateError signals that findings met or exceeded the --fail-on threshold.
+// gateError signals that findings met or exceeded a gate threshold
+// (--fail-on, --fail-on-kev or --fail-on-epss).
 type gateError struct {
 	Threshold core.Severity
 	Count     int
+	// Reason, when set, names a non-severity gate (e.g. "fail-on-kev")
+	// and replaces the severity wording in the message.
+	Reason string
 }
 
 func (e *gateError) Error() string {
+	if e.Reason != "" {
+		return fmt.Sprintf("%s: %d finding(s)", e.Reason, e.Count)
+	}
 	return fmt.Sprintf("fail-on: %d finding(s) at or above severity %q", e.Count, e.Threshold)
 }
 
@@ -59,4 +67,60 @@ func evaluateGate(findings core.Findings, failOn string, includeUnproven bool) (
 		count++
 	}
 	return count > 0, count, nil
+}
+
+// intelGate is the exploit-intelligence gate: --fail-on-kev and
+// --fail-on-epss. epssThreshold < 0 disables the EPSS check.
+type intelGate struct {
+	failOnKEV     bool
+	epssThreshold float64
+}
+
+func (g intelGate) enabled() bool { return g.failOnKEV || g.epssThreshold >= 0 }
+
+// parseEPSSThreshold validates --fail-on-epss. An unset flag returns -1
+// (disabled); a set flag must be a probability in [0,1].
+func parseEPSSThreshold(set bool, v float64) (float64, error) {
+	if !set {
+		return -1, nil
+	}
+	if math.IsNaN(v) || v < 0 || v > 1 {
+		return -1, fmt.Errorf("invalid --fail-on-epss %v: want a probability between 0 and 1", v)
+	}
+	return v, nil
+}
+
+// evaluateIntelGate counts findings that trip the intel gate: any
+// CISA-KEV-listed finding (--fail-on-kev) or any finding whose EPSS is at
+// or above the threshold (--fail-on-epss). As with --fail-on, unproven
+// version-based findings are excluded unless includeUnproven is set.
+func evaluateIntelGate(findings core.Findings, g intelGate, includeUnproven bool) (fail bool, count int, reason string) {
+	if !g.enabled() {
+		return false, 0, ""
+	}
+	var kevHits, epssHits int
+	for _, f := range findings {
+		if !includeUnproven && f.VersionUnconfirmed {
+			continue
+		}
+		kevHit := g.failOnKEV && f.KEV
+		epssHit := g.epssThreshold >= 0 && f.EPSS > 0 && f.EPSS >= g.epssThreshold
+		if kevHit {
+			kevHits++
+		}
+		if epssHit {
+			epssHits++
+		}
+		if kevHit || epssHit {
+			count++
+		}
+	}
+	var reasons []string
+	if kevHits > 0 {
+		reasons = append(reasons, "fail-on-kev")
+	}
+	if epssHits > 0 {
+		reasons = append(reasons, fmt.Sprintf("fail-on-epss %.2f", g.epssThreshold))
+	}
+	return count > 0, count, strings.Join(reasons, ", ")
 }

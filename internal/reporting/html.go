@@ -47,6 +47,7 @@ type htmlHost struct {
 
 var htmlTemplate = template.Must(template.New("report").Funcs(template.FuncMap{
 	"join": strings.Join,
+	"epss": formatEPSS,
 }).Parse(`<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -58,6 +59,8 @@ h1{font-size:1.4rem}h2{font-size:1.1rem;margin-top:2rem;border-bottom:1px solid 
 .f{border-left:4px solid #8c959f;padding:.4rem .8rem;margin:.6rem 0;background:#f6f8fa}
 .critical{border-color:#a40e26}.high{border-color:#d1242f}.medium{border-color:#bf8700}.low{border-color:#0969da}.info{border-color:#8c959f}
 .sev{font-weight:700;text-transform:uppercase;font-size:.75rem}
+.kev{background:#a40e26;color:#fff;font-weight:700;font-size:.7rem;padding:0 .35rem;border-radius:3px}
+.epss{background:#ddf4ff;color:#0a3069;font-size:.7rem;padding:0 .35rem;border-radius:3px}
 code,pre{font-family:monospace;white-space:pre-wrap;word-break:break-word}
 .sum span{margin-right:1rem}
 </style></head><body>
@@ -70,7 +73,7 @@ code,pre{font-family:monospace;white-space:pre-wrap;word-break:break-word}
 {{if .OpenPorts}}<p class="ports">{{.OpenPorts}}</p>{{end}}
 {{range .Findings}}
 <div class="f {{.Severity}}">
-<div><span class="sev">{{.Severity}}</span> {{.Title}}{{if .Port}} ({{.Port}}/{{.Protocol}}){{end}}</div>
+<div><span class="sev">{{.Severity}}</span>{{if .KEV}} <span class="kev" title="CISA Known Exploited Vulnerability{{if .KEVDueDate}}; due {{.KEVDueDate}}{{end}}">KEV</span>{{end}}{{if .EPSS}} <span class="epss" title="EPSS probability of exploitation in 30 days">EPSS {{epss .EPSS}}</span>{{end}} {{.Title}}{{if .Port}} ({{.Port}}/{{.Protocol}}){{end}}</div>
 {{if .Product}}<div class="meta">{{.Product}} {{.Version}}</div>{{end}}
 {{if .Description}}<div>{{.Description}}</div>{{end}}
 {{if .Evidence}}<div>evidence: <code>{{.Evidence}}</code></div>{{end}}

@@ -55,6 +55,15 @@ type Finding struct {
 	Remediation string   `json:"remediation,omitempty"`
 	References  []string `json:"references,omitempty"`
 
+	// Exploit intelligence, set by internal/intel for CVE findings only.
+	// Zero values mean "not enriched" (intel disabled, offline with no
+	// cache, or the source has no record) — never "not exploited".
+	EPSS           float64  `json:"epss,omitempty"`            // FIRST EPSS probability of exploitation in the next 30 days, 0-1
+	EPSSPercentile float64  `json:"epss_percentile,omitempty"` // rank of EPSS among all scored CVEs, 0-1
+	KEV            bool     `json:"kev,omitempty"`             // listed in the CISA Known Exploited Vulnerabilities catalog
+	KEVDueDate     string   `json:"kev_due_date,omitempty"`    // CISA remediation due date (YYYY-MM-DD)
+	ExploitRefs    []string `json:"exploit_refs,omitempty"`    // HTTPS references from the KEV record
+
 	Timestamp time.Time `json:"timestamp"`
 }
 
@@ -105,7 +114,7 @@ func (f Findings) Dedup() Findings {
 	seen := make(map[string]*Finding, len(f))
 	out := make(Findings, 0, len(f))
 	for _, finding := range f {
-		key := fmt.Sprintf("%s|%d|%s|%s", finding.Host, finding.Port, finding.Protocol, finding.Type)
+		key := finding.dedupKey()
 		if first, ok := seen[key]; ok {
 			first.mergeFrom(finding)
 			continue
@@ -114,6 +123,18 @@ func (f Findings) Dedup() Findings {
 		out = append(out, finding)
 	}
 	return out
+}
+
+// dedupKey identifies the location+issue. Local (credentialed-audit)
+// findings have no port, so Product and Version are part of the key:
+// otherwise the same CVE type in two different installed packages would
+// collapse into one.
+func (f *Finding) dedupKey() string {
+	key := fmt.Sprintf("%s|%d|%s|%s", f.Host, f.Port, f.Protocol, f.Type)
+	if f.Protocol == "local" {
+		key += "|" + f.Product + "|" + f.Version
+	}
+	return key
 }
 
 // mergeFrom fills fields empty on f from other.
@@ -137,11 +158,39 @@ func (f *Finding) mergeFrom(other *Finding) {
 	if len(f.References) == 0 {
 		f.References = other.References
 	}
+	if other.KEV {
+		f.KEV = true
+		if f.KEVDueDate == "" {
+			f.KEVDueDate = other.KEVDueDate
+		}
+	}
+	if other.EPSS > f.EPSS {
+		f.EPSS, f.EPSSPercentile = other.EPSS, other.EPSSPercentile
+	}
+	if len(f.ExploitRefs) == 0 {
+		f.ExploitRefs = other.ExploitRefs
+	}
 	// Unconfirmed is a safety flag: if either copy is unconfirmed, the
 	// merged finding is too.
 	if other.VersionUnconfirmed {
 		f.VersionUnconfirmed = true
 	}
+}
+
+// SortByPriority orders findings for remediation: KEV-listed (known
+// exploited) first, then by severity, then by EPSS probability, highest
+// first. Without intel data it is equivalent to SortBySeverity.
+func (f Findings) SortByPriority() {
+	sort.SliceStable(f, func(i, j int) bool {
+		a, b := f[i], f[j]
+		if a.KEV != b.KEV {
+			return a.KEV
+		}
+		if ra, rb := a.Severity.Rank(), b.Severity.Rank(); ra != rb {
+			return ra < rb
+		}
+		return a.EPSS > b.EPSS
+	})
 }
 
 // FilterByMinSeverity returns findings at or above minSeverity (critical is

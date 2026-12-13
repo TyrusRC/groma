@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -38,15 +39,22 @@ type Report struct {
 	Findings    core.Findings `json:"findings"`
 	Summary     Summary       `json:"summary"`
 
+	// KEVChecked records that every CVE finding was checked against the
+	// CISA KEV catalog. diff uses it to tell "newly added to KEV" apart
+	// from "the baseline was never checked". False in reports from older
+	// groma versions or scans run with --intel=false.
+	KEVChecked bool `json:"kev_checked,omitempty"`
+
 	// Color enables ANSI color in WriteText. The caller sets it only when
 	// the destination is an interactive terminal (never a file or a pipe),
 	// so colour codes never leak into redirected output. Not serialized.
 	Color bool `json:"-"`
 }
 
-// NewReport builds a Report from a scan's findings, sorted worst-first.
+// NewReport builds a Report from a scan's findings in remediation order:
+// known-exploited (KEV) first, then worst severity, then highest EPSS.
 func NewReport(targets []string, findings core.Findings, duration time.Duration) *Report {
-	findings.SortBySeverity()
+	findings.SortByPriority()
 	return &Report{
 		Version:     reportVersion,
 		Tool:        toolName,
@@ -102,7 +110,7 @@ func (r *Report) WriteText(w io.Writer) error {
 	}
 
 	for _, g := range r.groupByHost() {
-		fmt.Fprintf(w, "\n%s%s%s", c.bold, g.host, c.reset)
+		fmt.Fprintf(w, "\n%s%s%s", c.bold, sanitizeInline(g.host), c.reset)
 		if len(g.openPorts) > 0 {
 			fmt.Fprintf(w, "  %s%s%s", c.dim, openPortsLine(g.openPorts), c.reset)
 		}
@@ -116,34 +124,48 @@ func (r *Report) WriteText(w io.Writer) error {
 				loc = fmt.Sprintf(" (%d/%s)", f.Port, f.Protocol)
 			}
 			label := severityLabel(f.Severity)
-			fmt.Fprintf(w, "  %s[%s]%s %s%s\n", c.sev(f.Severity), label, c.reset, f.Title, loc)
+			marker := ""
+			if f.KEV {
+				marker = c.critical + "KEV" + c.reset + " "
+			}
+			fmt.Fprintf(w, "  %s[%s]%s %s%s%s\n", c.sev(f.Severity), label, c.reset, marker, sanitizeInline(f.Title), loc)
 			if f.Product != "" {
-				fmt.Fprintf(w, "      %s %s\n", f.Product, f.Version)
+				fmt.Fprintf(w, "      %s %s\n", sanitizeInline(f.Product), sanitizeInline(f.Version))
 			}
 			if f.Description != "" {
-				fmt.Fprintf(w, "      %s\n", f.Description)
+				fmt.Fprintf(w, "      %s\n", sanitizeText(f.Description))
 			}
 			if f.Evidence != "" {
-				fmt.Fprintf(w, "      evidence: %s\n", f.Evidence)
+				fmt.Fprintf(w, "      evidence: %s\n", sanitizeText(f.Evidence))
 			}
 			meta := []string{}
 			if f.VersionUnconfirmed {
 				meta = append(meta, "unconfirmed (version-based)")
 			}
 			if len(f.CWE) > 0 {
-				meta = append(meta, strings.Join(f.CWE, ", "))
+				meta = append(meta, sanitizeInline(strings.Join(f.CWE, ", ")))
 			}
 			if f.CVSS > 0 {
 				meta = append(meta, fmt.Sprintf("CVSS %.1f", f.CVSS))
 			}
+			if f.KEV {
+				kev := "CISA KEV"
+				if f.KEVDueDate != "" {
+					kev += " due " + sanitizeInline(f.KEVDueDate)
+				}
+				meta = append(meta, kev)
+			}
+			if f.EPSS > 0 {
+				meta = append(meta, "EPSS "+formatEPSS(f.EPSS)+percentileSuffix(f.EPSSPercentile))
+			}
 			if f.Triage != "" {
-				meta = append(meta, fmt.Sprintf("triage %s %.2f", f.Triage, f.Confidence))
+				meta = append(meta, fmt.Sprintf("triage %s %.2f", sanitizeInline(f.Triage), f.Confidence))
 			}
 			if len(meta) > 0 {
 				fmt.Fprintf(w, "      %s\n", strings.Join(meta, "  ·  "))
 			}
 			if f.Remediation != "" {
-				fmt.Fprintf(w, "      fix: %s\n", f.Remediation)
+				fmt.Fprintf(w, "      fix: %s\n", sanitizeText(f.Remediation))
 			}
 		}
 	}
@@ -154,14 +176,17 @@ func (r *Report) WriteText(w io.Writer) error {
 // observations from real findings.
 type hostGroup struct {
 	host      string
+	hasKEV    bool
 	worst     int
 	openPorts []*core.Finding
 	findings  []*core.Finding
 }
 
-// groupByHost buckets findings by host and orders the hosts worst-first
-// (ties broken by host string for stable output). r.Findings is already
-// severity-sorted by NewReport, so each bucket stays severity-ordered.
+// groupByHost buckets findings by host and orders the hosts worst-first —
+// a host with a known-exploited (KEV) finding before any other, then by
+// worst severity, ties broken by host string for stable output.
+// r.Findings is already priority-sorted by NewReport, so each bucket
+// stays in that order.
 func (r *Report) groupByHost() []*hostGroup {
 	groups := map[string]*hostGroup{}
 	var order []*hostGroup
@@ -175,6 +200,9 @@ func (r *Report) groupByHost() []*hostGroup {
 		if f.Severity.Rank() < g.worst {
 			g.worst = f.Severity.Rank()
 		}
+		if f.KEV {
+			g.hasKEV = true
+		}
 		if f.Type == "open_port" {
 			g.openPorts = append(g.openPorts, f)
 		} else {
@@ -182,6 +210,9 @@ func (r *Report) groupByHost() []*hostGroup {
 		}
 	}
 	sort.SliceStable(order, func(i, j int) bool {
+		if order[i].hasKEV != order[j].hasKEV {
+			return order[i].hasKEV
+		}
 		if order[i].worst != order[j].worst {
 			return order[i].worst < order[j].worst
 		}
@@ -227,6 +258,23 @@ func openPortsLine(ports []*core.Finding) string {
 	return fmt.Sprintf("%d open: %s", len(ports), strings.Join(items, ", "))
 }
 
+// formatEPSS renders an EPSS probability concisely: two decimals, or four
+// for the long tail of tiny scores that would otherwise all print "0.00".
+func formatEPSS(v float64) string {
+	if v > 0 && v < 0.01 {
+		return strconv.FormatFloat(v, 'f', 4, 64)
+	}
+	return strconv.FormatFloat(v, 'f', 2, 64)
+}
+
+// percentileSuffix renders an EPSS percentile as " (p97)", or "" if unset.
+func percentileSuffix(p float64) string {
+	if p <= 0 {
+		return ""
+	}
+	return fmt.Sprintf(" (p%d)", int(p*100+1e-9)) // epsilon: 0.29*100 is 28.999…
+}
+
 func formatDuration(ms int64) string {
 	return (time.Duration(ms) * time.Millisecond).Round(time.Millisecond).String()
 }
@@ -250,8 +298,8 @@ func severityLabel(s core.Severity) string {
 // disabled every field is the empty string, so the same rendering code
 // produces clean plain text — no escape codes leak into a file or pipe.
 type colors struct {
-	bold, dim, reset                        string
-	critical, high, medium, low, info       string
+	bold, dim, reset                  string
+	critical, high, medium, low, info string
 }
 
 func (c colors) sev(s core.Severity) string {
@@ -285,4 +333,35 @@ func palette(enabled bool) colors {
 		low:      "\x1b[94m",   // blue
 		info:     "\x1b[90m",   // grey
 	}
+}
+
+// sanitizeInline replaces every control character (C0, DEL, C1) with a
+// space. Scanned hosts control banners, titles and evidence, and an
+// embedded ESC sequence or newline could rewrite the operator's terminal or
+// forge extra report lines.
+func sanitizeInline(s string) string {
+	return strings.Map(func(r rune) rune {
+		if isControl(r) {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
+// sanitizeText is sanitizeInline for multi-line fields: it keeps \n and \t
+// and drops every other control character.
+func sanitizeText(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\t' {
+			return r
+		}
+		if isControl(r) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+func isControl(r rune) bool {
+	return r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f)
 }

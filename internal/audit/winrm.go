@@ -83,18 +83,10 @@ func QueryWindows(ctx context.Context, host string, creds WinCredentials, opts W
 		fmt.Fprintln(os.Stderr, "groma: WARNING: WinRM TLS certificate verification disabled (--winrm-insecure) — vulnerable to MITM, use only against a known lab target")
 	}
 
-	params := winrm.DefaultParameters
-	var transport winrm.Transporter
-	if opts.HTTP {
-		enc, err := winrm.NewEncryption("ntlm") // sealed NTLM: safe without TLS
-		if err != nil {
-			return nil, fmt.Errorf("audit: winrm encryption: %w", err)
-		}
-		transport = enc
-	} else {
-		transport = &winrm.ClientNTLM{}
+	params, err := newWinRMParameters(opts.HTTP)
+	if err != nil {
+		return nil, err
 	}
-	params.TransportDecorator = func() winrm.Transporter { return transport }
 
 	client, err := winrm.NewClientWithParameters(endpoint, creds.User, creds.Password, params)
 	if err != nil {
@@ -111,6 +103,26 @@ func QueryWindows(ctx context.Context, host string, creds WinCredentials, opts W
 		return nil, fmt.Errorf("audit: %s: inventory script exited %d: %s", host, code, firstLine(stderr))
 	}
 	return parseWindowsInventory(host, stdout), nil
+}
+
+// newWinRMParameters returns a private copy of the library defaults with its
+// own transport. winrm.DefaultParameters is a shared pointer: mutating it
+// would let parallel host audits overwrite each other's transport (and so
+// mix NTLM sealing state between hosts).
+func newWinRMParameters(useHTTP bool) (*winrm.Parameters, error) {
+	var transport winrm.Transporter
+	if useHTTP {
+		enc, err := winrm.NewEncryption("ntlm") // sealed NTLM: safe without TLS
+		if err != nil {
+			return nil, fmt.Errorf("audit: winrm encryption: %w", err)
+		}
+		transport = enc
+	} else {
+		transport = &winrm.ClientNTLM{}
+	}
+	p := *winrm.DefaultParameters
+	p.TransportDecorator = func() winrm.Transporter { return transport }
+	return &p, nil
 }
 
 func firstLine(s string) string {

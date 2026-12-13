@@ -186,3 +186,28 @@ func TestWriteTextColorWhenEnabled(t *testing.T) {
 		t.Errorf("Color=true should emit ANSI escapes")
 	}
 }
+
+func TestWriteTextStripsTerminalControlCharacters(t *testing.T) {
+	f := core.NewFinding("cve", core.SeverityHigh)
+	f.Host = "10.0.0.9"
+	f.Title = "bad\x1b[2Jtitle\nforged"
+	f.Product = "nginx\x07"
+	f.Version = "1.0\x9b31m"
+	f.Evidence = "line1\nline2\ttab\x1b]0;pwn\x07\x7f"
+	var buf bytes.Buffer
+	if err := NewReport([]string{"10.0.0.9"}, core.Findings{f}, time.Second).WriteText(&buf); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	for _, r := range out {
+		if r == '\x1b' || r == '\x07' || r == '\x7f' || (r >= 0x80 && r <= 0x9f) {
+			t.Fatalf("control character %q leaked into output: %q", r, out)
+		}
+	}
+	if strings.Contains(out, "\nforged") {
+		t.Error("newline in title must not forge a new line")
+	}
+	if !strings.Contains(out, "line1\n") || !strings.Contains(out, "\ttab") {
+		t.Error("newline and tab in evidence should be kept")
+	}
+}

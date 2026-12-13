@@ -21,9 +21,13 @@ func ReadJSON(r io.Reader) (*Report, error) {
 	return &rep, nil
 }
 
-// Change is a finding whose severity differs between two scans.
+// Change is a finding present in both scans whose severity changed, or
+// that has since been listed in the CISA KEV catalog.
 type Change struct {
 	Old, New *core.Finding
+	// NewlyKEV marks a finding that was not KEV-listed in the baseline and
+	// is now: exploitation in the wild was confirmed since the last scan.
+	NewlyKEV bool `json:"newly_kev,omitempty"`
 }
 
 // Diff is the difference between a baseline scan and a newer one.
@@ -42,8 +46,12 @@ func findingKey(f *core.Finding) string {
 }
 
 // Compare diffs two reports: findings only in next are New, only in prev
-// are Resolved, present in both with a different severity are Changed.
+// are Resolved, present in both with a different severity — or newly
+// listed in CISA KEV — are Changed. Newly-KEV is only reported when both
+// reports were KEV-checked; otherwise every KEV finding in the first
+// intel-enabled scan would read as a change.
 func Compare(prev, next *Report) *Diff {
+	kevComparable := prev.KEVChecked && next.KEVChecked
 	old := make(map[string]*core.Finding, len(prev.Findings))
 	for _, f := range prev.Findings {
 		old[findingKey(f)] = f
@@ -54,11 +62,14 @@ func Compare(prev, next *Report) *Diff {
 		k := findingKey(f)
 		seen[k] = true
 		o, ok := old[k]
-		switch {
-		case !ok:
+		if !ok {
 			d.New = append(d.New, f)
-		case o.Severity != f.Severity:
-			d.Changed = append(d.Changed, Change{Old: o, New: f})
+			continue
+		}
+		newlyKEV := kevComparable && f.KEV && !o.KEV
+		switch {
+		case o.Severity != f.Severity || newlyKEV:
+			d.Changed = append(d.Changed, Change{Old: o, New: f, NewlyKEV: newlyKEV})
 		default:
 			d.Unchanged++
 		}
@@ -68,12 +79,28 @@ func Compare(prev, next *Report) *Diff {
 			d.Resolved = append(d.Resolved, f)
 		}
 	}
-	d.New.SortBySeverity()
-	d.Resolved.SortBySeverity()
+	d.New.SortByPriority()
+	d.Resolved.SortByPriority()
 	sort.SliceStable(d.Changed, func(i, j int) bool {
-		return d.Changed[i].New.Severity.Rank() < d.Changed[j].New.Severity.Rank()
+		a, b := d.Changed[i], d.Changed[j]
+		if a.NewlyKEV != b.NewlyKEV {
+			return a.NewlyKEV
+		}
+		return a.New.Severity.Rank() < b.New.Severity.Rank()
 	})
 	return d
+}
+
+// GateCandidates returns the findings --fail-on-new should consider: every
+// new finding plus every finding newly listed in CISA KEV.
+func (d *Diff) GateCandidates() core.Findings {
+	out := append(core.Findings{}, d.New...)
+	for _, c := range d.Changed {
+		if c.NewlyKEV {
+			out = append(out, c.New)
+		}
+	}
+	return out
 }
 
 // WriteText prints the diff, new findings first.
@@ -89,7 +116,11 @@ func (d *Diff) WriteText(w io.Writer) error {
 			if f.Port > 0 {
 				loc = fmt.Sprintf("%s:%d/%s", f.Host, f.Port, f.Protocol)
 			}
-			fmt.Fprintf(w, "  [%s] %s  %s\n", severityLabel(f.Severity), loc, f.Title)
+			kev := ""
+			if f.KEV {
+				kev = "KEV "
+			}
+			fmt.Fprintf(w, "  [%s] %s%s  %s\n", severityLabel(f.Severity), kev, sanitizeInline(loc), sanitizeInline(f.Title))
 		}
 	}
 	section("NEW", d.New)
@@ -97,7 +128,11 @@ func (d *Diff) WriteText(w io.Writer) error {
 	if len(d.Changed) > 0 {
 		fmt.Fprintln(w, "\nCHANGED")
 		for _, c := range d.Changed {
-			fmt.Fprintf(w, "  %s:%d  %s -> %s  %s\n", c.New.Host, c.New.Port, severityLabel(c.Old.Severity), severityLabel(c.New.Severity), c.New.Title)
+			kev := ""
+			if c.NewlyKEV {
+				kev = "  [now in CISA KEV]"
+			}
+			fmt.Fprintf(w, "  %s:%d  %s -> %s  %s%s\n", sanitizeInline(c.New.Host), c.New.Port, severityLabel(c.Old.Severity), severityLabel(c.New.Severity), sanitizeInline(c.New.Title), kev)
 		}
 	}
 	return nil
