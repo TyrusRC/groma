@@ -66,11 +66,11 @@ func scanSignature() string {
 	return fmt.Sprintf("v2|ports=%s|fast=%t|type=%s|udp=%t|creds=%t|tls=%t|sshalgos=%t"+
 		"|checks=%s|checkset=%s|compliance=%s|policy=%s"+
 		"|sshaudit=%t|sshport=%d|sshkh=%s|sshinsecure=%t"+
-		"|winrm=%t|winrmhttp=%t|winrminsecure=%t|winrmport=%d|credscope=%s",
+		"|winrm=%t|winrmhttp=%t|winrminsecure=%t|winrmport=%d|credscope=%s|appprobe=%t",
 		scanPorts, scanFast, scanScanType, scanUDP, scanCheckDefaultCreds, scanTLSCheck, scanSSHAlgos,
 		scanChecksDir, scanCheckSetHash, scanCompliancePath, scanPolicyHash,
 		scanSSHAudit, scanSSHPort, scanSSHKnownHosts, scanSSHInsecureHostKey,
-		scanWinRM, scanWinRMHTTP, scanWinRMInsecure, scanWinRMPort, scanCredScope)
+		scanWinRM, scanWinRMHTTP, scanWinRMInsecure, scanWinRMPort, scanCredScope, appProbeEnabled())
 }
 
 // checkpoint appends finished hosts to a file as they complete, so an

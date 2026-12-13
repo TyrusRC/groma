@@ -71,6 +71,7 @@ var (
 	scanFailOnKEV    bool
 	scanFailOnEPSS   float64
 
+	scanNoAppProbe bool
 	scanOffline    bool
 	scanAutoUpdate bool
 )
@@ -101,6 +102,7 @@ func init() {
 	scanCmd.Flags().StringVar(&scanHaruspexURL, "haruspex-url", "", "Haruspex decision server base URL (implies --haruspex; default: http://127.0.0.1:3000, or GROMA_HARUSPEX_URL)")
 	scanCmd.Flags().StringVar(&scanCredScope, "cred-scope", "", "comma-separated CIDRs/IPs: credentialed audits (--ssh-audit, --winrm-audit, --compliance) run only on hosts inside this list; other hosts are scanned without credentials")
 	scanCmd.Flags().StringVar(&scanResume, "resume", "", "checkpoint file: finished hosts are appended as they complete, and hosts already in it are skipped on re-run (an interrupted large scan continues instead of restarting)")
+	scanCmd.Flags().BoolVar(&scanNoAppProbe, "no-app-probe", false, "skip the web-application version probe (up to 4 extra GETs per web port; also GROMA_NO_APP_PROBE=1)")
 	scanCmd.Flags().BoolVar(&scanNoHistory, "no-history", false, "do not save this scan to the local history (also GROMA_NO_HISTORY=1)")
 	scanCmd.Flags().IntVar(&scanHistoryKeep, "history-keep", history.DefaultKeep, "scans to keep in the history per target set")
 	scanCmd.Flags().BoolVar(&scanAllowIncompleteBaseline, "allow-incomplete-baseline", false, "allow an incomplete earlier scan as the baseline for webhook new/resolved counts")

@@ -98,9 +98,10 @@ func TestCheckpointFileIsPrivate(t *testing.T) {
 }
 
 func TestCheckpointSignatureCoversCheckSetPolicyAndAuditOptions(t *testing.T) {
-	oldHash, oldPolicy, oldPort, oldWinRM, oldDir := scanCheckSetHash, scanPolicyHash, scanSSHPort, scanWinRM, scanChecksDir
+	t.Setenv("GROMA_NO_APP_PROBE", "")
+	oldHash, oldPolicy, oldPort, oldWinRM, oldDir, oldApp := scanCheckSetHash, scanPolicyHash, scanSSHPort, scanWinRM, scanChecksDir, scanNoAppProbe
 	defer func() {
-		scanCheckSetHash, scanPolicyHash, scanSSHPort, scanWinRM, scanChecksDir = oldHash, oldPolicy, oldPort, oldWinRM, oldDir
+		scanCheckSetHash, scanPolicyHash, scanSSHPort, scanWinRM, scanChecksDir, scanNoAppProbe = oldHash, oldPolicy, oldPort, oldWinRM, oldDir, oldApp
 	}()
 	base := scanSignature()
 	mutations := map[string]func(){
@@ -109,9 +110,10 @@ func TestCheckpointSignatureCoversCheckSetPolicyAndAuditOptions(t *testing.T) {
 		"ssh port":   func() { scanSSHPort = 2222 },
 		"winrm":      func() { scanWinRM = !scanWinRM },
 		"checks dir": func() { scanChecksDir = "/x" },
+		"app probe":  func() { scanNoAppProbe = !scanNoAppProbe },
 	}
 	for name, mutate := range mutations {
-		scanCheckSetHash, scanPolicyHash, scanSSHPort, scanWinRM, scanChecksDir = oldHash, oldPolicy, oldPort, oldWinRM, oldDir
+		scanCheckSetHash, scanPolicyHash, scanSSHPort, scanWinRM, scanChecksDir, scanNoAppProbe = oldHash, oldPolicy, oldPort, oldWinRM, oldDir, oldApp
 		mutate()
 		if scanSignature() == base {
 			t.Errorf("signature must change when %s changes", name)

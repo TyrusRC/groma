@@ -6,7 +6,7 @@ Network vulnerability scanner. Discovers open ports, fingerprints services, chec
 
 - **Targets** — hosts, URLs (reduced to their hostname), CIDR blocks, and IP ranges; `--target-file` (or stdin) for lists. Hosts scan in parallel under one global connection budget.
 - **Full range by default** — all 65535 TCP ports, not a top-N sample.
-- **Native engines** — groma's own TCP-connect scanner runs every scan by default (no external scanner, no root). `--scan-type syn` selects a native raw-socket half-open SYN scanner (Linux, IPv4, needs root or `CAP_NET_RAW`): replies are validated with a per-scan sequence cookie, silent ports are re-probed, and every SYN-open port is confirmed and banner-grabbed with a real handshake. Without privileges or on IPv6 it warns once and uses connect.
+- **Native engines** — groma's own TCP-connect scanner runs every scan by default (no external scanner, no root). `--scan-type syn` selects a native raw-socket half-open SYN scanner (Linux, IPv4, needs root or `CAP_NET_RAW`): replies are validated with a per-scan sequence cookie, silent ports are re-probed, and every SYN-open port is confirmed and banner-grabbed with a real handshake. Without privileges it warns once and uses connect; IPv6 targets use connect while IPv4 hosts in the same scan keep SYN.
 - **Accurate, not sprayed** — every open port is confirmed with a real handshake; the connect timeout adapts to the target's measured RTT, so slow hosts aren't missed and fast ones aren't slowed; a full-range sweep dials every port once (common ports first), then re-dials only the timed-out ones within the remaining time budget, so a firewall that drops unused ports neither stalls the scan nor hides open ports behind a lost SYN; duplicates are collapsed. A scan that can't finish in its budget, a hostname that doesn't resolve, or a host that never answers on any port is flagged **incomplete** with a warning rather than reported as a clean host.
 - **Gentle when it needs to be** — full speed by default, but `--rate` caps new connections/sec (spread evenly, no burst) so a scan can stay under a defended host's rate-based block instead of getting the source IP banned.
 - **OS detection** — best-effort guess from the SYN-ACK TCP/IP stack (TTL, window, option order), banners and Windows/Linux port hints, reported as an informational `os-detected` finding with an honest confidence (TTL alone is low). A load balancer or NAT can make it describe the wrong device. `GROMA_SERVICES_FILE` adds operator-defined banner rules (validated; an invalid file stops the scan).
@@ -16,6 +16,7 @@ Network vulnerability scanner. Discovers open ports, fingerprints services, chec
 - **UDP** — protocol-specific probes for DNS, NTP, SNMP, TFTP, NetBIOS, IPMI/RMCP, OpenVPN, SSDP, SIP, mDNS and memcached (`--udp`); a port is reported only on a valid, protocol-correct reply (an echo of the probe is rejected), never a blind UDP sweep.
 - **CVE matching** — built-in YAML checks plus live NVD lookup with CPE matching and on-disk caching (`--nvd`). Fewer false positives: a CVE is never emitted without a concrete version, duplicates across sources are collapsed, and version-based matches on distro-packaged hosts are flagged *unproven* (distros backport fixes) — `--ssh-audit` confirms against real package versions.
 - **Default credentials** — wire protocols and common HTTP services, vendor defaults only ([SecLists](https://github.com/danielmiessler/SecLists)). Each check first tries a random credential as a negative control and reports nothing if the service accepts it (catch-all web apps, honeypots, accept-anything servers); HTTP checks do not follow redirects.
+- **Network devices (SNMP)** — when the default-credential check finds an SNMP community, or you supply communities in `GROMA_SNMP_COMMUNITY` (comma-separated, at most 3; also tried on udp/161 when discovery saw no agent), one read-only SNMPv2c GetRequest (plus one retry) reads `sysDescr`, `sysObjectID`, `sysName` and `sysUpTime` — no SET, no walk. Signatures in `internal/devices/data/signatures.yaml` identify Cisco IOS / IOS XE / NX-OS, Junos, MikroTik, HPE ProCurve, APC, Windows, Linux and ~30 vendors by enterprise OID; the result is an informational `snmp-device-identified` finding (community masked to first character and length), and a version-bearing CPE identity feeds the check engine and NVD. Cisco train-notation versions (`15.2(4)M`) are matched by bundled checks only; NVD is skipped for them.
 - **Credentialed audit** — SSH in and match installed `dpkg`/`rpm` versions through the same CVE engine.
 - **Windows credentialed audit** — WinRM (NTLM; HTTPS by default, or NTLM-sealed HTTP) inventories the OS build and installed products and matches them through the same check engine. Set `GROMA_WINRM_USER` / `GROMA_WINRM_PASSWORD`; it runs only on hosts with 5985/5986 open and must be enabled explicitly with `--winrm-audit`. Verified against fixed-script parsing and an unreachable endpoint; not yet exercised against a live Windows host.
 - **Compliance** — Tenable `.audit` CIS/DISA-STIG policies over SSH.
@@ -64,6 +65,24 @@ It adapts to its environment on its own:
 - **Default** → the native connect scanner: reliable, deterministic, no
   external binary and no root. `--scan-type syn` (as root) swaps in the SYN scanner. The round-trip time to the target sizes the
   dial timeout automatically.
+- **Autopilot, no timing templates.** Before the first probe groma plans the
+  run from its context and prints one line, e.g.
+  `groma: 1024 hosts → staged scan (triage 25 ports, then full range on live hosts), SYN, adaptive rate`
+  (`-v` adds the reason behind every choice). Up to 256 hosts are scanned
+  directly over the full range. Above that, the scan is staged: every host is
+  first triaged on 25 high-yield ports, and hosts that answer anything (open
+  or RST) get the full 1-65535 range. Hosts silent on the triage set get a
+  short retry on the well-known ports plus a UDP check, and any answer
+  promotes them to the full range. Hosts that stay silent are never dropped
+  without a trace: they are counted in the closing summary line
+  (`N hosts: A live, B silent after triage, C deep-scanned, D still silent`)
+  and the scan is flagged incomplete. Pacing is adaptive: the rate climbs
+  while no loss is seen and halves when timeouts or RSTs spike, packets are
+  lost, or local resources run short (too many open files, send buffer
+  full). Each host is paced on its own share, so one lossy or rate-limiting
+  host does not slow the rest. Raw-socket privileges select SYN on IPv4.
+  Any explicit `--scan-type`, `--rate`, `--concurrency`, `--host-concurrency`,
+  `--timeout`, `--ports`, `--fast` or `--ping` overrides the automatic choice.
 - **Credentialed audits are opt-in.** Setting `GROMA_SSH_USER` or
   `GROMA_WINRM_USER` does *not* enable them (that would offer the credentials
   to every host in the range); pass `--ssh-audit` / `--winrm-audit` (or
@@ -105,6 +124,7 @@ The common ones — most scans need none of them:
 --fail-on-epss <0-1>    exit 2 on a confirmed finding with EPSS at/above this probability
 --format <fmt>          text | json | sarif | csv | html
 --no-history           do not save this scan to the local history
+--no-app-probe          skip the web-app version probe (also GROMA_NO_APP_PROBE=1)
 --webhook <url>         POST a JSON scan summary (repeatable; see History, diffs and alerts)
 --notify-on <mode>      new-high (default) | new | always
 -o, --output <file>     output file
@@ -187,6 +207,13 @@ WantedBy=timers.target
 
 Delete the `--resume` file once a run finishes cleanly if you want the next
 run to rescan every host; run `groma history prune` occasionally to bound disk use.
+
+By default the scan sends at most 4 extra GET requests per web port to read
+an application's version from its documented public endpoint (for example
+Grafana's `/api/health`). Use `--no-app-probe` (or `GROMA_NO_APP_PROBE=1`) to
+skip it entirely; apps whose Server header names no product then go
+unidentified. The flag is part of the `--resume` signature, so a checkpoint
+made with a different setting is ignored.
 
 Advanced overrides exist but are hidden from `--help` to keep it simple —
 e.g. `--nvd=false` / `--check-default-creds=false` / `--udp=false` for a
@@ -404,7 +431,8 @@ internal/
   discovery/            TCP-connect scanner, active service prober, banner fingerprinting
   detection/            legacy protocol checks (Telnet, FTP anon)
   checks/               YAML CVE check engine + observation bridges
-  creds/                default-credential checkers (wire + HTTP)
+  creds/                default-credential checkers (wire + HTTP), read-only SNMP system query
+  devices/              SNMP device signatures (sysDescr / sysObjectID → vendor, product, version, CPE)
   nvd/                  NVD API client with CPE 2.2→2.3 conversion + caching
   audit/                SSH credentialed package audit
   compliance/           .audit CIS/DISA-STIG parser + evaluator
