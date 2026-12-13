@@ -40,7 +40,7 @@ cd groma
 go build -o groma ./cmd/groma
 ```
 
-Re-run the `go install` line (or rebuild) to pick up fixes; an older binary may still use the removed naabu path. `groma update` tells you when a newer release is out (see [Updating](#updating)).
+Building needs Go 1.26 or newer (the CVSS and crypto dependencies require it). Re-run the `go install` line (or rebuild) to pick up fixes; an older binary may still use the removed naabu path. `groma update` tells you when a newer release is out (see [Updating](#updating)).
 
 No external scanner is needed.
 
@@ -153,6 +153,17 @@ Text output marks KEV findings with `KEV` and shows `EPSS 0.94 (p99)`; CSV
 appends `kev`, `kev_due_date`, `epss`, `epss_percentile` columns; JSON
 carries `kev`, `kev_due_date`, `epss`, `epss_percentile`, `exploit_refs`;
 SARIF results carry them as properties with `rank` = EPSS × 100.
+
+CVSS scores are parsed and recomputed from their vectors (v2.0, v3.0, v3.1
+and v4.0; [go-cvss](https://github.com/pandatix/go-cvss), MIT). For an NVD
+match the headline score is the newest version NVD publishes (4.0 > 3.1 >
+3.0 > 2.0, NVD's own "Primary" entry first within a version); the other
+versions travel along. If NVD's listed score disagrees with its vector, the
+computed score is used and `-v` says so. Severity follows each version's own
+rating bands (v2.0 has no Critical). Text shows
+`CVSS 4.0 9.3 / 3.1 9.8`; JSON adds `cvss_version`, `cvss_alt`; CSV appends
+`cvss_version`; SARIF adds `cvss-version`, `cvss-vector`; CycloneDX rates
+every version with its own method.
 
 ### Safe mode
 
@@ -380,6 +391,14 @@ Every file in every layer goes through the strict loader (unknown keys,
 non-version bounds, empty ranges and duplicate IDs are errors). With `-v`
 the scan logs the set's size, the installed bundle version and a content
 hash; the same hash is part of the resume signature, so a changed check set re-scans hosts.
+
+### Package-only checks
+
+Some flaws live in a client or library (an `ssh-agent`, `scp` or `mysqldump`
+client, a connector library) that a server banner says nothing about. Such a
+check sets `service.source: package`, so it matches only a credentialed
+package inventory (`--auth`) and never a remote banner. The loader also
+rejects a check whose `cvss-score` disagrees with its `cvss-metrics` vector.
 
 ### Version ranges
 
