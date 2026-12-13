@@ -189,7 +189,12 @@ func TestCPE22to23(t *testing.T) {
 		version string
 		want    string
 	}{
-		{"cpe:/a:openbsd:openssh", "8.9p1", "cpe:2.3:a:openbsd:openssh:8.9p1:*:*:*:*:*:*:*"},
+		// NVD's dictionary keeps OpenSSH's portable suffix in the update field.
+		{"cpe:/a:openbsd:openssh", "8.9p1", "cpe:2.3:a:openbsd:openssh:8.9:p1:*:*:*:*:*:*"},
+		{"cpe:/a:proftpd:proftpd", "1.3.5b", "cpe:2.3:a:proftpd:proftpd:1.3.5:b:*:*:*:*:*:*"},
+		{"cpe:/a:openbsd:openssh", "9.6", "cpe:2.3:a:openbsd:openssh:9.6:*:*:*:*:*:*:*"},
+		// OpenSSL keeps the letter in the version field.
+		{"cpe:/a:openssl:openssl", "1.1.1k", "cpe:2.3:a:openssl:openssl:1.1.1k:*:*:*:*:*:*:*"},
 		{"cpe:/a:apache:http_server", "2.4.49", "cpe:2.3:a:apache:http_server:2.4.49:*:*:*:*:*:*:*"},
 		{"cpe:/a:nginx:nginx", "", "cpe:2.3:a:nginx:nginx:*:*:*:*:*:*:*:*"},
 		{"cpe:/a:openbsd:openssh", "", "cpe:2.3:a:openbsd:openssh:*:*:*:*:*:*:*:*"},
@@ -197,7 +202,11 @@ func TestCPE22to23(t *testing.T) {
 		{"cpe:2.3:a:openbsd:openssh:9.0:*:*:*:*:*:*:*", "", "cpe:2.3:a:openbsd:openssh:9.0:*:*:*:*:*:*:*"},
 	}
 	for _, c := range cases {
-		got := CPE22to23(c.cpe22, c.version)
+		got, err := CPE22to23(c.cpe22, c.version)
+		if err != nil {
+			t.Errorf("CPE22to23(%q, %q): unexpected error %v", c.cpe22, c.version, err)
+			continue
+		}
 		if got != c.want {
 			t.Errorf("CPE22to23(%q, %q) = %q, want %q", c.cpe22, c.version, got, c.want)
 		}

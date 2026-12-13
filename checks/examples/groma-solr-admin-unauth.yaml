@@ -1,0 +1,32 @@
+id: groma-solr-admin-unauth
+info:
+  name: "Apache Solr admin API reachable without authentication"
+  author: groma
+  severity: high
+  safe: true
+  description: >
+    The Solr admin API answers anonymous requests, so no authentication
+    plugin is protecting it. An unauthenticated client can then read every
+    indexed document and change core and collection configuration, which
+    has repeatedly led to remote code execution (for example through the
+    Config API). Detected with a read-only GET /solr/admin/info/system.
+  reference:
+    - https://solr.apache.org/guide/solr/latest/deployment-guide/authentication-and-authorization-plugins.html
+    - https://solr.apache.org/guide/solr/latest/deployment-guide/securing-solr.html
+  remediation: >
+    Enable an authentication and authorization plugin (security.json) and
+    keep port 8983 off untrusted networks.
+  classification:
+    cwe-id: CWE-306
+probe:
+  ports: [8983]
+  services: [solr]
+  timeout: 5s
+  send: "GET /solr/admin/info/system?wt=json HTTP/1.0\r\nHost: {{Hostname}}\r\nUser-Agent: groma\r\nConnection: close\r\n\r\n"
+  read_bytes: 16384
+  matchers:
+    - type: status
+      status: [200]
+    - type: word
+      words:
+        - '"solr-spec-version"'

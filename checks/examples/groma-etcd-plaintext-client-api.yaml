@@ -1,0 +1,33 @@
+id: groma-etcd-plaintext-client-api
+info:
+  name: "etcd client API exposed over plaintext HTTP"
+  author: groma
+  severity: medium
+  safe: true
+  description: >
+    The etcd client API answers over plain HTTP, so TLS client-certificate
+    authentication is not enforced on this listener. Unless etcd's own
+    role-based authentication is enabled, anyone who can reach the port can
+    read and write every key — on a Kubernetes control plane that includes
+    all Secrets. The read-only GET /version request used here cannot tell
+    whether RBAC authentication is on; verify with `etcdctl auth status`.
+  reference:
+    - https://etcd.io/docs/latest/op-guide/security/
+    - https://etcd.io/docs/latest/op-guide/authentication/
+  remediation: >
+    Serve the client API over TLS with --client-cert-auth, enable etcd
+    authentication, and restrict port 2379 to the API servers.
+  classification:
+    cwe-id: CWE-319
+probe:
+  ports: [2379]
+  services: [etcd]
+  timeout: 5s
+  send: "GET /version HTTP/1.0\r\nHost: {{Hostname}}\r\nUser-Agent: groma\r\nConnection: close\r\n\r\n"
+  read_bytes: 4096
+  matchers:
+    - type: status
+      status: [200]
+    - type: word
+      words:
+        - '"etcdserver"'

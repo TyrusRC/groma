@@ -1,0 +1,31 @@
+id: groma-kubelet-readonly-port
+info:
+  name: "Kubernetes kubelet read-only port exposes pod specifications"
+  author: groma
+  severity: high
+  safe: true
+  description: >
+    The kubelet read-only port (10255) is enabled and reachable. It serves
+    the node's pod list without any authentication, including container
+    images, command lines, mounted volumes and environment variables, which
+    often carry credentials. Detected with a read-only GET /pods request.
+  reference:
+    - https://kubernetes.io/docs/reference/command-line-tools-reference/kubelet/
+    - https://kubernetes.io/docs/concepts/security/
+  remediation: >
+    Disable the read-only port (kubelet --read-only-port=0, or readOnlyPort: 0
+    in the KubeletConfiguration; 0 is the default on current kubeadm
+    clusters) and firewall the kubelet ports from untrusted networks.
+  classification:
+    cwe-id: CWE-306
+probe:
+  ports: [10255]
+  timeout: 5s
+  send: "GET /pods HTTP/1.0\r\nHost: {{Hostname}}\r\nUser-Agent: groma\r\nConnection: close\r\n\r\n"
+  read_bytes: 16384
+  matchers:
+    - type: status
+      status: [200]
+    - type: word
+      words:
+        - '"kind":"PodList"'

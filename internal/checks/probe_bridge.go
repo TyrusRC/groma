@@ -25,6 +25,10 @@ func ObservationsFromProbes(host string, results []discovery.PortResult, svcMap 
 			Product:  si.Product,
 			Version:  si.Version,
 			CPEs:     si.CPEs,
+			Source:   SourceProbe,
+			// Per port, from this service's own banner: one Ubuntu-tagged
+			// banner says nothing about how another port's service was built.
+			Distro: DistroFromBanner(r.Banner),
 		})
 	}
 	return out

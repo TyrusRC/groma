@@ -7,10 +7,12 @@
 // This is deliberately NOT a second matching engine. A credentialed check
 // is a different INPUT SOURCE for an Observation (internal/checks), not a
 // different kind of check — the laziness win here is recognizing that and
-// not building parallel YAML/version-comparison logic for it. Point a
-// check's `service.product` at a package name (e.g. "openssl",
-// "openssh-server") instead of a fingerprinted service and it works
-// unchanged.
+// not building parallel YAML/version-comparison logic for it. Each
+// observation records its package ecosystem (dpkg/rpm/apk/pacman) and
+// distro, so the check engine compares the full package version with the
+// right comparator, resolves package names to products ("openssh-server"
+// → OpenSSH) and marks an upstream-range match on a backporting distro as
+// unconfirmed rather than proven.
 //
 // Scope: Linux targets only, via dpkg (Debian/Ubuntu) or rpm (RHEL/
 // CentOS/Fedora) package queries over SSH. Windows/WinRM and other Linux
@@ -21,11 +23,14 @@ package audit
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -95,10 +100,13 @@ func Dial(ctx context.Context, host string, creds Credentials, opts Options) (*s
 		return nil, fmt.Errorf("audit: host key verification: %w", err)
 	}
 
-	auths, err := authMethods(creds)
+	auths, closeAgent, err := authMethods(creds)
 	if err != nil {
 		return nil, fmt.Errorf("audit: %w", err)
 	}
+	// The agent is only consulted during the handshake below; holding its
+	// socket open for the life of the client leaked one fd per host.
+	defer closeAgent()
 	if len(auths) == 0 {
 		return nil, fmt.Errorf("audit: no credentials available (set GROMA_SSH_USER and either GROMA_SSH_PASSWORD, GROMA_SSH_KEY, or run an ssh-agent)")
 	}
@@ -120,10 +128,30 @@ func Dial(ctx context.Context, host string, creds Credentials, opts Options) (*s
 	if err != nil {
 		return nil, fmt.Errorf("audit: dialing %s: %w", addr, err)
 	}
+	// ClientConfig.Timeout covers only the TCP dial, which we do ourselves;
+	// without a deadline a server that accepts and then stalls the
+	// handshake would hang this host's analysis forever.
+	if err := conn.SetDeadline(time.Now().Add(opts.DialTimeout)); err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("audit: setting handshake deadline: %w", err)
+	}
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	sshConn, chans, reqs, err := ssh.NewClientConn(conn, addr, conf)
+	interrupted := !stop()
 	if err != nil {
 		conn.Close()
+		if interrupted {
+			return nil, fmt.Errorf("audit: SSH handshake with %s: %w", addr, ctx.Err())
+		}
 		return nil, fmt.Errorf("audit: SSH handshake with %s: %w", addr, err)
+	}
+	if interrupted {
+		sshConn.Close()
+		return nil, fmt.Errorf("audit: SSH handshake with %s: %w", addr, ctx.Err())
+	}
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		sshConn.Close()
+		return nil, fmt.Errorf("audit: clearing handshake deadline: %w", err)
 	}
 	return ssh.NewClient(sshConn, chans, reqs), nil
 }
@@ -139,35 +167,41 @@ func Query(ctx context.Context, host string, creds Credentials, opts Options) ([
 	}
 	defer client.Close()
 
-	pkgs, pm, err := queryPackages(client)
+	pkgs, pm, err := queryPackages(ctx, client)
 	if err != nil {
 		return nil, fmt.Errorf("audit: %s: %w", host, err)
 	}
+	distro := queryDistro(ctx, client)
 
 	obs := make([]checks.Observation, 0, len(pkgs))
 	for name, version := range pkgs {
 		obs = append(obs, checks.Observation{
-			Host:     host,
-			Protocol: "local",
-			Product:  name,
-			Version:  version,
+			Host:      host,
+			Protocol:  "local",
+			Product:   name,
+			Version:   version,
+			Source:    checks.SourcePackage,
+			Ecosystem: pm,
+			Distro:    distro,
 		})
 	}
-	_ = pm // kept for future per-manager findings metadata; not surfaced yet
 	return obs, nil
 }
 
 // authMethods builds, in priority order: an explicit private key, an
 // explicit password, then a running ssh-agent. All available methods are
 // offered to the server (standard SSH client behavior) rather than
-// guessing which one the server wants.
-func authMethods(creds Credentials) ([]ssh.AuthMethod, error) {
+// guessing which one the server wants. The returned closer releases the
+// agent socket (a no-op when no agent was used) and must be called once
+// authentication is over.
+func authMethods(creds Credentials) ([]ssh.AuthMethod, func(), error) {
 	var methods []ssh.AuthMethod
+	closer := func() {}
 
 	if creds.PrivateKeyPath != "" {
 		keyBytes, err := os.ReadFile(creds.PrivateKeyPath)
 		if err != nil {
-			return nil, fmt.Errorf("reading private key %s: %w", creds.PrivateKeyPath, err)
+			return nil, closer, fmt.Errorf("reading private key %s: %w", creds.PrivateKeyPath, err)
 		}
 		var signer ssh.Signer
 		if creds.PrivateKeyPassphrase != "" {
@@ -176,7 +210,7 @@ func authMethods(creds Credentials) ([]ssh.AuthMethod, error) {
 			signer, err = ssh.ParsePrivateKey(keyBytes)
 		}
 		if err != nil {
-			return nil, fmt.Errorf("parsing private key %s: %w", creds.PrivateKeyPath, err)
+			return nil, closer, fmt.Errorf("parsing private key %s: %w", creds.PrivateKeyPath, err)
 		}
 		methods = append(methods, ssh.PublicKeys(signer))
 	}
@@ -189,10 +223,12 @@ func authMethods(creds Credentials) ([]ssh.AuthMethod, error) {
 		if agentConn, err := net.Dial("unix", sock); err == nil {
 			ag := agent.NewClient(agentConn)
 			methods = append(methods, ssh.PublicKeysCallback(ag.Signers))
+			var once sync.Once
+			closer = func() { once.Do(func() { agentConn.Close() }) }
 		}
 	}
 
-	return methods, nil
+	return methods, closer, nil
 }
 
 // hostKeyCallback builds a knownhosts-backed verifier by default (fails
@@ -225,31 +261,182 @@ func hostKeyCallback(opts Options) (ssh.HostKeyCallback, error) {
 // (RHEL/CentOS/Fedora/SUSE — SUSE is rpm-based, so zypper needs no
 // separate probe), apk (Alpine), pacman (Arch). The first probe that
 // returns output wins; a manager absent on the host exits non-zero and is
-// skipped.
-func queryPackages(client *ssh.Client) (map[string]string, string, error) {
-	if out, err := runCommand(client, `dpkg-query -W -f='${Package}\t${Version}\n' 2>/dev/null`); err == nil && strings.TrimSpace(out) != "" {
-		return parsePackageList(out), "dpkg", nil
+// skipped. The returned manager name is the checks ecosystem whose
+// comparator orders the versions.
+func queryPackages(ctx context.Context, client *ssh.Client) (map[string]string, string, error) {
+	// dpkg: only packages in state "ii" (installed); a removed package
+	// whose config files remain ("rc") still has a version and would
+	// otherwise be reported as vulnerable. ${Version} keeps the epoch.
+	if out, err := runCommand(ctx, client, `dpkg-query -W -f='${db:Status-Abbrev}\t${Package}\t${Version}\n' 2>/dev/null`); err == nil && strings.TrimSpace(out) != "" {
+		return parseDpkgList(out), checks.EcosystemDpkg, nil
+	} else if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, "", ctxErr
 	}
-	if out, err := runCommand(client, `rpm -qa --qf '%{NAME}\t%{VERSION}-%{RELEASE}\n' 2>/dev/null`); err == nil && strings.TrimSpace(out) != "" {
-		return parsePackageList(out), "rpm", nil
+	// rpm: include the epoch when set ("1:2.4.57-5.el9"), as rpm itself
+	// compares it first.
+	if out, err := runCommand(ctx, client, `rpm -qa --qf '%{NAME}\t%|EPOCH?{%{EPOCH}:}:{}|%{VERSION}-%{RELEASE}\n' 2>/dev/null`); err == nil && strings.TrimSpace(out) != "" {
+		return parsePackageList(out), checks.EcosystemRPM, nil
+	} else if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, "", ctxErr
 	}
-	if out, err := runCommand(client, `apk info -v 2>/dev/null`); err == nil && strings.TrimSpace(out) != "" {
-		return parseApkList(out), "apk", nil
+	if out, err := runCommand(ctx, client, `apk info -v 2>/dev/null`); err == nil && strings.TrimSpace(out) != "" {
+		return parseApkList(out), checks.EcosystemApk, nil
+	} else if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, "", ctxErr
 	}
-	if out, err := runCommand(client, `pacman -Q 2>/dev/null`); err == nil && strings.TrimSpace(out) != "" {
-		return parsePacmanList(out), "pacman", nil
+	if out, err := runCommand(ctx, client, `pacman -Q 2>/dev/null`); err == nil && strings.TrimSpace(out) != "" {
+		return parsePacmanList(out), checks.EcosystemPacman, nil
+	} else if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, "", ctxErr
 	}
 	return nil, "", fmt.Errorf("no supported package manager found (tried dpkg-query, rpm, apk, pacman)")
 }
 
-func runCommand(client *ssh.Client, cmd string) (string, error) {
-	session, err := client.NewSession()
+// queryDistro reads /etc/os-release and returns "<ID>:<VERSION_ID>"
+// (e.g. "ubuntu:22.04"), the key distro-specific affected ranges are
+// written against. "" if it can't be read — the audit still runs, only
+// distro-specific ranges are skipped.
+func queryDistro(ctx context.Context, client *ssh.Client) string {
+	out, err := runCommand(ctx, client, `cat /etc/os-release 2>/dev/null`)
+	if err != nil {
+		return ""
+	}
+	return parseOSRelease(out)
+}
+
+// parseOSRelease extracts ID and VERSION_ID from os-release content. The
+// values are untrusted (they come from the audited host), so only a
+// conservative character set is kept.
+func parseOSRelease(raw string) string {
+	var id, version string
+	sc := bufio.NewScanner(strings.NewReader(raw))
+	for sc.Scan() {
+		key, value, ok := strings.Cut(strings.TrimSpace(sc.Text()), "=")
+		if !ok {
+			continue
+		}
+		value = sanitizeOSReleaseValue(strings.Trim(value, `"'`))
+		switch key {
+		case "ID":
+			id = value
+		case "VERSION_ID":
+			version = value
+		}
+	}
+	if id == "" {
+		return ""
+	}
+	if version == "" {
+		return id
+	}
+	return id + ":" + version
+}
+
+func sanitizeOSReleaseValue(v string) string {
+	v = strings.ToLower(v)
+	var b strings.Builder
+	for _, r := range v {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '-' || r == '_' {
+			b.WriteRune(r)
+		}
+	}
+	out := b.String()
+	if len(out) > 32 {
+		out = out[:32]
+	}
+	return out
+}
+
+// maxCommandOutput caps what one audit command may return. A package list
+// is a few hundred KiB; the cap stops a hostile or broken host from
+// streaming unbounded output into scanner memory.
+const maxCommandOutput = 8 << 20
+
+var errOutputTooLarge = errors.New("command output exceeded the size limit")
+
+// limitedBuffer is an io.Writer that keeps at most limit bytes and fails
+// once more arrive, so the remote command sees a write error.
+type limitedBuffer struct {
+	mu       sync.Mutex
+	buf      bytes.Buffer
+	limit    int
+	exceeded bool
+}
+
+func (w *limitedBuffer) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.buf.Len()+len(p) > w.limit {
+		w.exceeded = true
+		return 0, errOutputTooLarge
+	}
+	return w.buf.Write(p)
+}
+
+// runCommand runs cmd in a fresh session, honouring ctx (the session is
+// closed when ctx ends, which unblocks the wait) and capping combined
+// output at maxCommandOutput.
+func runCommand(ctx context.Context, client *ssh.Client, cmd string) (string, error) {
+	return runSession(ctx, client.NewSession, cmd, maxCommandOutput)
+}
+
+// sshSession is the subset of *ssh.Session runCommand uses, so the
+// ctx/limit handling can be tested without an SSH server.
+type sshSession interface {
+	Start(cmd string) error
+	Wait() error
+	Close() error
+}
+
+func runSession(ctx context.Context, open func() (*ssh.Session, error), cmd string, limit int) (string, error) {
+	session, err := open()
 	if err != nil {
 		return "", fmt.Errorf("opening SSH session: %w", err)
 	}
+	out := &limitedBuffer{limit: limit}
+	session.Stdout = out
+	session.Stderr = out
+	return waitSession(ctx, session, cmd, out)
+}
+
+func waitSession(ctx context.Context, session sshSession, cmd string, out *limitedBuffer) (string, error) {
 	defer session.Close()
-	out, err := session.CombinedOutput(cmd)
-	return string(out), err
+	if err := session.Start(cmd); err != nil {
+		return "", err
+	}
+	done := make(chan error, 1)
+	go func() { done <- session.Wait() }()
+	select {
+	case err := <-done:
+		out.mu.Lock()
+		defer out.mu.Unlock()
+		if out.exceeded {
+			return "", fmt.Errorf("%w (%d bytes)", errOutputTooLarge, out.limit)
+		}
+		return out.buf.String(), err
+	case <-ctx.Done():
+		session.Close() // unblocks Wait; the goroutine drains into the buffered channel
+		return "", ctx.Err()
+	}
+}
+
+// parseDpkgList parses "status\tname\tversion\n" lines from dpkg-query,
+// keeping only installed ("ii") packages. Malformed lines are skipped.
+func parseDpkgList(raw string) map[string]string {
+	pkgs := make(map[string]string)
+	sc := bufio.NewScanner(strings.NewReader(raw))
+	for sc.Scan() {
+		status, rest, ok := strings.Cut(sc.Text(), "\t")
+		if !ok || strings.TrimSpace(status) != "ii" {
+			continue
+		}
+		name, version, ok := strings.Cut(strings.TrimSpace(rest), "\t")
+		if !ok || name == "" || version == "" {
+			continue
+		}
+		pkgs[name] = strings.TrimSpace(version)
+	}
+	return pkgs
 }
 
 // parsePackageList parses "name\tversion\n" lines. Malformed lines are

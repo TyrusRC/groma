@@ -19,7 +19,6 @@ package checks
 
 import (
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/TyrusRC/groma/internal/core"
@@ -31,6 +30,10 @@ type Check struct {
 	Info Info   `yaml:"info"`
 
 	Service ServiceMatch `yaml:"service"`
+
+	// Probe, if set, makes this an active check: it is run against the
+	// live service by RunProbes and never matches passively in Evaluate.
+	Probe *Probe `yaml:"probe,omitempty"`
 }
 
 // Info mirrors vigil's template Info block (same field names) so the
@@ -43,6 +46,9 @@ type Info struct {
 	Reference      []string       `yaml:"reference,omitempty"`
 	Remediation    string         `yaml:"remediation,omitempty"`
 	Classification Classification `yaml:"classification,omitempty"`
+	// Safe declares that the check only reads (no writes, no exploitation,
+	// nothing that could crash a service). Required for probe checks.
+	Safe bool `yaml:"safe,omitempty"`
 }
 
 // Classification mirrors vigil's Classification block.
@@ -55,12 +61,17 @@ type Classification struct {
 
 // ServiceMatch is what must be true about a discovered service for this
 // check to apply. Product and CPE are alternatives: either matching is
-// enough on its own (an operator may know only one reliably). Version
-// constraints, if any are set, are ANDed — every one set must hold.
+// enough on its own (an operator may know only one reliably).
+//
+// The vulnerable versions are given EITHER as one legacy `version`
+// constraint (eq/lt/lte/gt/gte, all ANDed) OR as an OSV-style `affected`
+// list of ranges (ORed), which is what a CVE fixed on several maintained
+// branches needs. Setting both is a load error.
 type ServiceMatch struct {
-	Product string            `yaml:"product,omitempty"` // case-insensitive exact match
-	CPE     string            `yaml:"cpe,omitempty"`     // prefix match against any of the observation's CPEs
-	Version VersionConstraint `yaml:"version,omitempty"`
+	Product  string            `yaml:"product,omitempty"` // case-insensitive exact match (package names resolve through ProductForPackage)
+	CPE      string            `yaml:"cpe,omitempty"`     // CPE 2.2 URI prefix, matched on a ':' boundary
+	Version  VersionConstraint `yaml:"version,omitempty"`
+	Affected []AffectedRange   `yaml:"affected,omitempty"`
 }
 
 // VersionConstraint bounds the vulnerable version range. Any subset of
@@ -78,10 +89,38 @@ func (v VersionConstraint) isSet() bool {
 	return v.Eq != "" || v.Lt != "" || v.Lte != "" || v.Gt != "" || v.Gte != ""
 }
 
+// AffectedRange is one OSV-style affected range: introduced <= v < fixed,
+// or introduced <= v <= last_affected. An omitted introduced means "from
+// the beginning"; omitting both fixed and last_affected means "no fix yet".
+//
+// Ecosystem "" (the default) is an upstream range, compared with the
+// upstream comparator against banner/probe versions and against the
+// upstream part of a package version. Ecosystem dpkg/rpm/apk/pacman is a
+// distro-package range, compared with that ecosystem's comparator against
+// the full installed package version — the only way a credentialed audit
+// can confirm (rather than merely suspect) a distro package. Distro, if
+// set, restricts an ecosystem range to one distribution release
+// ("ubuntu:22.04", or "debian" for every Debian release), since fixed
+// package versions differ per release.
+type AffectedRange struct {
+	Introduced   string `yaml:"introduced,omitempty"`
+	Fixed        string `yaml:"fixed,omitempty"`
+	LastAffected string `yaml:"last_affected,omitempty"`
+	Ecosystem    string `yaml:"ecosystem,omitempty"`
+	Distro       string `yaml:"distro,omitempty"`
+}
+
+// Observation sources (provenance).
+const (
+	SourceBanner  = "banner"  // passive banner grab
+	SourceProbe   = "probe"   // active service probe
+	SourcePackage = "package" // credentialed package inventory
+)
+
 // Observation is a discovered service — the thing a Check is matched
 // against. It is a neutral shape, not a scanner's raw result type, so any
 // future source of product/version/CPE data can feed the same check
-// engine: see banner_bridge.go and probe_bridge.go.
+// engine: see banner_bridge.go, probe_bridge.go and internal/audit.
 type Observation struct {
 	Host     string
 	Port     int
@@ -89,32 +128,193 @@ type Observation struct {
 	Product  string
 	Version  string
 	CPEs     []string
+
+	// Source is how the version was learned: SourceBanner, SourceProbe or
+	// SourcePackage ("" = unknown, treated as a remote observation).
+	Source string `json:",omitempty"`
+	// Ecosystem is the package versioning scheme of Version for a
+	// package observation (EcosystemDpkg, ...); "" means Version is an
+	// upstream version.
+	Ecosystem string `json:",omitempty"`
+	// Distro is the distribution that packaged the service: from the
+	// service's own banner for a remote observation ("Ubuntu"), from
+	// /etc/os-release for a package one ("ubuntu:22.04"). "" = none evident.
+	Distro string `json:",omitempty"`
+}
+
+// MatchResult is the outcome of matching one check against one
+// observation. Unconfirmed is set on a match that proves only that the
+// upstream version is in range, not that the fix is absent (a distro may
+// have backported it); Reason says why.
+type MatchResult struct {
+	Matched     bool
+	Unconfirmed bool
+	Reason      string
 }
 
 // Matches reports whether obs satisfies this check's service match and
-// version constraints.
+// version constraints (confirmed or not).
 func (c *Check) Matches(obs Observation) bool {
-	if !c.Service.matchesService(obs) {
-		return false
+	return c.Match(obs).Matched
+}
+
+// Match evaluates the check against obs. A probe check never matches
+// passively: its verdict needs the live exchange in RunProbes.
+func (c *Check) Match(obs Observation) MatchResult {
+	if c.Probe != nil {
+		return MatchResult{}
 	}
-	return c.Service.Version.matches(obs.Version)
+	return c.matchPassive(obs)
+}
+
+// matchPassive evaluates the service selector and version constraints.
+func (c *Check) matchPassive(obs Observation) MatchResult {
+	if !c.Service.matchesService(obs) {
+		return MatchResult{}
+	}
+	version := strings.TrimSpace(obs.Version)
+
+	if obs.Ecosystem != "" {
+		// A distro-package range for this ecosystem/distro is authoritative:
+		// it is written in the package's own version scheme.
+		if ranges := c.Service.ecosystemRanges(obs.Ecosystem, obs.Distro); len(ranges) > 0 {
+			cmp := func(a, b string) int { return CompareEcosystemVersions(obs.Ecosystem, a, b) }
+			return MatchResult{Matched: version != "" && anyRangeMatches(ranges, version, cmp)}
+		}
+		upstream := UpstreamVersion(obs.Ecosystem, version)
+		if !c.Service.matchesUpstream(upstream) {
+			return MatchResult{}
+		}
+		res := MatchResult{Matched: true}
+		if backportingEcosystems[obs.Ecosystem] && c.Service.hasVersionConstraint() {
+			res.Unconfirmed = true
+			res.Reason = fmt.Sprintf("installed %s package version %s has upstream base %s, which is in the vulnerable upstream range; the distribution may have backported the fix without changing the upstream version — confirm against the distro security tracker",
+				obs.Ecosystem, version, upstream)
+		}
+		return res
+	}
+
+	if !c.Service.matchesUpstream(version) {
+		return MatchResult{}
+	}
+	res := MatchResult{Matched: true}
+	if obs.Distro != "" && obs.Source != SourcePackage && c.Service.hasVersionConstraint() {
+		res.Unconfirmed = true
+		res.Reason = BackportNote(obs.Distro)
+	}
+	return res
 }
 
 func (s ServiceMatch) matchesService(obs Observation) bool {
 	if s.Product == "" && s.CPE == "" {
 		return false // a check with no service match was never meant to fire
 	}
-	if s.Product != "" && strings.EqualFold(strings.TrimSpace(s.Product), strings.TrimSpace(obs.Product)) {
-		return true
+	if s.Product != "" {
+		want := strings.TrimSpace(s.Product)
+		if strings.EqualFold(want, strings.TrimSpace(obs.Product)) {
+			return true
+		}
+		if obs.Source == SourcePackage || obs.Protocol == "local" {
+			if alias := ProductForPackage(obs.Product); alias != "" && strings.EqualFold(want, alias) {
+				return true
+			}
+		}
 	}
 	if s.CPE != "" {
 		for _, cpe := range obs.CPEs {
-			if strings.HasPrefix(cpe, s.CPE) {
+			if cpeHasPrefix(cpe, s.CPE) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// cpeHasPrefix reports whether cpe starts with prefix on a component
+// boundary: "cpe:/a:redis:redis" matches "cpe:/a:redis:redis:7.0.1" but
+// not "cpe:/a:redis:redis_enterprise".
+func cpeHasPrefix(cpe, prefix string) bool {
+	cpe, prefix = strings.ToLower(cpe), strings.ToLower(prefix)
+	if !strings.HasPrefix(cpe, prefix) {
+		return false
+	}
+	return len(cpe) == len(prefix) || cpe[len(prefix)] == ':'
+}
+
+func (s ServiceMatch) hasVersionConstraint() bool {
+	return len(s.Affected) > 0 || s.Version.isSet()
+}
+
+// upstreamRanges returns the affected ranges that apply to an upstream
+// version (no ecosystem).
+func (s ServiceMatch) upstreamRanges() []AffectedRange {
+	var out []AffectedRange
+	for _, r := range s.Affected {
+		if r.Ecosystem == "" {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// ecosystemRanges returns the distro-package ranges for ecosystem that
+// apply to distro.
+func (s ServiceMatch) ecosystemRanges(ecosystem, distro string) []AffectedRange {
+	var out []AffectedRange
+	for _, r := range s.Affected {
+		if r.Ecosystem != ecosystem {
+			continue
+		}
+		if r.Distro != "" && !distroMatches(r.Distro, distro) {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// distroMatches: "debian" matches "debian:12"; "ubuntu:22.04" matches only
+// itself.
+func distroMatches(want, have string) bool {
+	want, have = strings.ToLower(strings.TrimSpace(want)), strings.ToLower(strings.TrimSpace(have))
+	return want == have || strings.HasPrefix(have, want+":")
+}
+
+// matchesUpstream evaluates the check's upstream constraint (the legacy
+// `version` block or the upstream `affected` ranges) against an upstream
+// version. A check with no version constraint at all matches any version,
+// including an unknown one.
+func (s ServiceMatch) matchesUpstream(version string) bool {
+	if len(s.Affected) > 0 {
+		ranges := s.upstreamRanges()
+		if version == "" || len(ranges) == 0 {
+			return false
+		}
+		return anyRangeMatches(ranges, version, compareVersions)
+	}
+	return s.Version.matches(version)
+}
+
+func anyRangeMatches(ranges []AffectedRange, version string, cmp func(a, b string) int) bool {
+	for _, r := range ranges {
+		if r.contains(version, cmp) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r AffectedRange) contains(version string, cmp func(a, b string) int) bool {
+	if r.Introduced != "" && r.Introduced != "0" && cmp(version, r.Introduced) < 0 {
+		return false
+	}
+	if r.Fixed != "" && cmp(version, r.Fixed) >= 0 {
+		return false
+	}
+	if r.LastAffected != "" && cmp(version, r.LastAffected) > 0 {
+		return false
+	}
+	return true
 }
 
 func (v VersionConstraint) matches(version string) bool {
@@ -142,8 +342,14 @@ func (v VersionConstraint) matches(version string) bool {
 	return true
 }
 
-// ToFinding renders a matched check as a core.Finding.
+// ToFinding renders a check matched against obs as a core.Finding. A
+// match that is only version-suggestive (see MatchResult.Unconfirmed) is
+// flagged VersionUnconfirmed so the CI gate does not trip on it by default.
 func (c *Check) ToFinding(obs Observation) *core.Finding {
+	return c.toFinding(obs, c.Match(obs))
+}
+
+func (c *Check) toFinding(obs Observation, res MatchResult) *core.Finding {
 	f := core.NewFinding(c.ID, c.Info.Severity)
 	f.Tool = "groma"
 	f.Title = c.Info.Name
@@ -157,10 +363,17 @@ func (c *Check) ToFinding(obs Observation) *core.Finding {
 	}
 	f.CVSS = c.Info.Classification.CVSSScore
 	f.CVSSVector = c.Info.Classification.CVSSMetrics
-	if obs.Protocol == "local" {
+	switch {
+	case obs.Protocol == "local" && obs.Ecosystem != "":
+		f.Evidence = fmt.Sprintf("Installed %s package %s %s (credentialed local check)", obs.Ecosystem, obs.Product, obs.Version)
+	case obs.Protocol == "local":
 		f.Evidence = fmt.Sprintf("Installed package %s %s (credentialed local check)", obs.Product, obs.Version)
-	} else {
+	default:
 		f.Evidence = fmt.Sprintf("Observed %s %s on port %d/%s", obs.Product, obs.Version, obs.Port, obs.Protocol)
+	}
+	if res.Unconfirmed {
+		f.VersionUnconfirmed = true
+		f.Evidence += " — " + res.Reason
 	}
 	return f
 }
@@ -171,119 +384,10 @@ func Evaluate(checkList []*Check, observations []Observation) []*core.Finding {
 	var out []*core.Finding
 	for _, c := range checkList {
 		for _, obs := range observations {
-			if c.Matches(obs) {
-				out = append(out, c.ToFinding(obs))
+			if res := c.Match(obs); res.Matched {
+				out = append(out, c.toFinding(obs, res))
 			}
 		}
 	}
 	return out
-}
-
-// compareVersions compares two dotted/alnum version strings and returns
-// -1, 0, or 1.
-//
-// NOTE: this is a best-effort comparator for the common "digits
-// separated by dots, optional letter suffix" shape seen in CVE
-// advisories (e.g. "2.4.49", "8.9p1") — not a full package-manager-grade
-// version algorithm (no epoch:upstream-revision, no ~pre/+build
-// modifiers). A check whose vulnerable range depends on one of those
-// exotic schemes should have its boundary verified by hand against the
-// advisory, not trusted blindly to this function.
-func compareVersions(a, b string) int {
-	ta, tb := tokenizeVersion(a), tokenizeVersion(b)
-	for i := 0; i < len(ta) || i < len(tb); i++ {
-		var x, y string
-		if i < len(ta) {
-			x = ta[i]
-		}
-		if i < len(tb) {
-			y = tb[i]
-		}
-		if c := compareToken(x, y); c != 0 {
-			return c
-		}
-	}
-	return 0
-}
-
-// tokenizeVersion splits a version string into alternating digit-runs
-// and letter-runs, discarding any other separator ('.', '-', '_', ...).
-func tokenizeVersion(v string) []string {
-	var tokens []string
-	var cur strings.Builder
-	curIsDigit := false
-	flush := func() {
-		if cur.Len() > 0 {
-			tokens = append(tokens, cur.String())
-			cur.Reset()
-		}
-	}
-	for _, r := range v {
-		switch {
-		case r >= '0' && r <= '9':
-			if cur.Len() > 0 && !curIsDigit {
-				flush()
-			}
-			curIsDigit = true
-			cur.WriteRune(r)
-		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'):
-			if cur.Len() > 0 && curIsDigit {
-				flush()
-			}
-			curIsDigit = false
-			cur.WriteRune(r)
-		default:
-			flush()
-		}
-	}
-	flush()
-	return tokens
-}
-
-func compareToken(x, y string) int {
-	if x == y {
-		return 0
-	}
-	xNum, xIsNum := parseNumericToken(x)
-	yNum, yIsNum := parseNumericToken(y)
-
-	// A missing trailing token is treated as numeric zero against a
-	// present numeric token, so "2.4" == "2.4.0" rather than
-	// "2.4" < "2.4.0" — a trailing .0 is version-equivalent in virtually
-	// every advisory's numbering scheme this format targets.
-	if x == "" && yIsNum {
-		xNum, xIsNum = 0, true
-	}
-	if y == "" && xIsNum {
-		yNum, yIsNum = 0, true
-	}
-
-	switch {
-	case xIsNum && yIsNum:
-		switch {
-		case xNum < yNum:
-			return -1
-		case xNum > yNum:
-			return 1
-		default:
-			return 0
-		}
-	case xIsNum && !yIsNum:
-		return -1 // a bare numeric token sorts before a letter-suffix token (e.g. "2" < "2a")
-	case !xIsNum && yIsNum:
-		return 1
-	default:
-		return strings.Compare(x, y)
-	}
-}
-
-func parseNumericToken(s string) (int64, bool) {
-	if s == "" {
-		return 0, false
-	}
-	n, err := strconv.ParseInt(s, 10, 64)
-	if err != nil {
-		return 0, false
-	}
-	return n, true
 }

@@ -4,20 +4,25 @@
 // published vulnerability automatically.
 //
 // Rate limits: 5 requests / 30 seconds without an API key, 50 / 30s
-// with one. The client enforces this with a simple token-bucket limiter
-// and caches results on disk so repeated scans don't re-hit the API.
+// with one. The client enforces this with a sliding-window limiter shared
+// by every caller, retries a throttled request (403/429/503) with
+// backoff, and caches results on disk so repeated scans don't re-hit the
+// API.
 package nvd
 
 import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -32,8 +37,16 @@ const (
 	rateWindow         = 30 * time.Second
 	rateNoKey          = 5
 	rateWithKey        = 50
-	maxResultsPerQuery = 2000 // NVD API 2.0 maximum page size
+	maxResultsPerQuery = 2000  // NVD API 2.0 maximum page size
 	maxCVEsPerCPE      = 10000 // safety cap on pagination for a single CPE
+
+	// maxResponseBytes caps one API response. A full 2000-CVE page is a
+	// few MiB; anything past this is a broken or hostile endpoint, not data.
+	maxResponseBytes = 32 << 20
+
+	maxRetries         = 3
+	defaultRetryBackof = 6 * time.Second // NVD's own guidance: sleep ~6s between requests
+	maxRetryAfter      = 2 * time.Minute
 )
 
 // Client queries the NVD API for CPE-matched CVEs.
@@ -44,9 +57,14 @@ type Client struct {
 	CacheTTL time.Duration
 	http     *http.Client
 
-	mu        sync.Mutex
-	tokens    int
-	lastReset time.Time
+	// Sliding-window limiter: the start times of the requests issued in
+	// the last rateWindow. Guarded by mu.
+	mu     sync.Mutex
+	issued []time.Time
+	limit  int
+	window time.Duration
+
+	retryBackoff time.Duration
 }
 
 // NewClient creates an NVD client. apiKey is optional (empty = lower
@@ -57,12 +75,14 @@ func NewClient(apiKey, cacheDir string) *Client {
 		rate = rateWithKey
 	}
 	return &Client{
-		BaseURL:  defaultBaseURL,
-		APIKey:   apiKey,
-		CacheDir: cacheDir,
-		CacheTTL: defaultCacheTTL,
-		http:     &http.Client{Timeout: defaultTimeout},
-		tokens:   rate,
+		BaseURL:      defaultBaseURL,
+		APIKey:       apiKey,
+		CacheDir:     cacheDir,
+		CacheTTL:     defaultCacheTTL,
+		http:         &http.Client{Timeout: defaultTimeout},
+		limit:        rate,
+		window:       rateWindow,
+		retryBackoff: defaultRetryBackof,
 	}
 }
 
@@ -83,6 +103,9 @@ type CVEMatch struct {
 // one page would silently drop CVEs). Results are cached on disk as a
 // complete set when CacheDir is set.
 func (c *Client) QueryByCPE(ctx context.Context, cpeName string) ([]CVEMatch, error) {
+	if !cpeNamePattern.MatchString(cpeName) {
+		return nil, fmt.Errorf("nvd: refusing malformed CPE name %q", cpeName)
+	}
 	if cached, ok := c.readCache(cpeName); ok {
 		return cached, nil
 	}
@@ -104,22 +127,52 @@ func (c *Client) QueryByCPE(ctx context.Context, cpeName string) ([]CVEMatch, er
 	return all, nil
 }
 
+// errThrottled marks a response the NVD uses for rate limiting (403 and
+// 429) or transient overload (503); such a request is retried.
+var errThrottled = errors.New("nvd: throttled")
+
 // fetchPage retrieves one page of CVE results and the total count NVD
-// reports for the query.
+// reports for the query, retrying a throttled request with exponential
+// backoff (or the server's Retry-After, if given).
 func (c *Client) fetchPage(ctx context.Context, cpeName string, startIndex int) ([]CVEMatch, int, error) {
+	backoff := c.retryBackoff
+	for attempt := 0; ; attempt++ {
+		matches, total, retryAfter, err := c.fetchPageOnce(ctx, cpeName, startIndex)
+		if err == nil || !errors.Is(err, errThrottled) || attempt >= maxRetries {
+			return matches, total, err
+		}
+		wait := backoff
+		if retryAfter > 0 {
+			wait = retryAfter
+		}
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			return nil, 0, ctx.Err()
+		}
+		backoff *= 2
+	}
+}
+
+func (c *Client) fetchPageOnce(ctx context.Context, cpeName string, startIndex int) ([]CVEMatch, int, time.Duration, error) {
 	if err := c.rateLimit(ctx); err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 
 	params := url.Values{}
 	params.Set("cpeName", cpeName)
-	params.Set("resultsPerPage", fmt.Sprintf("%d", maxResultsPerQuery))
-	params.Set("startIndex", fmt.Sprintf("%d", startIndex))
+	params.Set("resultsPerPage", strconv.Itoa(maxResultsPerQuery))
+	params.Set("startIndex", strconv.Itoa(startIndex))
 
-	reqURL := c.BaseURL + "?" + params.Encode()
+	// isVulnerable restricts matches to configurations where this CPE is
+	// itself the vulnerable component (not, say, the OS a vulnerable app
+	// runs on); noRejected drops withdrawn CVEs. Both are value-less flags
+	// in the NVD API, so they are appended verbatim rather than encoded as
+	// "isVulnerable=".
+	reqURL := c.BaseURL + "?" + params.Encode() + "&isVulnerable&noRejected"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
-		return nil, 0, fmt.Errorf("nvd: building request: %w", err)
+		return nil, 0, 0, fmt.Errorf("nvd: building request: %w", err)
 	}
 	if c.APIKey != "" {
 		req.Header.Set("apiKey", c.APIKey)
@@ -127,22 +180,43 @@ func (c *Client) fetchPage(ctx context.Context, cpeName string, startIndex int) 
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, 0, fmt.Errorf("nvd: request failed: %w", err)
+		return nil, 0, 0, fmt.Errorf("nvd: request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
-		return nil, 0, fmt.Errorf("nvd: rate limited (HTTP %d)", resp.StatusCode)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, 0, fmt.Errorf("nvd: API returned HTTP %d", resp.StatusCode)
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusForbidden, http.StatusTooManyRequests, http.StatusServiceUnavailable:
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		return nil, 0, parseRetryAfter(resp.Header.Get("Retry-After")),
+			fmt.Errorf("%w (HTTP %d)", errThrottled, resp.StatusCode)
+	default:
+		return nil, 0, 0, fmt.Errorf("nvd: API returned HTTP %d", resp.StatusCode)
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
-		return nil, 0, fmt.Errorf("nvd: reading response: %w", err)
+		return nil, 0, 0, fmt.Errorf("nvd: reading response: %w", err)
 	}
-	return parseResponse(body)
+	if len(body) > maxResponseBytes {
+		return nil, 0, 0, fmt.Errorf("nvd: response exceeds %d bytes", maxResponseBytes)
+	}
+	matches, total, err := parseResponse(body)
+	return matches, total, 0, err
+}
+
+// parseRetryAfter reads a Retry-After header in delta-seconds form,
+// capped so a hostile value can't park the scan.
+func parseRetryAfter(v string) time.Duration {
+	secs, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil || secs <= 0 {
+		return 0
+	}
+	d := time.Duration(secs) * time.Second
+	if d > maxRetryAfter {
+		d = maxRetryAfter
+	}
+	return d
 }
 
 // ToFindings converts NVD CVE matches into groma findings for a
@@ -171,8 +245,8 @@ func ToFindings(host string, port int, protocol, service, product, version strin
 // --- NVD API response parsing ---
 
 type apiResponse struct {
-	TotalResults int              `json:"totalResults"`
-	Vulns        []vulnContainer  `json:"vulnerabilities"`
+	TotalResults int             `json:"totalResults"`
+	Vulns        []vulnContainer `json:"vulnerabilities"`
 }
 
 type vulnContainer struct {
@@ -303,44 +377,49 @@ func mapNVDSeverity(nvdSev string, score float64) core.Severity {
 
 // --- Rate limiting ---
 
+// rateLimit blocks until a request may be issued without exceeding
+// c.limit requests in any c.window-long interval. Unlike a fixed window
+// reset (which let a burst at the end of one window and another at the
+// start of the next through, and let every waiter refill the bucket on
+// wake-up), the sliding log re-checks under the lock after every wait, so
+// concurrent callers never over-issue.
 func (c *Client) rateLimit(ctx context.Context) error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	now := time.Now()
-	if now.Sub(c.lastReset) >= rateWindow {
-		limit := rateNoKey
-		if c.APIKey != "" {
-			limit = rateWithKey
+	for {
+		now := time.Now()
+		cutoff := now.Add(-c.window)
+		kept := c.issued[:0]
+		for _, t := range c.issued {
+			if t.After(cutoff) {
+				kept = append(kept, t)
+			}
 		}
-		c.tokens = limit
-		c.lastReset = now
-	}
-	if c.tokens <= 0 {
-		wait := rateWindow - now.Sub(c.lastReset)
+		c.issued = kept
+		if len(c.issued) < c.limit {
+			c.issued = append(c.issued, now)
+			c.mu.Unlock()
+			return nil
+		}
+		wait := c.issued[0].Add(c.window).Sub(now)
 		c.mu.Unlock()
 		select {
 		case <-time.After(wait):
 		case <-ctx.Done():
-			c.mu.Lock()
 			return ctx.Err()
 		}
 		c.mu.Lock()
-		limit := rateNoKey
-		if c.APIKey != "" {
-			limit = rateWithKey
-		}
-		c.tokens = limit
-		c.lastReset = time.Now()
 	}
-	c.tokens--
-	return nil
 }
 
 // --- Disk cache ---
 
+// cacheVersion is mixed into every cache key; bump it whenever the query
+// semantics change (it was bumped when isVulnerable/noRejected were added)
+// so stale results computed under the old query are not served.
+const cacheVersion = "v2"
+
 func (c *Client) cacheKey(cpeName string) string {
-	h := sha256.Sum256([]byte(cpeName))
+	h := sha256.Sum256([]byte(cacheVersion + "|" + cpeName))
 	return fmt.Sprintf("%x", h[:16])
 }
 
@@ -380,36 +459,102 @@ func (c *Client) writeCache(cpeName string, matches []CVEMatch) {
 	_ = os.WriteFile(path, data, 0o600)
 }
 
-// CPE22to23 converts a CPE 2.2 URI (as nmap and groma's banner
-// fingerprinter produce) to the CPE 2.3 formatted string that the NVD
-// API 2.0 requires. version is spliced into the version field; empty
-// means wildcard.
+// cpeNamePattern is the character allowlist for a CPE name sent to the
+// API: CPE 2.3 (or a 2.2 URI) with plain components and '*' wildcards.
+var cpeNamePattern = regexp.MustCompile(`^cpe:[A-Za-z0-9._*:/-]+$`)
+
+// versionPattern is the allowlist for a version spliced into a CPE name.
+// The version comes from an untrusted service banner: CPE metacharacters
+// (':' field separator, '*'/'?' wildcards, '\' escape, and anything
+// else the CPE 2.3 formatted-string binding would need escaped) would let
+// a hostile banner rewrite the query or widen it to every version.
+var versionPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
+// cpeComponentPattern is the allowlist for a CPE 2.2 component taken from
+// the fingerprinter's CPE.
+var cpeComponentPattern = regexp.MustCompile(`^[a-z0-9._-]*$`)
+
+// suffixUpdateCPEs are the products whose NVD CPE dictionary entries keep
+// a release's patch suffix in the update field rather than the version:
+// OpenSSH 8.9p1 is cpe:2.3:a:openbsd:openssh:8.9:p1:..., ProFTPD 1.3.5b
+// is cpe:2.3:a:proftpd:proftpd:1.3.5:b:... (whereas e.g. OpenSSL keeps
+// "1.1.1k" whole in the version field, so it is not listed).
+var suffixUpdateCPEs = map[string]*regexp.Regexp{
+	"openbsd:openssh": regexp.MustCompile(`^(\d+(?:\.\d+)*)(p\d+)$`),
+	"proftpd:proftpd": regexp.MustCompile(`^(\d+(?:\.\d+)*)([a-z]|rc\d+)$`),
+}
+
+// CPENames converts a CPE 2.2 URI (as nmap and groma's banner
+// fingerprinter produce) to the CPE 2.3 names to query NVD with, best
+// first, splicing in version. For a product whose NVD dictionary splits a
+// patch suffix into the update field, the split name comes first and the
+// unsplit one follows as a fallback (NVD match criteria are not uniform
+// across CVEs). An unsafe version is an error, never passed through.
 //
-//	"cpe:/a:openbsd:openssh", "8.9p1" → "cpe:2.3:a:openbsd:openssh:8.9p1:*:*:*:*:*:*:*"
-//	"cpe:/a:apache:http_server", ""   → "cpe:2.3:a:apache:http_server:*:*:*:*:*:*:*:*"
-func CPE22to23(cpe22, version string) string {
-	// Strip "cpe:/" prefix, split on ":"
-	s := cpe22
-	if strings.HasPrefix(s, "cpe:/") {
-		s = s[5:]
-	} else if strings.HasPrefix(s, "cpe:") {
-		// Already looks like 2.3 — passthrough.
-		if strings.HasPrefix(s, "cpe:2.3:") {
-			return s
+//	"cpe:/a:openbsd:openssh", "8.9p1" → [cpe:2.3:a:openbsd:openssh:8.9:p1:*:*:*:*:*:*,
+//	                                     cpe:2.3:a:openbsd:openssh:8.9p1:*:*:*:*:*:*:*]
+//	"cpe:/a:apache:http_server", "2.4.49" → [cpe:2.3:a:apache:http_server:2.4.49:*:*:*:*:*:*:*]
+func CPENames(cpe22, version string) ([]string, error) {
+	version = strings.TrimSpace(version)
+	if version != "" && !versionPattern.MatchString(version) {
+		return nil, fmt.Errorf("nvd: refusing unsafe version %q", version)
+	}
+	parts, err := cpe23Parts(cpe22)
+	if err != nil {
+		return nil, err
+	}
+	if version != "" && (parts[3] == "*" || parts[3] == "") {
+		parts[3] = version
+	}
+	unsplit := "cpe:2.3:" + strings.Join(parts, ":")
+	if re, ok := suffixUpdateCPEs[parts[1]+":"+parts[2]]; ok && (parts[4] == "*" || parts[4] == "") {
+		if m := re.FindStringSubmatch(strings.ToLower(parts[3])); m != nil {
+			split := append([]string(nil), parts...)
+			split[3], split[4] = m[1], m[2]
+			return []string{"cpe:2.3:" + strings.Join(split, ":"), unsplit}, nil
 		}
-		s = s[4:]
+	}
+	return []string{unsplit}, nil
+}
+
+// CPE22to23 returns the preferred NVD CPE 2.3 name for cpe22 at version
+// (the first of CPENames).
+func CPE22to23(cpe22, version string) (string, error) {
+	names, err := CPENames(cpe22, version)
+	if err != nil {
+		return "", err
+	}
+	return names[0], nil
+}
+
+// cpe23Parts returns the 11 CPE 2.3 fields (part through other) for a CPE
+// 2.2 URI, padded with "*". A CPE that is already 2.3 is split as is.
+func cpe23Parts(cpe string) ([]string, error) {
+	s := strings.ToLower(strings.TrimSpace(cpe))
+	switch {
+	case strings.HasPrefix(s, "cpe:2.3:"):
+		s = strings.TrimPrefix(s, "cpe:2.3:")
+	case strings.HasPrefix(s, "cpe:/"):
+		s = strings.TrimPrefix(s, "cpe:/")
+	default:
+		return nil, fmt.Errorf("nvd: %q is not a CPE name", cpe)
 	}
 	parts := strings.Split(s, ":")
-	// CPE has: part, vendor, product, [version, update, edition, language]
-	// Pad to 11 fields (part through other) with *
+	if len(parts) < 3 || len(parts) > 11 || parts[1] == "" || parts[2] == "" {
+		return nil, fmt.Errorf("nvd: %q is not a CPE name with vendor and product", cpe)
+	}
+	for i, p := range parts {
+		if p == "*" || p == "-" {
+			continue
+		}
+		if !cpeComponentPattern.MatchString(p) {
+			return nil, fmt.Errorf("nvd: CPE %q has an unsafe component %q", cpe, parts[i])
+		}
+	}
 	for len(parts) < 11 {
 		parts = append(parts, "*")
 	}
-	// If caller supplies a version and the CPE didn't have one, splice it in.
-	if version != "" && (len(parts) < 4 || parts[3] == "*" || parts[3] == "") {
-		parts[3] = version
-	}
-	return "cpe:2.3:" + strings.Join(parts[:11], ":")
+	return parts, nil
 }
 
 func truncate(s string, n int) string {

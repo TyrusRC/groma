@@ -1,0 +1,33 @@
+id: groma-docker-api-unauth
+info:
+  name: "Docker Engine API exposed without authentication"
+  author: groma
+  severity: critical
+  safe: true
+  description: >
+    The Docker Engine API answers on plain TCP with no TLS client
+    authentication. Anyone who can reach it can start a privileged
+    container that mounts the host filesystem, i.e. take over the host.
+    Detected with a single read-only GET /version request.
+  reference:
+    - https://docs.docker.com/engine/security/protect-access/
+  remediation: >
+    Do not expose the Docker daemon on TCP. If remote access is needed,
+    use SSH (DOCKER_HOST=ssh://...) or TLS with client certificate
+    verification (--tlsverify) on port 2376, and firewall the port.
+  classification:
+    cwe-id: CWE-306
+probe:
+  ports: [2375]
+  services: [docker]
+  timeout: 5s
+  send: "GET /version HTTP/1.0\r\nHost: {{Hostname}}\r\nUser-Agent: groma\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+  read_bytes: 16384
+  matchers:
+    - type: status
+      status: [200]
+    - type: word
+      condition: and
+      words:
+        - '"ApiVersion"'
+        - '"GoVersion"'

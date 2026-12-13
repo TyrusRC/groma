@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/TyrusRC/groma/internal/creds"
 	"github.com/TyrusRC/groma/internal/detection/legacyprotocol"
 	"github.com/TyrusRC/groma/internal/discovery"
+	"github.com/TyrusRC/groma/internal/intel"
 	"github.com/TyrusRC/groma/internal/nvd"
 )
 
@@ -31,6 +33,15 @@ func analyzeHost(ctx context.Context, host string, hd *hostDiscovery, checkList 
 	findings := append(core.Findings{}, hd.findings...)
 	findings = append(findings, legacyprotocol.Detect(scanCtx, host, hd.portResults)...)
 	findings = append(findings, checks.Evaluate(checkList, hd.observations)...)
+	if checks.HasProbeChecks(checkList) {
+		serviceByPort := map[int]string{}
+		for _, candidate := range hd.svcCandidates {
+			if candidate.Protocol == "tcp" {
+				serviceByPort[candidate.Port] = candidate.Service
+			}
+		}
+		findings = append(findings, checks.RunProbes(scanCtx, host, checks.ProbeTargetsFromPorts(hd.portResults, serviceByPort), hd.observations, checkList)...)
+	}
 
 	// NVD is deliberately NOT run here — it runs once for the whole scan
 	// in scanTargets so one rate-limit budget covers every host.
@@ -92,13 +103,21 @@ var weaknessMeta = map[string]struct {
 	CWE         string
 	Remediation string
 }{
-	"tls-cert-expired":       {core.SeverityMedium, "Expired TLS certificate", "CWE-298", "Reissue the certificate and automate renewal before expiry."},
-	"tls-cert-not-yet-valid": {core.SeverityLow, "TLS certificate not yet valid", "CWE-298", "Check the certificate's validity window and the host clock."},
-	"tls-cert-self-signed":   {core.SeverityLow, "Self-signed TLS certificate", "CWE-295", "Replace with a certificate from a trusted CA, or add it to the trust store if the self-signing is intentional."},
-	"tls-weak-protocol":      {core.SeverityMedium, "Deprecated TLS protocol supported", "CWE-326", "Disable TLS 1.0 and 1.1; require TLS 1.2 or newer."},
-	"ssh-weak-kex":           {core.SeverityMedium, "Weak SSH key exchange offered", "CWE-326", "Disable SHA-1 and 1024-bit-group key exchanges; prefer curve25519-sha256."},
-	"ssh-weak-cipher":        {core.SeverityMedium, "Weak SSH cipher offered", "CWE-327", "Disable arcfour, CBC-mode and 3DES ciphers; prefer AES-GCM or chacha20-poly1305."},
-	"ssh-weak-mac":           {core.SeverityLow, "Weak SSH MAC offered", "CWE-328", "Disable MD5-based and 96-bit MACs; prefer the hmac-sha2-*-etm algorithms."},
+	"tls-cert-expired":           {core.SeverityMedium, "Expired TLS certificate", "CWE-298", "Reissue the certificate and automate renewal before expiry."},
+	"tls-cert-not-yet-valid":     {core.SeverityLow, "TLS certificate not yet valid", "CWE-298", "Check the certificate's validity window and the host clock."},
+	"tls-cert-self-signed":       {core.SeverityLow, "Self-signed TLS certificate", "CWE-295", "Replace with a certificate from a trusted CA, or add it to the trust store if the self-signing is intentional."},
+	"tls-weak-cipher":            {core.SeverityMedium, "Weak TLS cipher suite accepted", "CWE-327", "Disable RC4, 3DES and other legacy suites; prefer AEAD suites (AES-GCM, ChaCha20-Poly1305)."},
+	"tls-cert-hostname-mismatch": {core.SeverityLow, "TLS certificate does not match hostname", "CWE-297", "Reissue the certificate with the correct subject alternative names."},
+	"tls-info":                   {core.SeverityInfo, "TLS service details", "", ""},
+	"tls-cert-weak-key":          {core.SeverityMedium, "Weak TLS certificate key", "CWE-326", "Reissue the certificate with an RSA key of at least 2048 bits or an ECDSA P-256+ key."},
+	"tls-cert-weak-signature":    {core.SeverityMedium, "TLS certificate signed with a weak hash", "CWE-328", "Reissue the certificate signed with SHA-256 or stronger."},
+	"smb-info":                   {core.SeverityInfo, "SMB service details", "", ""},
+	"smb-signing-not-required":   {core.SeverityLow, "SMB signing not required", "CWE-347", "Require SMB signing: on Windows enable 'Microsoft network server: Digitally sign communications (always)' (RequireSecuritySignature=1); on Samba set 'server signing = mandatory'."},
+	"smb1-enabled":               {core.SeverityMedium, "SMBv1 protocol enabled", "CWE-327", "Disable SMB1: on Windows run 'Set-SmbServerConfiguration -EnableSMB1Protocol $false' (and remove the SMB1 feature); on Samba set 'server min protocol = SMB2_02'."},
+	"tls-weak-protocol":          {core.SeverityMedium, "Deprecated TLS protocol supported", "CWE-326", "Disable TLS 1.0 and 1.1; require TLS 1.2 or newer."},
+	"ssh-weak-kex":               {core.SeverityMedium, "Weak SSH key exchange offered", "CWE-326", "Disable SHA-1 and 1024-bit-group key exchanges; prefer curve25519-sha256."},
+	"ssh-weak-cipher":            {core.SeverityMedium, "Weak SSH cipher offered", "CWE-327", "Disable arcfour, CBC-mode and 3DES ciphers; prefer AES-GCM or chacha20-poly1305."},
+	"ssh-weak-mac":               {core.SeverityLow, "Weak SSH MAC offered", "CWE-328", "Disable MD5-based and 96-bit MACs; prefer the hmac-sha2-*-etm algorithms."},
 }
 
 // checkHygiene runs the actively-proven TLS and SSH configuration probes
@@ -235,64 +254,33 @@ func checkDefaultCreds(ctx context.Context, host string, candidates []svcCandida
 	return findings
 }
 
-// isVersionBased reports whether a finding was derived purely from a
-// service's reported version (a bundled CVE check or an NVD CPE match),
-// as opposed to an actively proven issue (open port, accepted default
-// credential). Only version-based findings are subject to the distro
-// backport caveat.
-func isVersionBased(f *core.Finding) bool {
-	return f.Tool == "nvd" || strings.HasPrefix(strings.ToUpper(f.Type), "CVE")
-}
-
 // markBackportUnproven flags a version-based finding as unconfirmed and
 // records why, without removing it — the fix may genuinely be absent. It
 // sets the dedicated VersionUnconfirmed field (which the gate keys off)
 // rather than Triage, because the Haruspex triage step runs afterwards
-// and would overwrite Triage, silently re-arming the gate.
+// and would overwrite Triage, silently re-arming the gate. Idempotent.
 func markBackportUnproven(f *core.Finding, distro string) {
+	note := checks.BackportNote(distro)
 	f.VersionUnconfirmed = true
-	note := fmt.Sprintf("version-based match on a %s-packaged service; the distro may have backported the fix without changing the version — confirm with --ssh-audit", distro)
-	if f.Evidence == "" {
+	switch {
+	case strings.Contains(f.Evidence, note):
+	case f.Evidence == "":
 		f.Evidence = note
-	} else {
+	default:
 		f.Evidence += " — " + note
 	}
 }
 
-// detectDistro returns the OS distribution a host's services appear to be
-// packaged by (from banners like "Apache/2.4.7 (Ubuntu)" or
-// "OpenSSH_6.6.1p1 Ubuntu-..."), or "" if none is evident.
-func detectDistro(results []discovery.PortResult) string {
-	for _, r := range results {
-		if d := distroFromBanner(r.Banner); d != "" {
-			return d
-		}
-	}
-	return ""
-}
-
 func distroFromBanner(banner string) string {
-	b := strings.ToLower(banner)
-	switch {
-	case strings.Contains(b, "ubuntu"):
-		return "Ubuntu"
-	case strings.Contains(b, "debian"), strings.Contains(b, "+deb"):
-		return "Debian"
-	case strings.Contains(b, "(red hat)"), strings.Contains(b, "centos"),
-		strings.Contains(b, ".el6"), strings.Contains(b, ".el7"),
-		strings.Contains(b, ".el8"), strings.Contains(b, ".el9"):
-		return "Red Hat/CentOS"
-	case strings.Contains(b, "fedora"), strings.Contains(b, ".fc"):
-		return "Fedora"
-	default:
-		return ""
-	}
+	return checks.DistroFromBanner(banner)
 }
 
-// queryNVD looks up CVEs from the NIST NVD API for each observation
-// that has a CPE. Deduplicates by CPE so the same service version is
-// queried only once regardless of how many ports it appears on.
-func queryNVD(ctx context.Context, observations []checks.Observation) core.Findings {
+// nvdQuerier is the part of *nvd.Client lookupNVD needs.
+type nvdQuerier interface {
+	QueryByCPE(ctx context.Context, cpeName string) ([]nvd.CVEMatch, error)
+}
+
+func newNVDClient() *nvd.Client {
 	apiKey := scanNVDKey
 	if apiKey == "" {
 		apiKey = os.Getenv("GROMA_NVD_API_KEY")
@@ -304,13 +292,25 @@ func queryNVD(ctx context.Context, observations []checks.Observation) core.Findi
 			cacheDir = home + "/.cache/groma/nvd"
 		}
 	}
-	client := nvd.NewClient(apiKey, cacheDir)
+	return nvd.NewClient(apiKey, cacheDir)
+}
 
+// lookupNVD looks up CVEs from the NIST NVD API for each observation that
+// has a CPE and a version, deduplicating by CPE so a service version seen
+// on many ports/hosts is queried once. incomplete is true when any lookup
+// failed: the report may be missing CVEs, and the caller must treat the
+// scan as incomplete (fail a CI gate closed), not as clean.
+func lookupNVD(ctx context.Context, observations []checks.Observation) (core.Findings, bool) {
+	return lookupNVDWith(ctx, newNVDClient(), observations)
+}
+
+func lookupNVDWith(ctx context.Context, client nvdQuerier, observations []checks.Observation) (core.Findings, bool) {
 	type cpeObs struct {
-		cpe string
-		obs []checks.Observation
+		names []string // NVD CPE names to try, best first
+		obs   []checks.Observation
 	}
 	seen := map[string]*cpeObs{}
+	var order []string
 	for _, obs := range observations {
 		// Without a concrete version the CPE collapses to a product
 		// wildcard, which makes NVD return every CVE ever filed against
@@ -323,35 +323,67 @@ func queryNVD(ctx context.Context, observations []checks.Observation) core.Findi
 			continue
 		}
 		for _, cpe := range obs.CPEs {
-			// Convert CPE 2.2 URI (from the banner fingerprint) to CPE
-			// 2.3 format that NVD API 2.0 requires, splicing in the
-			// observed version.
-			cpe23 := nvd.CPE22to23(cpe, obs.Version)
-			if _, ok := seen[cpe23]; !ok {
-				seen[cpe23] = &cpeObs{cpe: cpe23}
+			// Convert the fingerprint's CPE 2.2 URI to the CPE 2.3 name(s)
+			// NVD API 2.0 requires, splicing in the observed version. The
+			// version comes from an untrusted banner and is refused if it
+			// carries CPE metacharacters.
+			names, err := nvd.CPENames(cpe, obs.Version)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "groma: nvd: skipping %s on %s:%d: %v\n", obs.Product, obs.Host, obs.Port, err)
+				continue
 			}
-			seen[cpe23].obs = append(seen[cpe23].obs, obs)
+			key := names[0]
+			if _, ok := seen[key]; !ok {
+				seen[key] = &cpeObs{names: names}
+				order = append(order, key)
+			}
+			seen[key].obs = append(seen[key].obs, obs)
 		}
 	}
 
 	var findings core.Findings
-	for _, co := range seen {
-		matches, err := client.QueryByCPE(ctx, co.cpe)
+	incomplete := false
+	for _, key := range order {
+		co := seen[key]
+		matches, used, err := queryFirstNonEmpty(ctx, client, co.names)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "groma: nvd query for %s: %v\n", co.cpe, err)
+			fmt.Fprintf(os.Stderr, "groma: nvd query for %s: %v\n", used, err)
+			incomplete = true
 			continue
 		}
 		if verbose && len(matches) > 0 {
-			fmt.Fprintf(os.Stderr, "groma: nvd: %d CVE(s) for %s\n", len(matches), co.cpe)
+			fmt.Fprintf(os.Stderr, "groma: nvd: %d CVE(s) for %s\n", len(matches), used)
 		}
 		for _, obs := range co.obs {
-			findings = append(findings, nvd.ToFindings(
-				obs.Host, obs.Port, obs.Protocol,
-				obs.Product, obs.Product, obs.Version, matches,
-			)...)
+			fs := nvd.ToFindings(obs.Host, obs.Port, obs.Protocol, obs.Product, obs.Product, obs.Version, matches)
+			// Per observation, from this port's own banner: the distro
+			// backport caveat applies to this service, not the whole host.
+			if obs.Distro != "" && obs.Source != checks.SourcePackage {
+				for _, f := range fs {
+					markBackportUnproven(f, obs.Distro)
+				}
+			}
+			findings = append(findings, fs...)
 		}
 	}
-	return findings
+	return findings, incomplete
+}
+
+// queryFirstNonEmpty queries each CPE name in turn and returns the first
+// non-empty result (the NVD's match criteria use the split
+// version/update form for some CVEs and the unsplit one for others). An
+// error on any attempt is returned, never masked by a later empty result.
+func queryFirstNonEmpty(ctx context.Context, client nvdQuerier, names []string) ([]nvd.CVEMatch, string, error) {
+	for _, name := range names {
+		matches, err := client.QueryByCPE(ctx, name)
+		if err != nil {
+			return nil, name, err
+		}
+		if len(matches) > 0 {
+			return matches, name, nil
+		}
+	}
+	return nil, names[len(names)-1], nil
 }
 
 // hasWinRMPort reports whether the host exposes a WinRM listener, so the
@@ -367,4 +399,46 @@ func hasWinRMPort(hd *hostDiscovery) bool {
 		}
 	}
 	return false
+}
+
+// intelBudget bounds the whole KEV + EPSS enrichment pass, so a slow intel
+// endpoint delays the report by at most this much.
+const intelBudget = 2 * time.Minute
+
+func newIntelClient() *intel.Client {
+	cacheDir := scanIntelCache
+	if cacheDir == "" {
+		if home, _ := os.UserHomeDir(); home != "" {
+			cacheDir = filepath.Join(home, ".cache", "groma", "intel")
+		}
+	}
+	c := intel.NewClient(cacheDir)
+	c.Offline = scanIntelOffline
+	return c
+}
+
+// enrichWithIntel annotates CVE findings with KEV/EPSS data. Fail-open:
+// problems are printed as warnings and the findings are reported as they
+// are.
+func enrichWithIntel(ctx context.Context, findings core.Findings) intel.Result {
+	return enrichWithIntelFrom(ctx, newIntelClient(), findings)
+}
+
+func enrichWithIntelFrom(ctx context.Context, src intel.Source, findings core.Findings) intel.Result {
+	ctx, cancel := context.WithTimeout(ctx, intelBudget)
+	defer cancel()
+	res := intel.Enrich(ctx, src, findings)
+	for _, w := range res.Warnings {
+		fmt.Fprintf(os.Stderr, "groma: intel: %s\n", w)
+	}
+	if verbose && res.CVEs > 0 {
+		kev := 0
+		for _, f := range findings {
+			if f.KEV {
+				kev++
+			}
+		}
+		fmt.Fprintf(os.Stderr, "groma: intel: %d distinct CVE(s) checked, %d finding(s) in CISA KEV\n", res.CVEs, kev)
+	}
+	return res
 }

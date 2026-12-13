@@ -1,0 +1,33 @@
+id: groma-hadoop-yarn-rm-unauth
+info:
+  name: "Hadoop YARN ResourceManager REST API reachable without authentication"
+  author: groma
+  severity: high
+  safe: true
+  description: >
+    The YARN ResourceManager REST API answers anonymous requests. With
+    Hadoop's default "simple" authentication, the same API accepts new
+    application submissions, which attackers widely abuse to run arbitrary
+    commands on the cluster. Detected with a read-only GET
+    /ws/v1/cluster/info request; nothing is submitted.
+  reference:
+    - https://hadoop.apache.org/docs/stable/hadoop-yarn/hadoop-yarn-site/ResourceManagerRest.html
+    - https://hadoop.apache.org/docs/stable/hadoop-project-dist/hadoop-common/SecureMode.html
+  remediation: >
+    Enable Hadoop secure mode (Kerberos) and HTTP SPNEGO authentication for
+    the web endpoints, and keep port 8088 off untrusted networks.
+  classification:
+    cwe-id: CWE-306
+probe:
+  ports: [8088]
+  timeout: 5s
+  send: "GET /ws/v1/cluster/info HTTP/1.0\r\nHost: {{Hostname}}\r\nUser-Agent: groma\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+  read_bytes: 8192
+  matchers:
+    - type: status
+      status: [200]
+    - type: word
+      condition: and
+      words:
+        - '"clusterInfo"'
+        - '"resourceManagerVersion"'
