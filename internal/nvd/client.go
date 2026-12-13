@@ -22,12 +22,14 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/TyrusRC/groma/internal/core"
+	"github.com/TyrusRC/groma/internal/cvss"
 )
 
 const (
@@ -86,15 +88,30 @@ func NewClient(apiKey, cacheDir string) *Client {
 	}
 }
 
-// CVEMatch is a CVE found to affect a given CPE.
+// CVEMatch is a CVE found to affect a given CPE. It is also the on-disk
+// cache record: bump cacheVersion when its shape changes.
 type CVEMatch struct {
 	ID          string
 	Description string
-	Severity    string
-	CVSSv3Score float64
-	CVSSv3      string
-	CWEs        []string
-	References  []string
+	// Severity is the headline score's rating under its own CVSS
+	// version's bands (upper case, NVD style), or NVD's baseSeverity when
+	// the vector could not be scored.
+	Severity string
+	// CVSSScore/CVSSVector/CVSSVersion are the headline score: the newest
+	// CVSS version NVD publishes for the CVE (4.0 > 3.1 > 3.0 > 2.0),
+	// preferring the "Primary" (NVD) entry within a version. The score is
+	// the one computed from the vector.
+	CVSSScore   float64
+	CVSSVector  string
+	CVSSVersion string
+	// CVSSAlt holds the score of every other version present, one each.
+	CVSSAlt []core.CVSSScore `json:",omitempty"`
+	// ReportedScore is NVD's headline baseScore when it disagreed with the
+	// score computed from the vector (ScoreNote says so); 0 otherwise.
+	ReportedScore float64 `json:",omitempty"`
+	ScoreNote     string  `json:",omitempty"`
+	CWEs          []string
+	References    []string
 }
 
 // QueryByCPE looks up all CVEs that match the given CPE name string,
@@ -224,7 +241,7 @@ func parseRetryAfter(v string) time.Duration {
 func ToFindings(host string, port int, protocol, service, product, version string, matches []CVEMatch) core.Findings {
 	var out core.Findings
 	for _, m := range matches {
-		sev := mapNVDSeverity(m.Severity, m.CVSSv3Score)
+		sev := mapNVDSeverity(m.Severity, m.CVSSVersion, m.CVSSScore)
 		f := core.NewFinding(m.ID, sev)
 		f.Tool = "nvd"
 		f.Title = fmt.Sprintf("%s — %s", m.ID, truncate(m.Description, 120))
@@ -233,8 +250,10 @@ func ToFindings(host string, port int, protocol, service, product, version strin
 		f.Product, f.Version = product, version
 		f.Evidence = fmt.Sprintf("Observed %s %s matching NVD CPE record", product, version)
 		f.CWE = m.CWEs
-		f.CVSS = m.CVSSv3Score
-		f.CVSSVector = m.CVSSv3
+		f.CVSS = m.CVSSScore
+		f.CVSSVector = m.CVSSVector
+		f.CVSSVersion = m.CVSSVersion
+		f.CVSSAlt = append([]core.CVSSScore(nil), m.CVSSAlt...)
 		f.References = m.References
 		f.Remediation = "Upgrade to a version not affected by " + m.ID + "."
 		out = append(out, f)
@@ -273,7 +292,11 @@ type cveMetrics struct {
 	V2  []metricEntryV2 `json:"cvssMetricV2"`
 }
 
+// metricEntry is one v3.x/v4.0 metric. Type is "Primary" for NVD's own
+// assessment and "Secondary" for a CNA's.
 type metricEntry struct {
+	Source   string `json:"source"`
+	Type     string `json:"type"`
 	CVSSData struct {
 		BaseScore    float64 `json:"baseScore"`
 		BaseSeverity string  `json:"baseSeverity"`
@@ -287,6 +310,8 @@ type metricEntry struct {
 // mislabeled "low". In v2 the severity sits on the metric, not in
 // cvssData, and there is no "critical" rating.
 type metricEntryV2 struct {
+	Source       string `json:"source"`
+	Type         string `json:"type"`
 	BaseSeverity string `json:"baseSeverity"`
 	CVSSData     struct {
 		BaseScore    float64 `json:"baseScore"`
@@ -316,28 +341,7 @@ func parseResponse(body []byte) ([]CVEMatch, int, error) {
 				break
 			}
 		}
-		// Prefer the newest CVSS version present: v4.0 (the current
-		// default) → v3.1 → v3.0 → v2.
-		switch {
-		case len(v.CVE.Metrics.V40) > 0:
-			m.CVSSv3Score = v.CVE.Metrics.V40[0].CVSSData.BaseScore
-			m.Severity = v.CVE.Metrics.V40[0].CVSSData.BaseSeverity
-			m.CVSSv3 = v.CVE.Metrics.V40[0].CVSSData.VectorString
-		case len(v.CVE.Metrics.V31) > 0:
-			m.CVSSv3Score = v.CVE.Metrics.V31[0].CVSSData.BaseScore
-			m.Severity = v.CVE.Metrics.V31[0].CVSSData.BaseSeverity
-			m.CVSSv3 = v.CVE.Metrics.V31[0].CVSSData.VectorString
-		case len(v.CVE.Metrics.V30) > 0:
-			m.CVSSv3Score = v.CVE.Metrics.V30[0].CVSSData.BaseScore
-			m.Severity = v.CVE.Metrics.V30[0].CVSSData.BaseSeverity
-			m.CVSSv3 = v.CVE.Metrics.V30[0].CVSSData.VectorString
-		case len(v.CVE.Metrics.V2) > 0:
-			// Severity comes from the v2 baseScore via mapNVDSeverity
-			// (baseSeverity left as the API gives it, if any).
-			m.CVSSv3Score = v.CVE.Metrics.V2[0].CVSSData.BaseScore
-			m.Severity = v.CVE.Metrics.V2[0].BaseSeverity
-			m.CVSSv3 = v.CVE.Metrics.V2[0].CVSSData.VectorString
-		}
+		applyCVSS(&m, v.CVE.Metrics)
 		for _, w := range v.CVE.Weaknesses {
 			for _, d := range w.Description {
 				if d.Lang == "en" && strings.HasPrefix(d.Value, "CWE-") {
@@ -353,8 +357,143 @@ func parseResponse(body []byte) ([]CVEMatch, int, error) {
 	return out, resp.TotalResults, nil
 }
 
-func mapNVDSeverity(nvdSev string, score float64) core.Severity {
+// metricCandidate is the entry chosen for one CVSS version.
+type metricCandidate struct {
+	listedVersion string // version of the cvssMetricVxx array it came from
+	score         float64
+	severity      string
+	vector        string
+}
+
+const primaryMetric = "Primary"
+
+// applyCVSS sets m's headline CVSS score and its alternatives from the
+// NVD metrics. Within a version the Primary (NVD) entry wins over a
+// Secondary (CNA) one, else the first entry; across versions the newest
+// wins (4.0 > 3.1 > 3.0 > 2.0), with the version taken from the vector
+// itself, not from the array NVD listed it in.
+func applyCVSS(m *CVEMatch, metrics cveMetrics) {
+	var candidates []metricCandidate
+	if e, ok := pickMetric(metrics.V40); ok {
+		candidates = append(candidates, metricCandidate{cvss.V40, e.CVSSData.BaseScore, e.CVSSData.BaseSeverity, e.CVSSData.VectorString})
+	}
+	if e, ok := pickMetric(metrics.V31); ok {
+		candidates = append(candidates, metricCandidate{cvss.V31, e.CVSSData.BaseScore, e.CVSSData.BaseSeverity, e.CVSSData.VectorString})
+	}
+	if e, ok := pickMetric(metrics.V30); ok {
+		candidates = append(candidates, metricCandidate{cvss.V30, e.CVSSData.BaseScore, e.CVSSData.BaseSeverity, e.CVSSData.VectorString})
+	}
+	if e, ok := pickMetricV2(metrics.V2); ok {
+		candidates = append(candidates, metricCandidate{cvss.V2, e.CVSSData.BaseScore, e.BaseSeverity, e.CVSSData.VectorString})
+	}
+
+	var scored []scoredMetric
+	seen := map[string]bool{}
+	for _, c := range candidates {
+		s := scoreMetric(c)
+		if seen[s.version] {
+			continue
+		}
+		seen[s.version] = true
+		scored = append(scored, s)
+	}
+	sort.SliceStable(scored, func(i, j int) bool { return versionRank(scored[i].version) < versionRank(scored[j].version) })
+	if len(scored) == 0 {
+		return
+	}
+	head := scored[0]
+	m.CVSSScore, m.CVSSVector, m.CVSSVersion, m.Severity = head.score, head.vector, head.version, head.severity
+	if head.mismatch {
+		m.ReportedScore = head.reported
+		m.ScoreNote = fmt.Sprintf("%q: NVD lists CVSS %s score %.1f but its vector %s computes %.1f; using the computed score",
+			m.ID, head.version, head.reported, head.vector, head.score)
+	}
+	for _, s := range scored[1:] {
+		m.CVSSAlt = append(m.CVSSAlt, core.CVSSScore{Version: s.version, Score: s.score, Vector: s.vector})
+	}
+}
+
+type scoredMetric struct {
+	version  string
+	score    float64
+	severity string
+	vector   string
+	reported float64 // NVD's baseScore
+	mismatch bool    // reported disagrees with the vector
+}
+
+// scoreMetric scores c's vector. An unparseable vector keeps NVD's score
+// and severity (and the vector itself, if it is not oversized) so the
+// finding is never dropped over a malformed metric.
+func scoreMetric(c metricCandidate) scoredMetric {
+	info, err := cvss.Parse(c.vector)
+	if err != nil {
+		vector := c.vector
+		if len(vector) > cvss.MaxVectorLen {
+			vector = ""
+		}
+		return scoredMetric{version: c.listedVersion, score: c.score, severity: strings.ToUpper(c.severity), vector: vector, reported: c.score}
+	}
+	return scoredMetric{
+		version:  info.Version,
+		score:    info.Base,
+		severity: strings.ToUpper(info.Severity),
+		vector:   info.Vector,
+		reported: c.score,
+		mismatch: !info.Matches(c.score),
+	}
+}
+
+func pickMetric(entries []metricEntry) (metricEntry, bool) {
+	for _, e := range entries {
+		if strings.EqualFold(e.Type, primaryMetric) {
+			return e, true
+		}
+	}
+	if len(entries) > 0 {
+		return entries[0], true
+	}
+	return metricEntry{}, false
+}
+
+func pickMetricV2(entries []metricEntryV2) (metricEntryV2, bool) {
+	for _, e := range entries {
+		if strings.EqualFold(e.Type, primaryMetric) {
+			return e, true
+		}
+	}
+	if len(entries) > 0 {
+		return entries[0], true
+	}
+	return metricEntryV2{}, false
+}
+
+// versionRank orders CVSS versions newest first.
+func versionRank(version string) int {
+	switch version {
+	case cvss.V40:
+		return 0
+	case cvss.V31:
+		return 1
+	case cvss.V30:
+		return 2
+	case cvss.V2:
+		return 3
+	default:
+		return 4
+	}
+}
+
+// mapNVDSeverity maps a match's rating onto groma's scale. Without a
+// rating, the score is rated under its own CVSS version's bands (v2.0 has
+// no Critical band).
+func mapNVDSeverity(nvdSev, version string, score float64) core.Severity {
+	if nvdSev == "" {
+		nvdSev = cvss.SeverityFor(version, score)
+	}
 	switch strings.ToUpper(nvdSev) {
+	case "NONE":
+		return core.SeverityInfo
 	case "CRITICAL":
 		return core.SeverityCritical
 	case "HIGH":
@@ -416,7 +555,7 @@ func (c *Client) rateLimit(ctx context.Context) error {
 // cacheVersion is mixed into every cache key; bump it whenever the query
 // semantics change (it was bumped when isVulnerable/noRejected were added)
 // so stale results computed under the old query are not served.
-const cacheVersion = "v2"
+const cacheVersion = "v3" // v3: CVEMatch carries CVSS version and alternatives
 
 func (c *Client) cacheKey(cpeName string) string {
 	h := sha256.Sum256([]byte(cacheVersion + "|" + cpeName))

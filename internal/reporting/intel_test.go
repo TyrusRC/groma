@@ -77,9 +77,12 @@ func TestWriteCSVIntelColumns(t *testing.T) {
 		t.Fatal(err)
 	}
 	header := rows[0]
-	n := len(header)
-	if strings.Join(header[n-4:], ",") != "kev,kev_due_date,epss,epss_percentile" {
-		t.Fatalf("intel columns must be appended last, header = %v", header)
+	n := 18 // intel columns end here; the CVSS version column follows
+	if strings.Join(header[n-4:n], ",") != "kev,kev_due_date,epss,epss_percentile" {
+		t.Fatalf("intel columns must follow the original columns, header = %v", header)
+	}
+	if strings.Join(header[n:], ",") != "cvss_version" {
+		t.Fatalf("CVSS columns must be appended last, header = %v", header)
 	}
 	if header[0] != "severity" || header[13] != "remediation" {
 		t.Errorf("existing column positions moved: %v", header)

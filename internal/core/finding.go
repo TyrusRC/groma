@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/TyrusRC/groma/internal/cvss"
 )
 
 // Finding represents a discovered network/infrastructure issue. Shaped like
@@ -49,8 +51,15 @@ type Finding struct {
 	VersionUnconfirmed bool `json:"version_unconfirmed,omitempty"`
 
 	CWE        []string `json:"cwe,omitempty"`
-	CVSS       float64  `json:"cvss,omitempty"`
-	CVSSVector string   `json:"cvss_vector,omitempty"`
+	CVSS       float64  `json:"cvss,omitempty"`        // headline CVSS base score
+	CVSSVector string   `json:"cvss_vector,omitempty"` // vector of the headline score
+	// CVSSVersion is the CVSS version of CVSSVector ("2.0", "3.0", "3.1",
+	// "4.0"); empty when unknown (e.g. a finding decoded from an older
+	// report).
+	CVSSVersion string `json:"cvss_version,omitempty"`
+	// CVSSAlt carries the scores published under the other CVSS versions
+	// (e.g. the v3.1 vector next to a v4.0 headline), one per version.
+	CVSSAlt []CVSSScore `json:"cvss_alt,omitempty"`
 
 	Remediation string   `json:"remediation,omitempty"`
 	References  []string `json:"references,omitempty"`
@@ -65,6 +74,13 @@ type Finding struct {
 	ExploitRefs    []string `json:"exploit_refs,omitempty"`    // HTTPS references from the KEV record
 
 	Timestamp time.Time `json:"timestamp"`
+}
+
+// CVSSScore is one CVSS score published for a finding's vulnerability.
+type CVSSScore struct {
+	Version string  `json:"version"`
+	Score   float64 `json:"score"`
+	Vector  string  `json:"vector,omitempty"`
 }
 
 // NewFinding creates a Finding with a generated ID and the current timestamp.
@@ -151,10 +167,7 @@ func (f *Finding) mergeFrom(other *Finding) {
 	if len(f.CWE) == 0 {
 		f.CWE = other.CWE
 	}
-	if f.CVSS == 0 {
-		f.CVSS = other.CVSS
-		f.CVSSVector = other.CVSSVector
-	}
+	f.mergeCVSS(other)
 	if len(f.References) == 0 {
 		f.References = other.References
 	}
@@ -175,6 +188,46 @@ func (f *Finding) mergeFrom(other *Finding) {
 	if other.VersionUnconfirmed {
 		f.VersionUnconfirmed = true
 	}
+}
+
+// mergeCVSS fills f's CVSS fields from other. The headline is taken whole
+// (score, vector, version) only when f has none; otherwise any
+// version f does not carry yet, headline or alternative, is added to
+// CVSSAlt so no published vector is lost.
+func (f *Finding) mergeCVSS(other *Finding) {
+	if f.CVSS == 0 && f.CVSSVector == "" {
+		f.CVSS, f.CVSSVector, f.CVSSVersion = other.CVSS, other.CVSSVector, versionOf(other.CVSSVersion, other.CVSSVector)
+		f.CVSSAlt = append([]CVSSScore(nil), other.CVSSAlt...)
+		return
+	}
+	f.CVSSVersion = versionOf(f.CVSSVersion, f.CVSSVector)
+	candidates := append([]CVSSScore{{Version: other.CVSSVersion, Score: other.CVSS, Vector: other.CVSSVector}}, other.CVSSAlt...)
+	for _, c := range candidates {
+		c.Version = versionOf(c.Version, c.Vector)
+		if c.Version == "" || c.Version == f.CVSSVersion || f.hasAltVersion(c.Version) {
+			continue
+		}
+		f.CVSSAlt = append(f.CVSSAlt, c)
+	}
+}
+
+// versionOf returns version, or the CVSS version parsed from vector when
+// version is unset (findings from bundled checks and older reports carry a
+// vector but no version).
+func versionOf(version, vector string) string {
+	if version != "" || vector == "" {
+		return version
+	}
+	return cvss.VersionOf(vector)
+}
+
+func (f *Finding) hasAltVersion(version string) bool {
+	for _, a := range f.CVSSAlt {
+		if a.Version == version {
+			return true
+		}
+	}
+	return false
 }
 
 // SortByPriority orders findings for remediation: KEV-listed (known

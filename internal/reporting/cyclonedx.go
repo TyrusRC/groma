@@ -14,6 +14,7 @@ import (
 
 	"github.com/TyrusRC/groma/internal/checks"
 	"github.com/TyrusRC/groma/internal/core"
+	"github.com/TyrusRC/groma/internal/cvss"
 )
 
 const (
@@ -299,6 +300,8 @@ type vulnBuilder struct {
 	remediation    string
 	cvss           float64
 	vector         string
+	cvssVersion    string
+	cvssScores     map[string]core.CVSSScore // every version seen, first per version wins
 	kev            bool
 	kevDue         string
 	epss           float64
@@ -334,7 +337,7 @@ func buildVulnerabilities(findings core.Findings, hosts map[string]*cdxHost) []c
 		}
 		b := builders[id]
 		if b == nil {
-			b = &vulnBuilder{id: id, cwes: map[int]bool{}, advisories: map[string]bool{}, affects: map[string]map[string]string{}}
+			b = &vulnBuilder{id: id, cwes: map[int]bool{}, advisories: map[string]bool{}, affects: map[string]map[string]string{}, cvssScores: map[string]core.CVSSScore{}}
 			builders[id] = b
 		}
 		b.add(f, host)
@@ -364,8 +367,17 @@ func (b *vulnBuilder) add(f *core.Finding, host *cdxHost) {
 		b.remediation = f.Remediation
 	}
 	b.nvd = b.nvd || strings.EqualFold(f.Tool, toolSourceNVD)
+	version := cvssVersion(f)
 	if f.CVSS > b.cvss {
-		b.cvss, b.vector = f.CVSS, f.CVSSVector
+		b.cvss, b.vector, b.cvssVersion = f.CVSS, f.CVSSVector, version
+	}
+	if f.CVSS > 0 && version != "" {
+		b.addScore(core.CVSSScore{Version: version, Score: f.CVSS, Vector: f.CVSSVector})
+	}
+	for _, alt := range f.CVSSAlt {
+		if knownCVSSVersion(alt.Version) && alt.Score > 0 {
+			b.addScore(alt)
+		}
 	}
 	if f.KEV {
 		b.kev = true
@@ -406,6 +418,37 @@ func (b *vulnBuilder) add(f *core.Finding, host *cdxHost) {
 			versions[target.version] = status
 		}
 	}
+}
+
+func (b *vulnBuilder) addScore(s core.CVSSScore) {
+	if _, ok := b.cvssScores[s.Version]; !ok {
+		b.cvssScores[s.Version] = s
+	}
+}
+
+// altRatings returns a rating per CVSS version other than the headline's,
+// newest version first, each rated under its own version's bands.
+func (b *vulnBuilder) altRatings(source cdxSource) []cdxRating {
+	versions := make([]string, 0, len(b.cvssScores))
+	for v := range b.cvssScores {
+		if v != b.cvssVersion {
+			versions = append(versions, v)
+		}
+	}
+	sort.Slice(versions, func(i, j int) bool { return cvssRank(versions[i]) < cvssRank(versions[j]) })
+	out := make([]cdxRating, 0, len(versions))
+	for _, v := range versions {
+		s := b.cvssScores[v]
+		severity := strings.ToLower(cvss.SeverityFor(v, s.Score))
+		if severity == "" {
+			severity = "unknown"
+		}
+		out = append(out, cdxRating{
+			Source: source, Score: s.Score, Severity: severity,
+			Method: cvssMethodFor(v, stripControl(s.Vector)), Vector: stripControl(s.Vector),
+		})
+	}
+	return out
 }
 
 type affectTarget struct{ ref, version string }
@@ -454,11 +497,12 @@ func (b *vulnBuilder) build() cdxVulnerability {
 	if b.cvss > 0 || vector != "" {
 		v.Ratings = []cdxRating{{
 			Source: ratingSource, Score: b.cvss, Severity: cdxSeverity(b.severity),
-			Method: cvssMethod(vector), Vector: vector,
+			Method: cvssMethodFor(b.cvssVersion, vector), Vector: vector,
 		}}
 	} else {
 		v.Ratings = []cdxRating{{Source: ratingSource, Severity: cdxSeverity(b.severity)}}
 	}
+	v.Ratings = append(v.Ratings, b.altRatings(ratingSource)...)
 
 	for n := range b.cwes {
 		v.CWEs = append(v.CWEs, n)
@@ -560,6 +604,22 @@ func advisoryURL(ref string) (string, bool) {
 		b.WriteByte(c)
 	}
 	return b.String(), true
+}
+
+// cvssMethodFor names the CycloneDX rating method for a CVSS version,
+// falling back to the vector's own form when the version is unknown.
+func cvssMethodFor(version, vector string) string {
+	switch version {
+	case cvss.V40:
+		return "CVSSv4"
+	case cvss.V31:
+		return "CVSSv31"
+	case cvss.V30:
+		return "CVSSv3"
+	case cvss.V2:
+		return "CVSSv2"
+	}
+	return cvssMethod(vector)
 }
 
 // cvssMethod names the CVSS version a vector string is written in.

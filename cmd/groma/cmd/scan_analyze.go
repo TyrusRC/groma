@@ -342,6 +342,11 @@ func lookupNVDWith(ctx context.Context, client nvdQuerier, observations []checks
 		}
 		if verbose && len(matches) > 0 {
 			fmt.Fprintf(os.Stderr, "groma: nvd: %d CVE(s) for %s\n", len(matches), used)
+			for _, m := range matches {
+				if m.ScoreNote != "" {
+					fmt.Fprintf(os.Stderr, "groma: nvd: %s\n", m.ScoreNote)
+				}
+			}
 		}
 		for _, obs := range co.obs {
 			fs := nvd.ToFindings(obs.Host, obs.Port, obs.Protocol, obs.Product, obs.Product, obs.Version, matches)

@@ -58,8 +58,8 @@ func TestParseResponse(t *testing.T) {
 	if m.ID != "CVE-2024-6387" {
 		t.Errorf("expected CVE-2024-6387, got %s", m.ID)
 	}
-	if m.CVSSv3Score != 8.1 {
-		t.Errorf("expected score 8.1, got %f", m.CVSSv3Score)
+	if m.CVSSScore != 8.1 {
+		t.Errorf("expected score 8.1, got %f", m.CVSSScore)
 	}
 	if m.Severity != "HIGH" {
 		t.Errorf("expected severity HIGH, got %s", m.Severity)
@@ -126,8 +126,8 @@ func TestToFindings(t *testing.T) {
 			ID:          "CVE-2024-6387",
 			Description: "RCE in sshd",
 			Severity:    "HIGH",
-			CVSSv3Score: 8.1,
-			CVSSv3:      "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H",
+			CVSSScore:   8.1,
+			CVSSVector:  "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H",
 			CWEs:        []string{"CWE-362"},
 		},
 	}
@@ -149,23 +149,27 @@ func TestToFindings(t *testing.T) {
 
 func TestMapNVDSeverity(t *testing.T) {
 	cases := []struct {
-		sev   string
-		score float64
-		want  string
+		sev     string
+		version string
+		score   float64
+		want    string
 	}{
-		{"CRITICAL", 9.8, "critical"},
-		{"HIGH", 7.5, "high"},
-		{"MEDIUM", 5.0, "medium"},
-		{"LOW", 2.0, "low"},
-		{"", 9.5, "critical"},
-		{"", 7.0, "high"},
-		{"", 4.0, "medium"},
-		{"", 2.0, "low"},
+		{"CRITICAL", "3.1", 9.8, "critical"},
+		{"HIGH", "3.1", 7.5, "high"},
+		{"MEDIUM", "3.1", 5.0, "medium"},
+		{"LOW", "3.1", 2.0, "low"},
+		{"NONE", "4.0", 0, "info"},
+		{"", "3.1", 9.5, "critical"},
+		{"", "4.0", 7.0, "high"},
+		{"", "3.1", 4.0, "medium"},
+		{"", "3.1", 2.0, "low"},
+		{"", "2.0", 10.0, "high"}, // v2.0 has no Critical band
+		{"", "", 9.5, "critical"},
 	}
 	for _, c := range cases {
-		got := mapNVDSeverity(c.sev, c.score)
+		got := mapNVDSeverity(c.sev, c.version, c.score)
 		if string(got) != c.want {
-			t.Errorf("mapNVDSeverity(%q, %.1f) = %s, want %s", c.sev, c.score, got, c.want)
+			t.Errorf("mapNVDSeverity(%q, %q, %.1f) = %s, want %s", c.sev, c.version, c.score, got, c.want)
 		}
 	}
 }
@@ -263,10 +267,10 @@ func TestParseResponseCVSSv2FallbackAndTotal(t *testing.T) {
 	if len(matches) != 1 {
 		t.Fatalf("expected 1 match, got %d", len(matches))
 	}
-	if matches[0].CVSSv3Score != 7.5 {
-		t.Errorf("expected v2 baseScore 7.5 carried through, got %v", matches[0].CVSSv3Score)
+	if matches[0].CVSSScore != 7.5 {
+		t.Errorf("expected v2 baseScore 7.5 carried through, got %v", matches[0].CVSSScore)
 	}
-	if got := mapNVDSeverity(matches[0].Severity, matches[0].CVSSv3Score); got != core.SeverityHigh {
+	if got := mapNVDSeverity(matches[0].Severity, matches[0].CVSSVersion, matches[0].CVSSScore); got != core.SeverityHigh {
 		t.Errorf("a 7.5 v2 CVE should map to High, got %v", got)
 	}
 }
@@ -290,7 +294,7 @@ func TestParseResponsePrefersCVSSv40(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseResponse error: %v", err)
 	}
-	if len(matches) != 1 || matches[0].CVSSv3Score != 9.3 || matches[0].Severity != "CRITICAL" {
+	if len(matches) != 1 || matches[0].CVSSScore != 9.3 || matches[0].Severity != "CRITICAL" {
 		t.Errorf("expected v4.0 score 9.3/CRITICAL to win over v3.1, got %+v", matches[0])
 	}
 }

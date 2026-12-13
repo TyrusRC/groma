@@ -48,6 +48,7 @@ type htmlHost struct {
 var htmlTemplate = template.Must(template.New("report").Funcs(template.FuncMap{
 	"join": strings.Join,
 	"epss": formatEPSS,
+	"cvss": cvssLabel,
 }).Parse(`<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -77,7 +78,7 @@ code,pre{font-family:monospace;white-space:pre-wrap;word-break:break-word}
 {{if .Product}}<div class="meta">{{.Product}} {{.Version}}</div>{{end}}
 {{if .Description}}<div>{{.Description}}</div>{{end}}
 {{if .Evidence}}<div>evidence: <code>{{.Evidence}}</code></div>{{end}}
-{{if or .CWE .CVSS .VersionUnconfirmed}}<div class="meta">{{if .VersionUnconfirmed}}unconfirmed (version-based) {{end}}{{if .CWE}}{{join .CWE ", "}} {{end}}{{if .CVSS}}CVSS {{printf "%.1f" .CVSS}}{{end}}</div>{{end}}
+{{if or .CWE .CVSS .VersionUnconfirmed}}<div class="meta">{{if .VersionUnconfirmed}}unconfirmed (version-based) {{end}}{{if .CWE}}{{join .CWE ", "}} {{end}}{{if .CVSS}}{{cvss .}}{{end}}</div>{{end}}
 {{if .Remediation}}<div>fix: {{.Remediation}}</div>{{end}}
 </div>
 {{end}}

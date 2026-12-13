@@ -149,8 +149,8 @@ func (r *Report) WriteText(w io.Writer) error {
 			if len(f.CWE) > 0 {
 				meta = append(meta, sanitizeInline(strings.Join(f.CWE, ", ")))
 			}
-			if f.CVSS > 0 {
-				meta = append(meta, fmt.Sprintf("CVSS %.1f", f.CVSS))
+			if label := cvssLabel(f); label != "" {
+				meta = append(meta, label)
 			}
 			if f.KEV {
 				kev := "CISA KEV"

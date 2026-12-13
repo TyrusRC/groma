@@ -15,6 +15,8 @@ var csvHeader = []string{
 	"type", "title", "cvss", "cwe", "unconfirmed", "evidence", "remediation",
 	// Intel columns are appended last so existing column positions stay put.
 	"kev", "kev_due_date", "epss", "epss_percentile",
+	// CVSS version column likewise go after everything else.
+	"cvss_version",
 }
 
 // WriteCSV writes one row per finding in report (priority) order, for spreadsheets and
@@ -33,6 +35,10 @@ func (r *Report) WriteCSV(w io.Writer) error {
 		if f.CVSS > 0 {
 			cvss = fmt.Sprintf("%.1f", f.CVSS)
 		}
+		version := ""
+		if f.CVSS > 0 || f.CVSSVector != "" {
+			version = cvssVersion(f)
+		}
 		epss, percentile := "", ""
 		if f.EPSS > 0 {
 			epss = strconv.FormatFloat(f.EPSS, 'f', 4, 64)
@@ -43,6 +49,7 @@ func (r *Report) WriteCSV(w io.Writer) error {
 			f.Type, f.Title, cvss, strings.Join(f.CWE, ";"), strconv.FormatBool(f.VersionUnconfirmed),
 			f.Evidence, f.Remediation,
 			strconv.FormatBool(f.KEV), f.KEVDueDate, epss, percentile,
+			version,
 		}
 		for i := range row {
 			row[i] = neutralizeFormula(row[i])

@@ -162,3 +162,100 @@ func TestFindingJSONOmitsUnsetIntelFields(t *testing.T) {
 		t.Fatalf("old JSON decode: %v %+v", err, f)
 	}
 }
+
+func TestOldFindingJSONStillDecodes(t *testing.T) {
+	// A finding written before the CVSS version/alt fields (and the removed threat field) existed.
+	old := `{"id":"x","type":"CVE-2021-41773","severity":"critical","host":"10.0.0.1","port":80,
+		"cvss":9.8,"cvss_vector":"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H","timestamp":"2024-01-01T00:00:00Z"}`
+	var f Finding
+	if err := json.Unmarshal([]byte(old), &f); err != nil {
+		t.Fatalf("old finding JSON no longer decodes: %v", err)
+	}
+	if f.CVSS != 9.8 || f.CVSSVersion != "" || f.CVSSAlt != nil {
+		t.Errorf("unexpected decode: %+v", f)
+	}
+	// And the new fields stay out of the JSON when unset.
+	out, err := json.Marshal(&f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"cvss_version", "cvss_alt"} {
+		if strings.Contains(string(out), key) {
+			t.Errorf("unset %s must be omitted: %s", key, out)
+		}
+	}
+}
+
+func TestFindingJSONIgnoresRemovedCVSSThreat(t *testing.T) {
+	old := `{"id":"x","type":"CVE-2024-1","severity":"critical","host":"h","cvss":9.3,"cvss_version":"4.0","cvss_threat":9.3}`
+	var f Finding
+	if err := json.Unmarshal([]byte(old), &f); err != nil {
+		t.Fatalf("JSON with cvss_threat must still decode: %v", err)
+	}
+	if f.CVSS != 9.3 || f.CVSSVersion != "4.0" {
+		t.Errorf("unexpected decode: %+v", f)
+	}
+}
+
+func TestNewCVSSFieldsRoundTrip(t *testing.T) {
+	in := Finding{ID: "x", Type: "CVE-2024-1", Severity: SeverityCritical, Host: "h",
+		CVSS: 9.3, CVSSVersion: "4.0", CVSSVector: "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N",
+		CVSSAlt: []CVSSScore{{Version: "3.1", Score: 9.8, Vector: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}}}
+	data, err := json.Marshal(&in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"cvss_version":"4.0"`, `"cvss_alt":[{"version":"3.1","score":9.8,`} {
+		if !strings.Contains(string(data), want) {
+			t.Errorf("JSON %s lacks %s", data, want)
+		}
+	}
+	var out Finding
+	if err := json.Unmarshal(data, &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.CVSSVersion != "4.0" || len(out.CVSSAlt) != 1 || out.CVSSAlt[0].Score != 9.8 {
+		t.Errorf("round trip lost CVSS fields: %+v", out)
+	}
+}
+
+func TestDedupMergesCVSSFields(t *testing.T) {
+	const (
+		v31 = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+		v40 = "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
+		v2  = "AV:N/AC:L/Au:N/C:P/I:P/A:P"
+	)
+	// A bundled check (v3.1 vector, no version set) comes first, the NVD
+	// copy (v4.0 headline, v3.1 + v2 alternatives) second.
+	check := &Finding{Host: "h", Port: 80, Protocol: "tcp", Type: "CVE-2024-1", CVSS: 9.8, CVSSVector: v31}
+	nvd := &Finding{Host: "h", Port: 80, Protocol: "tcp", Type: "CVE-2024-1", CVSS: 9.3, CVSSVector: v40, CVSSVersion: "4.0",
+		CVSSAlt: []CVSSScore{{Version: "3.1", Score: 9.8, Vector: v31}, {Version: "2.0", Score: 7.5, Vector: v2}}}
+	out := Findings{check, nvd}.Dedup()
+	if len(out) != 1 {
+		t.Fatalf("expected one merged finding, got %d", len(out))
+	}
+	f := out[0]
+	if f.CVSS != 9.8 || f.CVSSVector != v31 || f.CVSSVersion != "3.1" {
+		t.Errorf("the first copy's headline must be kept and versioned: %+v", f)
+	}
+	got := map[string]float64{}
+	for _, a := range f.CVSSAlt {
+		got[a.Version] = a.Score
+	}
+	if len(f.CVSSAlt) != 2 || got["4.0"] != 9.3 || got["2.0"] != 7.5 {
+		t.Errorf("alternatives = %+v, want 4.0 and 2.0 once each (3.1 is the headline)", f.CVSSAlt)
+	}
+
+	// A copy without any score takes the other's headline whole.
+	empty := &Finding{Host: "h", Port: 22, Protocol: "tcp", Type: "CVE-2024-2"}
+	scored := &Finding{Host: "h", Port: 22, Protocol: "tcp", Type: "CVE-2024-2", CVSS: 9.3, CVSSVector: v40,
+		CVSSVersion: "4.0", CVSSAlt: []CVSSScore{{Version: "3.1", Score: 9.8, Vector: v31}}}
+	m := Findings{empty, scored}.Dedup()[0]
+	if m.CVSS != 9.3 || m.CVSSVersion != "4.0" || len(m.CVSSAlt) != 1 {
+		t.Errorf("headline not taken whole: %+v", m)
+	}
+	m.CVSSAlt[0].Score = 0
+	if scored.CVSSAlt[0].Score != 9.8 {
+		t.Error("merged alternatives must not alias the duplicate's slice")
+	}
+}

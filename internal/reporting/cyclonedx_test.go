@@ -65,6 +65,14 @@ func cdxFixture() (*Report, []HostInventory) {
 	unconfirmed := core.NewFinding("CVE-2023-0001", core.SeverityMedium)
 	unconfirmed.Tool, unconfirmed.Host, unconfirmed.Port, unconfirmed.Protocol, unconfirmed.Product, unconfirmed.Version = "nvd", "10.0.0.5", 80, "tcp", "nginx-unknown", "1.2"
 	unconfirmed.VersionUnconfirmed = true
+	// NVD-style dual scoring: v4.0 headline, v3.1 and v2.0 alternatives, and
+	// so the schema checks cover every method.
+	unconfirmed.CVSS, unconfirmed.CVSSVersion = 9.3, "4.0"
+	unconfirmed.CVSSVector = "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
+	unconfirmed.CVSSAlt = []core.CVSSScore{
+		{Version: "2.0", Score: 10.0, Vector: "AV:N/AC:L/Au:N/C:C/I:C/A:C"},
+		{Version: "3.1", Score: 9.8, Vector: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"},
+	}
 
 	notAudited := core.NewFinding("CVE-2022-0002", core.SeverityLow)
 	notAudited.Host = "10.0.0.9"

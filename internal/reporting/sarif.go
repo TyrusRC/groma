@@ -143,7 +143,14 @@ func newSARIFResult(id string, f *core.Finding) sarifResult {
 	}
 	props := map[string]any{}
 	if f.CVSS > 0 {
+		// GitHub code scanning reads security-severity as a string score.
 		props["security-severity"] = strconv.FormatFloat(f.CVSS, 'f', 1, 64)
+		if version := cvssVersion(f); version != "" {
+			props["cvss-version"] = version
+		}
+	}
+	if f.CVSSVector != "" {
+		props["cvss-vector"] = f.CVSSVector
 	}
 	if f.Evidence != "" {
 		props["evidence"] = f.Evidence
