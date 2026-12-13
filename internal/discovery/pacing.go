@@ -35,11 +35,12 @@ func pacingFrom(ctx context.Context) pacing {
 	return p
 }
 
-// acquirePacing waits for a rate token, then a gate slot. The returned
-// release frees the slot; it is safe to call more than once.
-func acquirePacing(ctx context.Context) (release func(), err error) {
+// acquirePacing waits for a rate token (host's share of it on an adaptive
+// limiter), then a gate slot. The returned release frees the slot; it is
+// safe to call more than once.
+func acquirePacing(ctx context.Context, host string) (release func(), err error) {
 	p := pacingFrom(ctx)
-	if err := p.limiter.Wait(ctx); err != nil {
+	if err := p.limiter.WaitHost(ctx, host); err != nil {
 		return nil, err
 	}
 	if p.gate == nil {
@@ -58,7 +59,7 @@ func acquirePacing(ctx context.Context) (release func(), err error) {
 // the given connect timeout. The gate slot, if any, is held until the
 // returned connection is closed.
 func DialTCP(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error) {
-	release, err := acquirePacing(ctx)
+	release, err := acquirePacing(ctx, hostKey(addr))
 	if err != nil {
 		return nil, err
 	}

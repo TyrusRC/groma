@@ -37,7 +37,7 @@ func IsAlive(ctx context.Context, host string, timeout time.Duration, gate chan 
 		go func(port int) {
 			defer wg.Done()
 			// --rate covers host discovery too (see WithPacing).
-			if pacingFrom(ctx).limiter.Wait(ctx) != nil {
+			if pacingFrom(ctx).limiter.WaitHost(ctx, host) != nil {
 				return
 			}
 			if gate != nil {

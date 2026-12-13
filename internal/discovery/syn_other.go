@@ -14,3 +14,6 @@ var ErrSYNUnavailable = errors.New("SYN scan unavailable")
 func (s *Scanner) ScanSYN(ctx context.Context, host string, ports []int) ([]PortResult, error) {
 	return nil, ErrSYNUnavailable
 }
+
+// RawSocketsAvailable is always false off Linux: there is no SYN scanner.
+func RawSocketsAvailable() bool { return false }

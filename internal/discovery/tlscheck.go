@@ -88,6 +88,15 @@ func InspectTLS(ctx context.Context, host string, port int, timeout time.Duratio
 	return weaknesses
 }
 
+// MaySpeakImplicitTLS reports whether InspectTLS can find anything on r: an
+// open port that did not send a cleartext greeting unprompted. A server that
+// speaks first (SSH, FTP, SMTP, MySQL, ...) is not an implicit-TLS listener,
+// which always waits for the ClientHello, so skipping it saves a failed
+// handshake per port and never hides a TLS finding.
+func MaySpeakImplicitTLS(r PortResult) bool {
+	return r.Open && len(r.Raw) == 0
+}
+
 // weakCipherSuites are the broken suites Go can still offer: RC4 (biased
 // keystream, RFC 7465) and 3DES (64-bit block, Sweet32).
 var weakCipherSuites = func() []uint16 {

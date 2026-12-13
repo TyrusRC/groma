@@ -63,7 +63,7 @@ func ProbeUDP(ctx context.Context, host string, timeout time.Duration, gate chan
 		wg.Add(1)
 		go func(i int, p udpProbe) {
 			defer wg.Done()
-			if err := pace.limiter.Wait(ctx); err != nil {
+			if err := pace.limiter.WaitHost(ctx, host); err != nil {
 				return
 			}
 			if gate != nil {

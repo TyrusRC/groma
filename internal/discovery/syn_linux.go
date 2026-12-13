@@ -70,7 +70,7 @@ func (s *Scanner) ScanSYN(ctx context.Context, host string, ports []int) ([]Port
 	}
 	src, err := localAddrFor(dst)
 	if err != nil {
-		return nil, fmt.Errorf("%w: no route: %v", ErrSYNUnavailable, err)
+		return nil, fmt.Errorf("%w: no route: %v", ErrSYNTargetUnsupported, err)
 	}
 
 	eng, err := acquireSYNEngine()
@@ -141,12 +141,13 @@ func (s *Scanner) ScanSYN(ctx context.Context, host string, ports []int) ([]Port
 			break
 		}
 		for _, i := range pending {
-			if err := limiter.Wait(ctx); err != nil {
+			if err := limiter.WaitHost(ctx, host); err != nil {
 				sendErr = err
 				break
 			}
 			err := send(i)
 			if errors.Is(err, errSendCongested) {
+				limiter.Observe(host, OutcomeLocalPressure)
 				continue // queue stayed full: leave it for the next round
 			}
 			if err != nil {
@@ -160,6 +161,9 @@ func (s *Scanner) ScanSYN(ctx context.Context, host string, ports []int) ([]Port
 		case <-time.After(synSettle):
 		case <-ctx.Done():
 			sendErr = ctx.Err()
+		}
+		if sendErr == nil {
+			observeSYNRound(limiter, host, pending, sent, answered, results, round > 0, &mu)
 		}
 	}
 	// Stop routing replies before reading the results.
@@ -190,6 +194,37 @@ func (s *Scanner) ScanSYN(ctx context.Context, host string, ports []int) ([]Port
 		return results, fmt.Errorf("scan incomplete: %d of %d port(s) were never probed before the context ended or the send queue stayed full (status unknown, not confirmed closed)", unchecked, len(results))
 	}
 	return results, nil
+}
+
+// observeSYNRound reports one round's outcomes to an adaptive limiter, in
+// bulk once the round has settled: answers arrive asynchronously while
+// silence is only known at the end, so feeding them as they come would make
+// every round look like a sudden burst of timeouts. In a retry round an
+// answer is proven loss on an earlier probe.
+func observeSYNRound(limiter *RateLimiter, host string, pending []int, sent, answered []bool, results []PortResult, retry bool, mu *sync.Mutex) {
+	if !limiter.Adaptive() {
+		return
+	}
+	mu.Lock()
+	outcomes := make([]Outcome, 0, len(pending))
+	for _, i := range pending {
+		switch {
+		case !sent[i]:
+			continue
+		case !answered[i]:
+			outcomes = append(outcomes, OutcomeTimeout)
+		case retry:
+			outcomes = append(outcomes, OutcomeRecovered)
+		case results[i].Open:
+			outcomes = append(outcomes, OutcomeAnswered)
+		default:
+			outcomes = append(outcomes, OutcomeReset)
+		}
+	}
+	mu.Unlock()
+	for _, o := range outcomes {
+		limiter.Observe(host, o)
+	}
 }
 
 // errSendCongested means the local send queue stayed full through every
@@ -352,7 +387,7 @@ func (s *Scanner) confirmOpen(ctx context.Context, host string, results []PortRe
 		// Confirmation dials are new connections too: pace them like the
 		// connect scanner does, and never block on a full gate after ctx
 		// has ended.
-		if err := s.Limiter.Wait(ctx); err != nil {
+		if err := s.Limiter.WaitHost(ctx, host); err != nil {
 			break
 		}
 		select {
@@ -388,13 +423,13 @@ func (s *Scanner) confirmOpen(ctx context.Context, host string, results []PortRe
 func resolveIPv4(ctx context.Context, host string) (netip.Addr, error) {
 	if a, err := netip.ParseAddr(host); err == nil {
 		if !a.Is4() {
-			return netip.Addr{}, fmt.Errorf("%w: %s is not an IPv4 address", ErrSYNUnavailable, host)
+			return netip.Addr{}, fmt.Errorf("%w: %s is not an IPv4 address", ErrSYNTargetUnsupported, host)
 		}
 		return a, nil
 	}
 	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
 	if err != nil || len(ips) == 0 {
-		return netip.Addr{}, fmt.Errorf("%w: cannot resolve %s to IPv4", ErrSYNUnavailable, host)
+		return netip.Addr{}, fmt.Errorf("%w: cannot resolve %s to IPv4", ErrSYNTargetUnsupported, host)
 	}
 	return ips[0], nil
 }
@@ -412,4 +447,16 @@ func localAddrFor(dst netip.Addr) (netip.Addr, error) {
 		return netip.Addr{}, errors.New("no IPv4 source address")
 	}
 	return a, nil
+}
+
+// RawSocketsAvailable reports whether this process may open the raw sockets
+// the SYN scanner needs (root or CAP_NET_RAW). It opens and closes one raw
+// socket and sends nothing.
+func RawSocketsAvailable() bool {
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_RAW, syscall.IPPROTO_TCP)
+	if err != nil {
+		return false
+	}
+	syscall.Close(fd)
+	return true
 }

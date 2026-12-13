@@ -18,6 +18,7 @@ import (
 	"github.com/TyrusRC/groma/internal/compliance"
 	"github.com/TyrusRC/groma/internal/core"
 	"github.com/TyrusRC/groma/internal/discovery"
+	"github.com/TyrusRC/groma/internal/plan"
 )
 
 // svcCandidate is an open port paired with the best service-name guess
@@ -59,9 +60,10 @@ func isGenericWeb(service string) bool {
 	return service == "http" || service == "https"
 }
 
-// scanBudget is the scan-wide pacing every phase shares: the --rate limiter
-// (nil = unlimited) on new connections and packets, and the global
-// concurrency gate on connections in flight.
+// scanBudget is the scan-wide pacing every phase shares: the rate limiter on
+// new connections and packets (fixed --rate; the autopilot's adaptive
+// controller when --rate and --concurrency are auto; nil = unlimited), and
+// the global concurrency gate on connections in flight.
 type scanBudget struct {
 	limiter *discovery.RateLimiter
 	gate    chan struct{}
@@ -69,7 +71,7 @@ type scanBudget struct {
 
 func newScanBudget() scanBudget {
 	return scanBudget{
-		limiter: discovery.NewRateLimiter(scanRate),
+		limiter: scanRateLimiter(),
 		gate:    make(chan struct{}, max(1, scanConcurrencyLimit())),
 	}
 }
@@ -101,6 +103,9 @@ type hostDiscovery struct {
 	// incomplete marks a host whose port sweep did not finish; it is never
 	// checkpointed, so --resume scans it again.
 	incomplete bool
+	// stillSilent marks a host a staged scan got no answer from at all
+	// (triage, firewall retry and UDP); it was not full-range scanned.
+	stillSilent bool
 	// osGuess is the best-effort OS identification (nil when nothing
 	// pointed anywhere); it is also in findings as an os-detected finding.
 	osGuess *discovery.OSGuess
@@ -133,6 +138,7 @@ func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check,
 		if verbose || len(live) != len(hosts) {
 			fmt.Fprintf(os.Stderr, "groma: host discovery: %d/%d host(s) responded\n", len(live), len(hosts))
 		}
+		autopilotAdd(plan.StageCounts{Skipped: len(hosts) - len(live)})
 		hosts = live
 		if len(hosts) == 0 {
 			return nil, false
@@ -181,7 +187,7 @@ func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check,
 		}
 	}
 	if len(toScan) > 0 {
-		discovered, incomplete = discoverNative(ctx, toScan, budget)
+		discovered, incomplete = discoverPlanned(ctx, toScan, budget)
 	} else {
 		discovered = map[string]*hostDiscovery{}
 	}
@@ -213,13 +219,13 @@ func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check,
 			if cp != nil && !hd.incomplete {
 				cp.add(host, perHost[i], hd)
 			}
-			if n := atomic.AddInt64(&done, 1); len(hosts) > 1 {
+			if n := atomic.AddInt64(&done, 1); showProgress(len(hosts)) {
 				fmt.Fprintf(os.Stderr, "groma: analyzed %d/%d host(s)\r", n, len(hosts))
 			}
 		}(i, host, hd)
 	}
 	wg.Wait()
-	if len(hosts) > 1 {
+	if showProgress(len(hosts)) {
 		fmt.Fprintln(os.Stderr)
 	}
 
@@ -332,35 +338,12 @@ func sampleRTT(ctx context.Context, hosts []string, limiter *discovery.RateLimit
 // The second return value is true if any host's scan left ports
 // unreached (context ended early), so the scan is incomplete.
 func discoverNative(ctx context.Context, hosts []string, budget scanBudget) (map[string]*hostDiscovery, bool) {
-	ports, err := nativePortList()
+	d, err := newNativeDiscoverer(ctx, hosts, budget)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "groma: %v\n", err)
 		return map[string]*hostDiscovery{}, true
 	}
-	// Fail closed on a bad operator rule file: scanning without the rules
-	// the operator asked for would silently under-identify services.
-	if err := discovery.ServicesFileError(); err != nil {
-		fmt.Fprintf(os.Stderr, "groma: %v\n", err)
-		return map[string]*hostDiscovery{}, true
-	}
-
-	base := discovery.NewScanner()
-	if scanConcurrency > 0 {
-		base.Concurrency = scanConcurrency
-	}
-	// Size the dial timeout to the measured RTT (nmap's approach: fast host,
-	// short timeout; slow host, long one). A fixed timeout either drops a
-	// slow host's handshakes or, on a drop-heavy host, spends the whole
-	// budget waiting out filtered ports. It only ever shortens the default,
-	// and only on evidence: if nothing answers the probe, the default stands.
-	base.DialTimeout = nativeDialTimeout(base.DialTimeout, sampleRTT(ctx, hosts, budget.limiter))
-	if verbose {
-		fmt.Fprintf(os.Stderr, "groma: dial timeout %v, concurrency %d\n", base.DialTimeout, base.Concurrency)
-	}
-	// One shared gate and rate cap across every host (the limiter is
-	// nil/unlimited unless --rate is set), so both are totals for the scan,
-	// not per host.
-	gate, limiter := budget.gate, budget.limiter
+	timeout := directHostBudget()
 
 	out := make(map[string]*hostDiscovery, len(hosts))
 	var mu sync.Mutex
@@ -373,79 +356,140 @@ func discoverNative(ctx context.Context, hosts []string, budget scanBudget) (map
 		go func(host string) {
 			defer wg.Done()
 			defer func() { <-pool }()
-
-			scanCtx, cancel := context.WithTimeout(ctx, scanTimeout)
-			defer cancel()
-
-			// Resolve once up front: a name that does not resolve is a
-			// target error, not a host with 65535 closed ports.
-			if err := checkResolvable(scanCtx, host); err != nil {
-				fmt.Fprintf(os.Stderr, "groma: %s: cannot resolve host: %v\n", host, err)
-				mu.Lock()
-				incomplete = true
-				mu.Unlock()
-				return
-			}
-
-			sc := &discovery.Scanner{
-				DialTimeout: base.DialTimeout,
-				BannerWait:  base.BannerWait,
-				Retries:     base.Retries,
-				Gate:        gate,    // shared global concurrency budget
-				Limiter:     limiter, // shared global rate cap (nil = unlimited)
-			}
-			var results []discovery.PortResult
-			var err error
-			if wantSYN() && !synDisabled.Load() {
-				results, err = sc.ScanSYN(scanCtx, host, ports)
-				if errors.Is(err, discovery.ErrSYNUnavailable) {
-					if synDisabled.CompareAndSwap(false, true) {
-						fmt.Fprintf(os.Stderr, "groma: WARNING: %v; using the connect scanner instead\n", err)
-					}
-					results, err = sc.Scan(scanCtx, host, ports)
-				}
-			} else {
-				results, err = sc.Scan(scanCtx, host, ports)
-			}
-			hostIncomplete := false
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "groma: %s: %v\n", host, err)
-				hostIncomplete = true
-			}
-			hd := &hostDiscovery{portResults: results}
-			if warnIfNoResponse(host, results) {
-				hostIncomplete = true
-			}
-			hd.incomplete = hostIncomplete
-			if hostIncomplete {
-				mu.Lock()
-				incomplete = true
-				mu.Unlock()
-			}
-			for _, r := range results {
-				if !r.Open {
-					continue
-				}
-				hd.findings = append(hd.findings, r.ToFinding(host))
-				svc := credServiceKey(bannerServiceInfo(r), r.Port)
-				hd.svcCandidates = append(hd.svcCandidates, svcCandidate{Port: r.Port, Protocol: "tcp", Service: svc})
-			}
-			hd.observations = checks.ObservationsFromBanners(host, results)
-			probeCtx := budget.paced(scanCtx)
-			enrichWithProbes(probeCtx, host, hd)
-			addSMBFindings(probeCtx, host, hd)
-			if scanUDP {
-				addUDPServices(probeCtx, host, hd)
-			}
-			attachOSGuess(host, hd)
-
+			hd := d.discoverHost(ctx, host, timeout)
 			mu.Lock()
-			out[host] = hd
-			mu.Unlock()
+			defer mu.Unlock()
+			if hd == nil || hd.incomplete {
+				incomplete = true
+			}
+			if hd != nil {
+				out[host] = hd
+			}
 		}(host)
 	}
 	wg.Wait()
 	return out, incomplete
+}
+
+// nativeDiscoverer is the per-scan state of the native port-discovery
+// engine: the port list, the scanner settings every host shares (dial
+// timeout sized from the RTT, retries) and the scan-wide budget.
+type nativeDiscoverer struct {
+	ports  []int
+	base   *discovery.Scanner
+	budget scanBudget
+}
+
+func newNativeDiscoverer(ctx context.Context, hosts []string, budget scanBudget) (*nativeDiscoverer, error) {
+	ports, err := nativePortList()
+	if err != nil {
+		return nil, err
+	}
+	// Fail closed on a bad operator rule file: scanning without the rules
+	// the operator asked for would silently under-identify services.
+	if err := discovery.ServicesFileError(); err != nil {
+		return nil, err
+	}
+
+	base := discovery.NewScanner()
+	if scanConcurrency > 0 {
+		base.Concurrency = scanConcurrency
+	}
+	// Size the dial timeout to the measured RTT (nmap's approach: fast host,
+	// short timeout; slow host, long one). A fixed timeout either drops a
+	// slow host's handshakes or, on a drop-heavy host, spends the whole
+	// budget waiting out filtered ports. It only ever shortens the default,
+	// and only on evidence: if nothing answers the probe, the default stands.
+	// The autopilot already sampled the RTT once for the plan; reuse it.
+	rtt, ok := autopilotRTT()
+	if !ok {
+		rtt = sampleRTT(ctx, hosts, budget.limiter)
+	}
+	base.DialTimeout = nativeDialTimeout(base.DialTimeout, rtt)
+	if verbose {
+		fmt.Fprintf(os.Stderr, "groma: dial timeout %v, concurrency %d\n", base.DialTimeout, base.Concurrency)
+	}
+	return &nativeDiscoverer{ports: ports, base: base, budget: budget}, nil
+}
+
+// scanner returns a per-host Scanner sharing the scan-wide gate and rate
+// limiter, so both are totals for the scan, not per host.
+func (d *nativeDiscoverer) scanner() *discovery.Scanner {
+	return &discovery.Scanner{
+		DialTimeout: d.base.DialTimeout,
+		BannerWait:  d.base.BannerWait,
+		Retries:     d.base.Retries,
+		Gate:        d.budget.gate,
+		Limiter:     d.budget.limiter,
+	}
+}
+
+// sweep runs the port scan alone (no probes) on host: SYN when asked for and
+// available, connect otherwise. A target the SYN scanner cannot handle (IPv6,
+// no A record) falls back to connect for that host only; a missing raw-socket
+// privilege switches the rest of the scan to connect, with one warning.
+func (d *nativeDiscoverer) sweep(ctx context.Context, host string, ports []int) ([]discovery.PortResult, error) {
+	sc := d.scanner()
+	if !wantSYN() || synDisabled.Load() {
+		return sc.Scan(ctx, host, ports)
+	}
+	results, err := sc.ScanSYN(ctx, host, ports)
+	switch {
+	case errors.Is(err, discovery.ErrSYNTargetUnsupported):
+		if verbose {
+			fmt.Fprintf(os.Stderr, "groma: %s: %v; connect scan for this host\n", host, err)
+		}
+		return sc.Scan(ctx, host, ports)
+	case errors.Is(err, discovery.ErrSYNUnavailable):
+		if synDisabled.CompareAndSwap(false, true) {
+			fmt.Fprintf(os.Stderr, "groma: WARNING: %v; using the connect scanner instead\n", err)
+		}
+		return sc.Scan(ctx, host, ports)
+	}
+	return results, err
+}
+
+// discoverHost runs the whole discovery pipeline on one host within timeout:
+// resolution check, port sweep, banner fingerprints, active service probes,
+// SMB, UDP and the OS guess. It returns nil when the host name does not
+// resolve (a target error, reported here).
+func (d *nativeDiscoverer) discoverHost(ctx context.Context, host string, timeout time.Duration) *hostDiscovery {
+	scanCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	// Resolve once up front: a name that does not resolve is a
+	// target error, not a host with 65535 closed ports.
+	if err := checkResolvable(scanCtx, host); err != nil {
+		fmt.Fprintf(os.Stderr, "groma: %s: cannot resolve host: %v\n", host, err)
+		return nil
+	}
+
+	results, err := d.sweep(scanCtx, host, d.ports)
+	hd := &hostDiscovery{portResults: results}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "groma: %s: %v\n", host, err)
+		hd.incomplete = true
+	}
+	if warnIfNoResponse(host, results) {
+		hd.incomplete = true
+	}
+	for _, r := range results {
+		if !r.Open {
+			continue
+		}
+		hd.findings = append(hd.findings, r.ToFinding(host))
+		svc := credServiceKey(bannerServiceInfo(r), r.Port)
+		hd.svcCandidates = append(hd.svcCandidates, svcCandidate{Port: r.Port, Protocol: "tcp", Service: svc})
+	}
+	hd.observations = checks.ObservationsFromBanners(host, results)
+	probeCtx := d.budget.paced(scanCtx)
+	enrichWithProbes(probeCtx, host, hd)
+	addSMBFindings(probeCtx, host, hd)
+	if scanUDP {
+		addUDPServices(probeCtx, host, hd)
+	}
+	attachOSGuess(host, hd)
+	return hd
 }
 
 // bannerServiceInfo identifies a port from the scan's passive banner grab:
@@ -550,6 +594,13 @@ func attachOSGuess(host string, hd *hostDiscovery) {
 	}
 }
 
+// envNoAppProbe disables the web-application version probe, like --no-app-probe.
+const envNoAppProbe = "GROMA_NO_APP_PROBE"
+
+func appProbeEnabled() bool {
+	return !scanNoAppProbe && os.Getenv(envNoAppProbe) != "1"
+}
+
 // enrichWithProbes runs active service probes (nmap technique: NULL →
 // port-guided → HTTP → TLS) on every open port whose service the passive
 // banner grab did not already identify, and folds the results back into the
@@ -576,7 +627,9 @@ func enrichWithProbes(ctx context.Context, host string, hd *hostDiscovery) {
 	svcMap := discovery.ProbeResultsSkipping(ctx, host, hd.portResults, identified)
 	// Web ports whose Server header names no application: read the app's
 	// version from its documented public endpoint (bounded, see apps.yaml).
-	discovery.ProbeApps(ctx, host, hd.portResults, svcMap)
+	if appProbeEnabled() {
+		discovery.ProbeApps(ctx, host, hd.portResults, svcMap)
+	}
 	hd.observations = append(hd.observations, checks.ObservationsFromProbes(host, hd.portResults, svcMap)...)
 	for i, c := range hd.svcCandidates {
 		if c.Protocol != "tcp" {

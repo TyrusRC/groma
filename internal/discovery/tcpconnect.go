@@ -107,7 +107,8 @@ type Scanner struct {
 	// matters against a target whose defenses trip on connections-per-second
 	// (a rate-based block) rather than on concurrent count. Off (nil) by
 	// default, so a normal scan runs at full speed; set it only for a host
-	// that must be probed gently.
+	// that must be probed gently. An adaptive limiter (NewAdaptiveRateLimiter)
+	// is also told every probe outcome and paces each host by its own share.
 	Limiter *RateLimiter
 
 	// dialFunc replaces the TCP dial in tests.
@@ -191,7 +192,10 @@ func (s *Scanner) Scan(ctx context.Context, host string, ports []int) ([]PortRes
 			// The first retry covers every timed-out port; further rounds
 			// only the well-known ports, where a missed service matters
 			// most, so a host that filters most of 1-65535 is not hammered.
-			if results[i].Filtered && (round == 0 || isCommonPort(results[i].Port)) {
+			// A port lost to our own resource exhaustion (EMFILE, no local
+			// port) was never asked at all: retry it in every round.
+			if (results[i].Filtered && (round == 0 || isCommonPort(results[i].Port))) ||
+				(!results[i].Checked && IsLocalPressure(results[i].Err)) {
 				pending = append(pending, i)
 			}
 		}
@@ -243,7 +247,7 @@ func (s *Scanner) runPass(ctx context.Context, host string, indices []int, resul
 	for _, i := range indices {
 		// Pace new connections before taking a concurrency slot. On ctx end
 		// the remaining ports keep their previous state.
-		if err := s.Limiter.Wait(ctx); err != nil {
+		if err := s.Limiter.WaitHost(ctx, host); err != nil {
 			break
 		}
 		select {
@@ -257,6 +261,11 @@ func (s *Scanner) runPass(ctx context.Context, host string, indices []int, resul
 			defer wg.Done()
 			defer func() { <-sem }()
 			r := s.scanOnce(ctx, host, results[i].Port)
+			// Feed the adaptive controller (a no-op on a fixed limiter). In a
+			// retry pass an answer is proven loss on the first attempt.
+			if o, ok := outcomeOf(r, keepOnUnreached); ok {
+				s.Limiter.Observe(host, o)
+			}
 			if keepOnUnreached && !r.Checked {
 				return
 			}

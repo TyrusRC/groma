@@ -20,6 +20,10 @@ type RateLimiter struct {
 
 	mu   sync.Mutex
 	next time.Time // earliest instant the next connection may start
+
+	// adaptive, when set, replaces the fixed gap with an AIMD controller
+	// (see NewAdaptiveRateLimiter); nil for a fixed --rate limiter.
+	adaptive *adaptiveState
 }
 
 // NewRateLimiter returns a limiter that allows at most perSec new connections
@@ -41,16 +45,28 @@ func (rl *RateLimiter) Wait(ctx context.Context) error {
 	}
 
 	rl.mu.Lock()
-	now := time.Now()
-	// Never credit time from before "now": an idle limiter must not bank up
-	// a burst it then releases all at once, which would defeat the point.
-	if rl.next.Before(now) {
-		rl.next = now
+	gap := rl.gap
+	if rl.adaptive != nil {
+		gap = gapFor(rl.adaptive.global.rate)
 	}
-	at := rl.next
-	rl.next = rl.next.Add(rl.gap)
+	at := reserve(&rl.next, gap, time.Now())
 	rl.mu.Unlock()
+	return sleepUntil(ctx, at)
+}
 
+// reserve claims the next slot of a bucket spaced gap apart. Time from before
+// now is never credited: an idle limiter must not bank up a burst it then
+// releases all at once, which would defeat the point.
+func reserve(next *time.Time, gap time.Duration, now time.Time) time.Time {
+	if next.Before(now) {
+		*next = now
+	}
+	at := *next
+	*next = next.Add(gap)
+	return at
+}
+
+func sleepUntil(ctx context.Context, at time.Time) error {
 	delay := time.Until(at)
 	if delay <= 0 {
 		return nil
