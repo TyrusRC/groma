@@ -1,9 +1,9 @@
 // Package discovery finds open TCP ports and grabs any greeting banner a
-// service sends unprompted. This is a plain TCP-connect scan — the baseline
-// I/O primitive groma is built on, not a SYN/stealth scan or OS fingerprint
-// (that needs raw sockets/root and nmap already does it well; Praetor wraps
-// nmap for that deeper pass). A connect scan needs no special privileges and
-// runs anywhere Go runs.
+// service sends unprompted. The TCP-connect scan is the baseline I/O
+// primitive groma is built on: it needs no special privileges and runs
+// anywhere Go runs (IPv4 and IPv6). The optional raw-socket SYN scanner
+// (syn_linux.go) is IPv4/Linux-only and falls back to connect elsewhere; OS
+// identification (osfingerprint.go) is a best-effort guess, not nmap -O.
 package discovery
 
 import (
@@ -46,6 +46,9 @@ type PortResult struct {
 	Err    error  `json:"-"`
 	Banner string // first printable line a service sent unprompted, if any
 	Raw    []byte // the first bytes it sent, for binary greetings (MySQL) // first line a service sent unprompted, if any (trimmed)
+	// Stack is the SYN+ACK's IP/TCP features, for OS fingerprinting. Only
+	// the raw-socket SYN scanner sees the SYN+ACK; nil from a connect scan.
+	Stack *TCPStack `json:"-"`
 }
 
 // ToFinding renders an open port as an informational core.Finding — a

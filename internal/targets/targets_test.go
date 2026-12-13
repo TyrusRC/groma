@@ -2,6 +2,7 @@ package targets
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -118,5 +119,56 @@ func TestExpandRefusesOversizedRange(t *testing.T) {
 	}
 	if len(got) != 65536 {
 		t.Fatalf("Expand(/16) returned %d addresses, want 65536", len(got))
+	}
+}
+
+func TestExpandIPv6Forms(t *testing.T) {
+	tests := []struct {
+		name  string
+		specs []string
+		want  []string
+	}{
+		{"bracketed literal", []string{"[::1]"}, []string{"::1"}},
+		{"bracketed literal dedupes with bare", []string{"[2001:db8::1]", "2001:db8::1"}, []string{"2001:db8::1"}},
+		{"non-canonical literal is canonicalized", []string{"2001:0db8:0000::0001"}, []string{"2001:db8::1"}},
+		{"zone is kept", []string{"fe80::1%eth0", "[fe80::2%eth0]"}, []string{"fe80::1%eth0", "fe80::2%eth0"}},
+		{"ipv4-mapped is reduced to ipv4", []string{"::ffff:10.0.0.5", "10.0.0.5"}, []string{"10.0.0.5"}},
+		{"ipv6 range", []string{"2001:db8::1-2001:db8::3"}, []string{"2001:db8::1", "2001:db8::2", "2001:db8::3"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := Expand(tt.specs)
+			if err != nil {
+				t.Fatalf("Expand(%v) error: %v", tt.specs, err)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("Expand(%v) = %v, want %v", tt.specs, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestExpandIPv6CIDRCap(t *testing.T) {
+	got, err := Expand([]string{"2001:db8::/120"})
+	if err != nil || len(got) != 256 || got[0] != "2001:db8::" || got[255] != "2001:db8::ff" {
+		t.Fatalf("/120: %d addresses, err %v", len(got), err)
+	}
+	if got, err := Expand([]string{"2001:db8::/112"}); err != nil || len(got) != MaxTargets {
+		t.Fatalf("/112 is exactly the cap: %d, %v", len(got), err)
+	}
+	// A /64 is 2^64 addresses: refused from the prefix length, instantly,
+	// not after materializing 65 536 of them.
+	for _, spec := range []string{"2001:db8::/64", "2001:db8::/111", "::/0", "10.0.0.0/15"} {
+		if _, err := Expand([]string{spec}); err == nil || !strings.Contains(err.Error(), "limit") {
+			t.Errorf("%s: want a size-limit error, got %v", spec, err)
+		}
+	}
+}
+
+func TestExpandRejectsMalformedHosts(t *testing.T) {
+	for _, spec := range []string{"[10.0.0.1]", "[not-an-ip]", "example.com:22", "[::1]:22", "::1::2", "host]"} {
+		if _, err := Expand([]string{spec}); err == nil {
+			t.Errorf("%q: accepted", spec)
+		}
 	}
 }

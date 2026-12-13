@@ -10,10 +10,22 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/TyrusRC/groma/internal/netutil"
 )
 
 // SSH transport message number for SSH_MSG_KEXINIT (RFC 4253 §12).
 const msgKexInit = 20
+
+const (
+	// maxSSHPreambleLines and maxSSHLineBytes bound the lines read before
+	// the identification string (RFC 4253 §4.2 caps that string at 255
+	// bytes; the slack tolerates sloppy servers).
+	maxSSHPreambleLines = 32
+	maxSSHLineBytes     = 1024
+	// maxSSHPacketLen is the RFC 4253 §6.1 recommended maximum packet.
+	maxSSHPacketLen = 35000
+)
 
 // SSHAlgos is the set of algorithms a server offers in its KEXINIT, the
 // one packet it sends before any authentication. Client→server and
@@ -32,22 +44,22 @@ type SSHAlgos struct {
 // returns nil — only a real SSH server is ever reported on.
 func InspectSSH(ctx context.Context, host string, port int, timeout time.Duration) []Weakness {
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
-	dialCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	conn, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", addr)
+	conn, err := DialTCP(ctx, addr, timeout)
 	if err != nil {
 		return nil
 	}
 	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(timeout))
+	_ = conn.SetDeadline(time.Now().Add(timeout))
 
-	r := bufio.NewReader(conn)
+	// Everything this probe reads — pre-banner lines, the identification
+	// string and one KEXINIT packet — fits well inside this cap.
+	r := bufio.NewReader(io.LimitReader(conn, maxSSHPreambleLines*maxSSHLineBytes+maxSSHPacketLen+4))
 	// Read the server identification string. RFC 4253 allows a few
-	// informational lines before the "SSH-" line; cap the scan so a chatty
-	// or non-SSH service can't hang us.
+	// informational lines before the "SSH-" line; cap the lines and their
+	// length so a chatty or non-SSH service can't hang us or fill memory.
 	sawSSH := false
-	for i := 0; i < 32; i++ {
-		line, err := r.ReadString('\n')
+	for i := 0; i < maxSSHPreambleLines; i++ {
+		line, err := netutil.ReadLineLimited(r, maxSSHLineBytes)
 		if err != nil {
 			return nil
 		}
@@ -85,7 +97,7 @@ func readSSHPacket(r *bufio.Reader) ([]byte, error) {
 	packetLen := binary.BigEndian.Uint32(lenBuf[:])
 	// Sanity-bound the length so a hostile/garbage server can't make us
 	// allocate huge buffers; 35000 is the RFC-recommended max packet.
-	if packetLen < 2 || packetLen > 35000 {
+	if packetLen < 2 || packetLen > maxSSHPacketLen {
 		return nil, fmt.Errorf("ssh: implausible packet length %d", packetLen)
 	}
 	buf := make([]byte, packetLen)
@@ -112,11 +124,14 @@ func parseKexInit(payload []byte) (*SSHAlgos, error) {
 		if off+4 > len(payload) {
 			return nil, io.ErrUnexpectedEOF
 		}
-		n := int(binary.BigEndian.Uint32(payload[off:]))
+		// Compare in uint64 so a huge attacker-supplied length cannot
+		// overflow int on a 32-bit build.
+		n64 := uint64(binary.BigEndian.Uint32(payload[off:]))
 		off += 4
-		if n < 0 || off+n > len(payload) {
+		if n64 > uint64(len(payload)-off) {
 			return nil, io.ErrUnexpectedEOF
 		}
+		n := int(n64)
 		s := string(payload[off : off+n])
 		off += n
 		if s == "" {

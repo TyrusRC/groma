@@ -1,0 +1,637 @@
+# groma service-identification data.
+#
+# Parsed once at startup with strict validation (unknown keys, bad regexes,
+# duplicate names or ports are fatal; see servicedb.go). An operator can add
+# rules from a second file named by GROMA_SERVICES_FILE (same schema); those
+# rules are tried BEFORE the built-in ones, and its port_services entries
+# override the built-in port guesses.
+#
+# rules: tried top to bottom against one banner line (an unprompted greeting,
+# a "Server: ..." / "X-Powered-By: ..." HTTP header line, or a TLS-wrapped
+# greeting); the FIRST match wins, so a more specific rule must precede a
+# broader one (Apache-Coyote before Apache).
+#
+#   name     unique rule id (lowercase, [a-z0-9_.-])
+#   service  canonical protocol/application key the credential checkers are
+#            keyed by ("ssh", "ftp", "http", ...). Omit it for products that
+#            answer on several protocols (Dovecot on IMAP and POP3): the
+#            greeting syntax then decides.
+#   product  implementation name used for CVE matching
+#   regex    RE2 pattern; a named group (?P<version>...) captures the version
+#   cpe      optional base CPE 2.2 URI (cpe:/part:vendor:product, no version;
+#            the version is appended downstream)
+#   ports    well-known ports this rule is usually seen on (documentation and
+#            validation only: matching never depends on the port)
+#   rarity   1 (common) .. 9 (rare), nmap-style; informational
+#
+# A version is only captured when the banner reports the PRODUCT's version.
+# Protocol versions (RFB 003.008, @RSYNCD: 31.0) are deliberately not
+# captured: matching CVEs against them would be wrong.
+version: 1
+
+rules:
+  # ---- SSH ------------------------------------------------------------------
+  - name: openssh
+    service: ssh
+    product: OpenSSH
+    regex: '^SSH-[\d.]+-OpenSSH[_\s](?P<version>\S+)'
+    cpe: cpe:/a:openbsd:openssh
+    ports: [22]
+    rarity: 1
+  - name: dropbear
+    service: ssh
+    product: Dropbear SSH
+    regex: '^SSH-[\d.]+-dropbear[_\s]?(?P<version>\S*)'
+    cpe: cpe:/a:dropbear_ssh_project:dropbear_ssh
+    ports: [22]
+    rarity: 2
+
+  # ---- FTP ------------------------------------------------------------------
+  - name: proftpd-versioned
+    service: ftp
+    product: ProFTPD
+    regex: '(?i)220[- ].*ProFTPD\s+(?P<version>\d[\w.]*)'
+    cpe: cpe:/a:proftpd:proftpd
+    ports: [21]
+    rarity: 1
+  - name: proftpd
+    service: ftp
+    product: ProFTPD
+    regex: '(?i)220[- ].*ProFTPD'
+    cpe: cpe:/a:proftpd:proftpd
+    ports: [21]
+    rarity: 1
+  - name: vsftpd
+    service: ftp
+    product: vsftpd
+    regex: '(?i)220[- ].*vsFTPd\s+(?P<version>[\d.]+)'
+    cpe: cpe:/a:vsftpd_project:vsftpd
+    ports: [21]
+    rarity: 1
+  - name: pure-ftpd
+    service: ftp
+    product: Pure-FTPd
+    regex: '(?i)220[- ].*Pure-FTPd'
+    cpe: cpe:/a:pureftpd:pure-ftpd
+    ports: [21]
+    rarity: 2
+  - name: filezilla-server
+    service: ftp
+    product: FileZilla Server
+    regex: '(?i)220[- ].*FileZilla Server\s+(?:version\s+)?(?P<version>\d[\w.]*)'
+    ports: [21]
+    rarity: 3
+
+  # ---- SMTP -----------------------------------------------------------------
+  - name: postfix
+    service: smtp
+    product: Postfix
+    regex: '(?i)220[- ].*\bPostfix\b'
+    cpe: cpe:/a:postfix:postfix
+    ports: [25, 587]
+    rarity: 1
+  - name: exim
+    service: smtp
+    product: Exim
+    regex: '(?i)220[- ].*\bExim\b\s+(?P<version>\d[\d.]*)'
+    cpe: cpe:/a:exim:exim
+    ports: [25, 587]
+    rarity: 1
+  - name: exchange-smtp
+    service: smtp
+    product: Microsoft Exchange
+    regex: '(?i)220[- ].*Microsoft ESMTP MAIL'
+    cpe: cpe:/a:microsoft:exchange_server
+    ports: [25, 587]
+    rarity: 2
+  - name: sendmail
+    service: smtp
+    product: Sendmail
+    regex: '(?i)220[- ].*\bSendmail\b[/ ]*(?P<version>\d[\d.]*)?'
+    cpe: cpe:/a:sendmail:sendmail
+    ports: [25, 587]
+    rarity: 2
+
+  # ---- MySQL / MariaDB (text tail of the binary greeting) --------------------
+  - name: mariadb-banner
+    service: mysql
+    product: MariaDB
+    regex: '(?P<version>\d+\.\d+\.\d+)[-\w]*-MariaDB'
+    cpe: cpe:/a:mariadb:mariadb
+    ports: [3306]
+    rarity: 2
+
+  - name: iis-ftp
+    service: ftp
+    product: Microsoft FTP Service
+    regex: '(?i)220[- ].*Microsoft FTP Service'
+    ports: [21]
+    rarity: 3
+
+  # ---- HTTP Server header ----------------------------------------------------
+  # Apache-Coyote (Tomcat) must precede Apache, which would otherwise claim it
+  # as Apache httpd. Its "/1.1" is the connector version, not Tomcat's, so it
+  # is not captured.
+  - name: tomcat-coyote
+    service: tomcat
+    product: Tomcat
+    regex: '(?i)Server:\s*Apache-Coyote(?:/\S+)?'
+    cpe: cpe:/a:apache:tomcat
+    ports: [8080, 8443]
+    rarity: 2
+  - name: lighttpd
+    service: http
+    product: lighttpd
+    regex: '(?i)Server:\s*lighttpd(?:/(?P<version>\S+))?'
+    cpe: cpe:/a:lighttpd:lighttpd
+    ports: [80, 443]
+    rarity: 3
+  - name: jetty-versioned
+    service: http
+    product: Jetty
+    regex: '(?i)Server:\s*Jetty\(?(?P<version>\d+(?:\.\d+)+)'
+    cpe: cpe:/a:eclipse:jetty
+    ports: [8080]
+    rarity: 3
+  - name: caddy
+    service: http
+    product: Caddy
+    regex: '(?i)Server:\s*Caddy'
+    cpe: cpe:/a:caddyserver:caddy
+    ports: [80, 443]
+    rarity: 3
+  - name: apache-httpd
+    service: http
+    product: Apache
+    regex: '(?i)Server:\s*Apache(?:/(?P<version>\S+))?'
+    cpe: cpe:/a:apache:http_server
+    ports: [80, 443]
+    rarity: 1
+  - name: nginx
+    service: http
+    product: nginx
+    regex: '(?i)Server:\s*nginx(?:/(?P<version>\S+))?'
+    cpe: cpe:/a:nginx:nginx
+    ports: [80, 443]
+    rarity: 1
+  - name: iis
+    service: http
+    product: Microsoft IIS
+    regex: '(?i)Server:\s*Microsoft-IIS(?:/(?P<version>\S+))?'
+    cpe: cpe:/a:microsoft:internet_information_services
+    ports: [80, 443]
+    rarity: 1
+  - name: openresty
+    service: http
+    product: OpenResty
+    regex: '(?i)Server:\s*openresty(?:/(?P<version>\S+))?'
+    cpe: cpe:/a:openresty:openresty
+    ports: [80, 443]
+    rarity: 3
+  - name: litespeed
+    service: http
+    product: LiteSpeed
+    regex: '(?i)Server:\s*LiteSpeed'
+    cpe: cpe:/a:litespeedtech:litespeed_web_server
+    ports: [80, 443]
+    rarity: 3
+
+  # ---- POP3 / IMAP (service from greeting syntax) ---------------------------
+  - name: dovecot-pop3
+    product: Dovecot
+    regex: '(?i)^\+OK.*\bDovecot\b'
+    cpe: cpe:/a:dovecot:dovecot
+    ports: [110, 995]
+    rarity: 2
+  - name: dovecot-imap
+    product: Dovecot
+    regex: '(?i)^\* OK.*\bDovecot\b'
+    cpe: cpe:/a:dovecot:dovecot
+    ports: [143, 993]
+    rarity: 2
+  - name: courier
+    product: Courier
+    regex: '(?i)^(?:\* OK|\+OK).*\bCourier\b'
+    cpe: cpe:/a:courier-mta:courier-imap
+    ports: [110, 143, 993, 995]
+    rarity: 4
+  - name: cyrus
+    product: Cyrus IMAP
+    regex: '(?i)^(?:\* OK|\+OK).*\bCyrus\s+(?:IMAP|POP3)[^\d\r\n]*v?(?P<version>\d[\d.]*)'
+    cpe: cpe:/a:cmu:cyrus_imap_server
+    ports: [110, 143, 993, 995]
+    rarity: 4
+
+  # ===========================================================================
+  # Additional rules. Appended after the original set so every banner the
+  # original rules matched still matches the same rule.
+  # ===========================================================================
+
+  # ---- SSH ------------------------------------------------------------------
+  - name: libssh
+    service: ssh
+    product: libssh
+    regex: '^SSH-[\d.]+-libssh[_-](?P<version>\d+(?:\.\d+)+)'
+    cpe: cpe:/a:libssh:libssh
+    ports: [22]
+    rarity: 4
+  - name: cisco-ssh
+    service: ssh
+    product: Cisco SSH
+    regex: '^SSH-[\d.]+-Cisco-[\d.]+'
+    ports: [22]
+    rarity: 3
+  - name: mikrotik-ssh
+    service: ssh
+    product: MikroTik RouterOS
+    regex: '^SSH-[\d.]+-ROSSSH'
+    cpe: cpe:/o:mikrotik:routeros
+    ports: [22]
+    rarity: 3
+  - name: huawei-ssh
+    service: ssh
+    product: Huawei VRP
+    regex: '^SSH-[\d.]+-HUAWEI-[\d.]+'
+    ports: [22]
+    rarity: 4
+  - name: bitvise-ssh
+    service: ssh
+    product: Bitvise SSH Server
+    regex: '^SSH-[\d.]+-[\d.]+ FlowSsh: Bitvise SSH Server \(WinSSHD\) (?P<version>\d+(?:\.\d+)+)'
+    cpe: cpe:/a:bitvise:winsshd
+    ports: [22]
+    rarity: 5
+  - name: paramiko
+    service: ssh
+    product: Paramiko
+    regex: '^SSH-[\d.]+-paramiko_(?P<version>\d+(?:\.\d+)+)'
+    cpe: cpe:/a:paramiko:paramiko
+    ports: [22]
+    rarity: 6
+  - name: asyncssh
+    service: ssh
+    product: AsyncSSH
+    regex: '^SSH-[\d.]+-AsyncSSH_(?P<version>\d+(?:\.\d+)+)'
+    cpe: cpe:/a:asyncssh_project:asyncssh
+    ports: [22]
+    rarity: 6
+  - name: go-ssh
+    service: ssh
+    product: Go x/crypto/ssh
+    regex: '^SSH-[\d.]+-Go$'
+    ports: [22]
+    rarity: 5
+  - name: proftpd-mod-sftp
+    service: ssh
+    product: ProFTPD mod_sftp
+    regex: '^SSH-[\d.]+-mod_sftp'
+    ports: [22, 2222]
+    rarity: 6
+
+  # ---- FTP ------------------------------------------------------------------
+  - name: mikrotik-ftp
+    service: ftp
+    product: MikroTik RouterOS
+    regex: '(?i)^220[- ].*MikroTik FTP server \(MikroTik (?P<version>\d+(?:\.\d+)+)'
+    cpe: cpe:/o:mikrotik:routeros
+    ports: [21]
+    rarity: 4
+  - name: wu-ftpd
+    service: ftp
+    product: WU-FTPD
+    regex: '(?i)^220[- ].*\bwu-(?P<version>\d[\w.]*)'
+    cpe: cpe:/a:washington_university:wu-ftpd
+    ports: [21]
+    rarity: 7
+  - name: serv-u
+    service: ftp
+    product: Serv-U
+    regex: '(?i)^220[- ].*Serv-U FTP Server v?(?P<version>\d+(?:\.\d+)+)'
+    cpe: cpe:/a:solarwinds:serv-u
+    ports: [21]
+    rarity: 5
+  - name: filezilla-server-unversioned
+    service: ftp
+    product: FileZilla Server
+    regex: '(?i)^220[- ].*FileZilla Server'
+    ports: [21]
+    rarity: 3
+
+  # ---- SMTP / POP3 / IMAP -----------------------------------------------------
+  - name: opensmtpd
+    service: smtp
+    product: OpenSMTPD
+    regex: '(?i)^220[- ].*\bESMTP OpenSMTPD\b'
+    cpe: cpe:/a:openbsd:opensmtpd
+    ports: [25, 587]
+    rarity: 4
+  - name: exchange-pop-imap
+    product: Microsoft Exchange
+    regex: '(?i)^(?:\* OK|\+OK).*\bMicrosoft Exchange\b'
+    cpe: cpe:/a:microsoft:exchange_server
+    ports: [110, 143, 993, 995]
+    rarity: 3
+
+  # ---- HTTP Server header ----------------------------------------------------
+  - name: squid
+    service: http
+    product: Squid
+    regex: '(?i)Server:\s*squid(?:/(?P<version>\d+(?:\.\d+)+))?'
+    cpe: cpe:/a:squid-cache:squid
+    ports: [3128, 8080]
+    rarity: 3
+  - name: varnish
+    service: http
+    product: Varnish
+    regex: '(?i)Server:\s*Varnish\b'
+    cpe: cpe:/a:varnish-cache:varnish
+    ports: [80, 6081]
+    rarity: 4
+  - name: weblogic
+    service: http
+    product: Oracle WebLogic Server
+    regex: '(?i)Server:\s*WebLogic(?:\s+Server)?\s+(?P<version>\d+(?:\.\d+)+)'
+    cpe: cpe:/a:oracle:weblogic_server
+    ports: [7001, 7002]
+    rarity: 5
+  - name: microsoft-httpapi
+    service: http
+    product: Microsoft HTTPAPI
+    regex: '(?i)Server:\s*Microsoft-HTTPAPI(?:/(?P<version>\d+(?:\.\d+)+))?'
+    ports: [80, 5985, 47001]
+    rarity: 2
+  - name: kestrel
+    service: http
+    product: Kestrel
+    regex: '(?i)Server:\s*Kestrel\b'
+    ports: [80, 5000]
+    rarity: 4
+  - name: gunicorn
+    service: http
+    product: gunicorn
+    regex: '(?i)Server:\s*gunicorn(?:/(?P<version>\d+(?:\.\d+)+))?'
+    cpe: cpe:/a:gunicorn:gunicorn
+    ports: [8000]
+    rarity: 4
+  - name: werkzeug
+    service: http
+    product: Werkzeug
+    regex: '(?i)Server:\s*Werkzeug/(?P<version>\d+(?:\.\d+)+)'
+    cpe: cpe:/a:palletsprojects:werkzeug
+    ports: [5000]
+    rarity: 4
+  - name: tornado
+    service: http
+    product: Tornado
+    regex: '(?i)Server:\s*TornadoServer/(?P<version>\d+(?:\.\d+)+)'
+    cpe: cpe:/a:tornadoweb:tornado
+    ports: [8888]
+    rarity: 5
+  - name: python-http-server
+    service: http
+    product: Python http.server
+    regex: '(?i)Server:\s*SimpleHTTP/[\d.]+\s+Python/(?P<version>\d+(?:\.\d+)+)'
+    cpe: cpe:/a:python:python
+    ports: [8000]
+    rarity: 5
+  - name: cowboy
+    service: http
+    product: Cowboy
+    regex: '(?i)Server:\s*Cowboy\b'
+    cpe: cpe:/a:ninenines:cowboy
+    ports: [15672]
+    rarity: 5
+  - name: minio
+    service: minio
+    product: MinIO
+    regex: '(?i)Server:\s*MinIO\b'
+    cpe: cpe:/a:minio:minio
+    ports: [9000]
+    rarity: 4
+  - name: couchdb
+    service: couchdb
+    product: CouchDB
+    regex: '(?i)Server:\s*CouchDB/(?P<version>\d+(?:\.\d+)+)'
+    cpe: cpe:/a:apache:couchdb
+    ports: [5984]
+    rarity: 4
+  - name: docker-api
+    service: docker
+    product: Docker
+    regex: '(?i)Server:\s*Docker/(?P<version>\d+(?:\.\d+)+)'
+    cpe: cpe:/a:docker:docker
+    ports: [2375, 2376]
+    rarity: 4
+  - name: envoy
+    service: http
+    product: Envoy
+    regex: '(?i)Server:\s*envoy\b'
+    cpe: cpe:/a:envoyproxy:envoy
+    ports: [80, 443, 10000]
+    rarity: 4
+  - name: tengine
+    service: http
+    product: Tengine
+    regex: '(?i)Server:\s*Tengine(?:/(?P<version>\d+(?:\.\d+)+))?'
+    cpe: cpe:/a:alibaba:tengine
+    ports: [80, 443]
+    rarity: 5
+  - name: ibm-http-server
+    service: http
+    product: IBM HTTP Server
+    regex: '(?i)Server:\s*IBM_HTTP_Server(?:/(?P<version>\d+(?:\.\d+)+))?'
+    cpe: cpe:/a:ibm:http_server
+    ports: [80, 443]
+    rarity: 6
+  - name: boa
+    service: http
+    product: Boa
+    regex: '(?i)Server:\s*Boa/(?P<version>\d+(?:\.\d+)+)'
+    cpe: cpe:/a:boa:boa
+    ports: [80]
+    rarity: 6
+  - name: goahead
+    service: http
+    product: GoAhead
+    regex: '(?i)Server:\s*GoAhead\b'
+    cpe: cpe:/a:embedthis:goahead
+    ports: [80]
+    rarity: 6
+  - name: thttpd
+    service: http
+    product: thttpd
+    regex: '(?i)Server:\s*thttpd/(?P<version>\d+(?:\.\d+)+)'
+    cpe: cpe:/a:acme:thttpd
+    ports: [80]
+    rarity: 6
+  - name: mini-httpd
+    service: http
+    product: mini_httpd
+    regex: '(?i)Server:\s*mini_httpd/(?P<version>\d+(?:\.\d+)+)'
+    cpe: cpe:/a:acme:mini_httpd
+    ports: [80]
+    rarity: 6
+  - name: rompager
+    service: http
+    product: RomPager
+    regex: '(?i)Server:\s*RomPager/(?P<version>\d+(?:\.\d+)+)'
+    cpe: cpe:/a:allegrosoft:rompager
+    ports: [80, 7547]
+    rarity: 6
+  - name: splunkd
+    service: http
+    product: Splunk
+    regex: '(?i)Server:\s*Splunkd\b'
+    cpe: cpe:/a:splunk:splunk
+    ports: [8000, 8089]
+    rarity: 5
+  - name: jetty-unversioned
+    service: http
+    product: Jetty
+    regex: '(?i)Server:\s*Jetty\b'
+    cpe: cpe:/a:eclipse:jetty
+    ports: [8080]
+    rarity: 3
+  - name: cloudflare
+    service: http
+    product: Cloudflare
+    regex: '(?i)Server:\s*cloudflare\b'
+    ports: [80, 443]
+    rarity: 2
+
+  # ---- HTTP X-Powered-By header ----------------------------------------------
+  - name: php
+    service: http
+    product: PHP
+    regex: '(?i)X-Powered-By:\s*PHP/(?P<version>\d+(?:\.\d+)+)'
+    cpe: cpe:/a:php:php
+    ports: [80, 443]
+    rarity: 1
+  - name: express
+    service: http
+    product: Express
+    regex: '(?i)X-Powered-By:\s*Express\b'
+    cpe: cpe:/a:expressjs:express
+    ports: [3000, 8080]
+    rarity: 3
+  - name: aspnet
+    service: http
+    product: ASP.NET
+    regex: '(?i)X-Powered-By:\s*ASP\.NET\b'
+    cpe: cpe:/a:microsoft:asp.net
+    ports: [80, 443]
+    rarity: 2
+
+  # ---- Other server-first greetings -------------------------------------------
+  - name: vnc-rfb
+    service: vnc
+    product: VNC
+    regex: '^RFB \d{3}\.\d{3}'
+    ports: [5900, 5901]
+    rarity: 3
+  - name: rsyncd
+    service: rsync
+    product: rsync
+    regex: '^@RSYNCD: \d+'
+    ports: [873]
+    rarity: 4
+  - name: nats
+    service: nats
+    product: NATS Server
+    regex: '^INFO \{.*"version":"(?P<version>\d+\.\d+\.\d+)"'
+    cpe: cpe:/a:linuxfoundation:nats-server
+    ports: [4222]
+    rarity: 5
+  - name: asterisk-ami
+    service: asterisk-ami
+    product: Asterisk Call Manager
+    regex: '^Asterisk Call Manager/[\d.]+'
+    ports: [5038]
+    rarity: 6
+  - name: zookeeper-srvr
+    service: zookeeper
+    product: ZooKeeper
+    regex: '^Zookeeper version: (?P<version>\d+\.\d+\.\d+)'
+    cpe: cpe:/a:apache:zookeeper
+    ports: [2181]
+    rarity: 4
+  - name: mysql-host-denied
+    service: mysql
+    product: MySQL
+    regex: 'is not allowed to connect to this MySQL server'
+    cpe: cpe:/a:mysql:mysql
+    ports: [3306]
+    rarity: 3
+  - name: mariadb-host-denied
+    service: mysql
+    product: MariaDB
+    regex: 'is not allowed to connect to this MariaDB server'
+    cpe: cpe:/a:mariadb:mariadb
+    ports: [3306]
+    rarity: 3
+
+  # ---- Telnet (only when the first printable line names the device) ---------
+  - name: cisco-telnet
+    service: telnet
+    product: Cisco IOS telnetd
+    regex: '^User Access Verification\b'
+    ports: [23]
+    rarity: 4
+  - name: huawei-telnet
+    service: telnet
+    product: Huawei VRP telnetd
+    regex: '^Warning: Telnet is not a secure protocol'
+    ports: [23]
+    rarity: 5
+
+# Port -> service guess, used only when no banner or probe identifies the
+# port (nmap-services style). Also names TLS variants (smtps, imaps).
+port_services:
+  - {port: 21, service: ftp}
+  - {port: 22, service: ssh}
+  - {port: 23, service: telnet}
+  - {port: 25, service: smtp}
+  - {port: 587, service: smtp}
+  - {port: 465, service: smtps}
+  - {port: 53, service: dns}
+  - {port: 80, service: http}
+  - {port: 110, service: pop3}
+  - {port: 135, service: msrpc}
+  - {port: 139, service: netbios-ssn}
+  - {port: 143, service: imap}
+  - {port: 161, service: snmp}
+  - {port: 389, service: ldap}
+  - {port: 636, service: ldap}
+  - {port: 443, service: https}
+  - {port: 445, service: smb}
+  - {port: 873, service: rsync}
+  - {port: 993, service: imaps}
+  - {port: 995, service: pop3s}
+  - {port: 1433, service: mssql}
+  - {port: 1521, service: oracle}
+  - {port: 2181, service: zookeeper}
+  - {port: 2375, service: docker}
+  - {port: 2376, service: docker}
+  - {port: 3000, service: grafana}
+  - {port: 3306, service: mysql}
+  - {port: 3389, service: rdp}
+  - {port: 4222, service: nats}
+  - {port: 5432, service: postgres}
+  - {port: 5672, service: rabbitmq}
+  - {port: 5900, service: vnc}
+  - {port: 5984, service: couchdb}
+  - {port: 6333, service: qdrant}
+  - {port: 6334, service: qdrant}
+  - {port: 6379, service: redis}
+  - {port: 6443, service: kubernetes}
+  - {port: 8080, service: http}
+  - {port: 8443, service: https}
+  - {port: 8500, service: consul}
+  - {port: 8888, service: jupyter}
+  - {port: 9000, service: minio}
+  - {port: 9090, service: prometheus}
+  - {port: 9200, service: elasticsearch}
+  - {port: 11211, service: memcached}
+  - {port: 11434, service: ollama}
+  - {port: 15672, service: rabbitmq}
+  - {port: 27017, service: mongodb}

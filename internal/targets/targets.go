@@ -28,14 +28,18 @@ import (
 // internet-scale). Raising this number is not the fix.
 const MaxTargets = 65536
 
+// maxTargetHostBits is log2(MaxTargets): the most host bits one CIDR block
+// may leave free.
+const maxTargetHostBits = 16
+
 // Expand resolves target specs into a deduplicated, first-seen-ordered list
 // of concrete host strings. Supported spec forms:
 //
-//	10.0.0.5            a single IPv4/IPv6 address
+//	10.0.0.5            a single IPv4/IPv6 address ("[2001:db8::1]" too)
 //	example.com         a hostname (passed through, resolved at dial time)
 //	https://example.com/x  a URL (reduced to its hostname)
 //	10.0.0.0/24         a CIDR block (network and broadcast included, as
-//	                    nmap does)
+//	                    nmap does); IPv6 too, e.g. 2001:db8::/120
 //	10.0.0.1-50         a last-octet range
 //	10.0.0.1-10.0.0.50  a full-address range
 //
@@ -82,16 +86,40 @@ func Expand(specs []string) ([]string, error) {
 			// A literal IP is canonicalized so it dedupes against the same
 			// address reached via a CIDR or range; anything else is treated
 			// as a hostname and passed through verbatim.
-			if addr, err := netip.ParseAddr(spec); err == nil {
-				if err := add(addr.String()); err != nil {
-					return nil, err
-				}
-			} else if err := add(spec); err != nil {
+			host, err := hostSpec(spec)
+			if err != nil {
+				return nil, err
+			}
+			if err := add(host); err != nil {
 				return nil, err
 			}
 		}
 	}
 	return out, nil
+}
+
+// hostSpec canonicalizes a single-host spec: an IPv4 or IPv6 literal (an
+// IPv6 one optionally in brackets, "[2001:db8::1]", with or without a zone),
+// or a hostname. An IPv4-mapped IPv6 address is reduced to its IPv4 form so
+// it dedupes against, and scans exactly like, the plain address. A colon in
+// anything that is not an IPv6 literal is almost always "host:port", which
+// would otherwise fail later as an unresolvable name, so it is refused here.
+func hostSpec(spec string) (string, error) {
+	literal := spec
+	bracketed := strings.HasPrefix(spec, "[") && strings.HasSuffix(spec, "]")
+	if bracketed {
+		literal = spec[1 : len(spec)-1]
+	}
+	if addr, err := netip.ParseAddr(literal); err == nil {
+		if bracketed && !addr.Is6() {
+			return "", fmt.Errorf("invalid target %q: brackets are only for IPv6 addresses", spec)
+		}
+		return addr.Unmap().String(), nil
+	}
+	if bracketed || strings.ContainsAny(spec, ":[]") {
+		return "", fmt.Errorf("invalid target %q: expected a hostname or an IP address (ports go in --ports)", spec)
+	}
+	return spec, nil
 }
 
 // hostFromURL extracts the hostname from a URL target such as
@@ -122,6 +150,13 @@ func expandCIDR(spec string, add func(string) error) error {
 	prefix, err := netip.ParsePrefix(spec)
 	if err != nil {
 		return fmt.Errorf("invalid CIDR %q: %w", spec, err)
+	}
+	// Refuse an oversized block before walking it: an IPv6 /64 is 2^64
+	// addresses, so the cap must be checked from the prefix length, not by
+	// counting.
+	if hostBits := prefix.Addr().BitLen() - prefix.Bits(); hostBits > maxTargetHostBits {
+		return fmt.Errorf("CIDR %q spans 2^%d addresses, more than the %d-host limit: narrow the prefix (IPv4 /%d or IPv6 /%d at most) or split the scan",
+			spec, hostBits, MaxTargets, 32-maxTargetHostBits, 128-maxTargetHostBits)
 	}
 	for addr := prefix.Masked().Addr(); prefix.Contains(addr); addr = addr.Next() {
 		if err := add(addr.String()); err != nil {

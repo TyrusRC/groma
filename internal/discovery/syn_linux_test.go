@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -57,5 +58,104 @@ func TestScanSYNRejectsIPv6(t *testing.T) {
 	_, err := NewScanner().ScanSYN(context.Background(), "::1", []int{80})
 	if !errors.Is(err, ErrSYNUnavailable) {
 		t.Errorf("IPv6 must fall back, got %v", err)
+	}
+}
+
+func TestSendWithBackoffRetriesTransientErrors(t *testing.T) {
+	calls := 0
+	err := sendWithBackoff(context.Background(), func() error {
+		calls++
+		if calls < 3 {
+			return syscall.ENOBUFS
+		}
+		return nil
+	})
+	if err != nil || calls != 3 {
+		t.Fatalf("err %v after %d calls", err, calls)
+	}
+
+	calls = 0
+	err = sendWithBackoff(context.Background(), func() error { calls++; return syscall.EAGAIN })
+	if !errors.Is(err, errSendCongested) || calls != sendMaxRetries+1 {
+		t.Fatalf("persistent EAGAIN: err %v after %d calls", err, calls)
+	}
+
+	calls = 0
+	err = sendWithBackoff(context.Background(), func() error { calls++; return syscall.EPERM })
+	if !errors.Is(err, syscall.EPERM) || calls != 1 {
+		t.Fatalf("a hard error must not be retried: %v after %d calls", err, calls)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := sendWithBackoff(ctx, func() error { return syscall.ENOBUFS }); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled ctx: %v", err)
+	}
+}
+
+// TestScanSYNConcurrentHostsShareOneEngine runs two scans at once through
+// the shared raw receive socket; each must see only its own host's replies.
+// Needs CAP_NET_RAW (see TestScanSYNOnLoopback); skips otherwise.
+func TestScanSYNConcurrentHostsShareOneEngine(t *testing.T) {
+	listen := func(ip string) int {
+		ln, err := net.Listen("tcp", ip+":0")
+		if err != nil {
+			t.Skipf("cannot listen on %s: %v", ip, err)
+		}
+		t.Cleanup(func() { ln.Close() })
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				c.Close()
+			}
+		}()
+		return ln.Addr().(*net.TCPAddr).Port
+	}
+	portA, portB := listen("127.0.0.1"), listen("127.0.0.2")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	type out struct {
+		res []PortResult
+		err error
+	}
+	scan := func(host string, ch chan<- out) {
+		sc := NewScanner()
+		sc.Retries = 1
+		r, err := sc.ScanSYN(ctx, host, []int{portA, portB})
+		ch <- out{r, err}
+	}
+	chA, chB := make(chan out, 1), make(chan out, 1)
+	go scan("127.0.0.1", chA)
+	go scan("127.0.0.2", chB)
+	a, b := <-chA, <-chB
+	if errors.Is(a.err, ErrSYNUnavailable) || errors.Is(b.err, ErrSYNUnavailable) {
+		t.Skipf("raw sockets unavailable: %v / %v", a.err, b.err)
+	}
+	if a.err != nil || b.err != nil {
+		t.Fatalf("scan errors: %v / %v", a.err, b.err)
+	}
+	openSet := func(rs []PortResult) map[int]bool {
+		m := map[int]bool{}
+		for _, r := range rs {
+			if r.Open {
+				m[r.Port] = true
+			}
+		}
+		return m
+	}
+	if got := openSet(a.res); !got[portA] || got[portB] {
+		t.Errorf("127.0.0.1: open %v, want only %d", got, portA)
+	}
+	if got := openSet(b.res); !got[portB] || got[portA] {
+		t.Errorf("127.0.0.2: open %v, want only %d", got, portB)
+	}
+	synEngineMu.Lock()
+	defer synEngineMu.Unlock()
+	if synEngineCur != nil || synEngineRefs != 0 {
+		t.Errorf("engine must close with its last user: refs %d", synEngineRefs)
 	}
 }

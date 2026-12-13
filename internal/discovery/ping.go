@@ -36,6 +36,10 @@ func IsAlive(ctx context.Context, host string, timeout time.Duration, gate chan 
 		wg.Add(1)
 		go func(port int) {
 			defer wg.Done()
+			// --rate covers host discovery too (see WithPacing).
+			if pacingFrom(ctx).limiter.Wait(ctx) != nil {
+				return
+			}
 			if gate != nil {
 				select {
 				case gate <- struct{}{}:
@@ -110,4 +114,3 @@ func FilterAlive(ctx context.Context, hosts []string, timeout time.Duration, hos
 	}
 	return live
 }
-

@@ -26,19 +26,33 @@ func synCookie(secret []byte, dst netip.Addr, port uint16) uint32 {
 	return binary.BigEndian.Uint32(h.Sum(nil)[:4])
 }
 
-// buildSYN returns a 24-byte TCP SYN segment (with an MSS option) from
-// src:srcPort to dst:dstPort carrying the given sequence number, with a
-// valid checksum over the IPv4 pseudo-header.
+// synOptionsLen is the option block every probe SYN carries: MSS,
+// SACK-permitted, timestamps, NOP, window scale (Linux's own layout). A
+// server only echoes the options the client offered, so a bare-MSS SYN would
+// get a bare-MSS SYN-ACK back from every stack and leave nothing to
+// fingerprint (see TCPStack); offering the common set also keeps the probe
+// from standing out as a minimal scanner SYN.
+const synOptionsLen = 20
+
+// buildSYN returns a 40-byte TCP SYN segment (20-byte header plus the
+// options above) from src:srcPort to dst:dstPort carrying the given
+// sequence number, with a valid checksum over the IPv4 pseudo-header.
 func buildSYN(src, dst netip.Addr, srcPort, dstPort uint16, seq uint32) []byte {
-	seg := make([]byte, 24)
+	seg := make([]byte, 20+synOptionsLen)
 	binary.BigEndian.PutUint16(seg[0:], srcPort)
 	binary.BigEndian.PutUint16(seg[2:], dstPort)
 	binary.BigEndian.PutUint32(seg[4:], seq)
-	seg[12] = 6 << 4 // data offset: 6 words
+	seg[12] = byte(len(seg)/4) << 4 // data offset in 32-bit words
 	seg[13] = tcpFlagSYN
 	binary.BigEndian.PutUint16(seg[14:], 1024) // window
-	seg[20], seg[21] = 2, 4                    // option: MSS
-	binary.BigEndian.PutUint16(seg[22:], 1460)
+	opt := seg[20:]
+	opt[0], opt[1] = tcpOptMSS, 4
+	binary.BigEndian.PutUint16(opt[2:], 1460)
+	opt[4], opt[5] = tcpOptSACKPerm, 2
+	opt[6], opt[7] = tcpOptTimestamp, 10
+	binary.BigEndian.PutUint32(opt[8:], seq) // TSval: any value; TSecr stays 0
+	opt[16] = tcpOptNOP
+	opt[17], opt[18], opt[19] = tcpOptWScale, 3, 7
 	binary.BigEndian.PutUint16(seg[16:], tcpChecksum(src, dst, seg))
 	return seg
 }
@@ -74,6 +88,8 @@ type synReply struct {
 	ack     uint32
 	open    bool // SYN+ACK
 	closed  bool // RST
+	// stack holds the IP/TCP features of a SYN+ACK, for OS fingerprinting.
+	stack TCPStack
 }
 
 // parseIPv4TCP parses a raw IPv4 datagram carrying TCP. ok is false for
@@ -95,5 +111,8 @@ func parseIPv4TCP(pkt []byte) (r synReply, ok bool) {
 	flags := t[13]
 	r.open = flags&(tcpFlagSYN|tcpFlagACK) == tcpFlagSYN|tcpFlagACK && flags&tcpFlagRST == 0
 	r.closed = flags&tcpFlagRST != 0
+	if r.open {
+		r.stack = parseStack(pkt[8], pkt[6]&0x40 != 0, t)
+	}
 	return r, true
 }

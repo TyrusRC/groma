@@ -1,0 +1,253 @@
+# groma application version signatures.
+#
+# After the service probes have identified an open port as HTTP(S), the app
+# probe fetches "/" once and evaluates every signature's trigger against
+# what it already knows: the port number, the identified product/service,
+# the root response's headers and body. Only TRIGGERED signatures send their
+# requests, and a port never receives more than 4 requests in total (the
+# root fetch, any same-origin redirect and every signature request count).
+# The first signature that both confirms the application and yields a
+# version wins.
+#
+# Parsed once at startup with strict validation (unknown keys, bad regexes,
+# duplicate names, unsafe paths are fatal; see appdb.go).
+#
+#   name      unique signature id (lowercase, [a-z0-9_.-])
+#   product   product name used for CVE matching (as the bundled checks spell it)
+#   service   canonical application key (credential checkers are keyed by it)
+#   cpe       base CPE 2.2 URI (cpe:/part:vendor:product, no version)
+#   trigger   at least one of:
+#               ports        port hints (a weak trigger, tried last)
+#               identified   regex on the identified "<product> <service>"
+#               header       header name on the root response (presence, or
+#                            header_regex on its value)
+#               body         regex on the root response body
+#   requests  1-3 GETs, tried in order. "/" reuses the root response.
+#               path     absolute path, [A-Za-z0-9._~/-] only
+#               extract  from: json (key = dotted path) | header (key = name)
+#                        | body; regex (optional for json/header, required for
+#                        body) must capture (?P<version>...)
+#               confirm  optional: json_keys that must exist and/or a body regex
+#                        that must match before the version is believed
+#
+# Only public, unauthenticated, documented endpoints belong here. No
+# credentials are ever sent; a 401/403 simply yields no version.
+version: 1
+
+apps:
+  # Jenkins stamps every HTTP response (including 403 login pages) with its
+  # version in X-Jenkins.
+  - name: jenkins
+    product: Jenkins
+    service: jenkins
+    cpe: cpe:/a:jenkins:jenkins
+    trigger:
+      header: X-Jenkins
+    requests:
+      - path: /
+        extract: {from: header, key: X-Jenkins}
+
+  # Elasticsearch root endpoint: {"version":{"number":"7.17.9"},"tagline":"You Know, for Search"}.
+  # The tagline check keeps OpenSearch (same JSON shape, different tagline)
+  # from being reported as Elasticsearch. With security enabled the root
+  # answers 401 and no version is learned.
+  - name: elasticsearch
+    product: Elasticsearch
+    service: elasticsearch
+    cpe: cpe:/a:elastic:elasticsearch
+    trigger:
+      ports: [9200]
+      identified: '(?i)elasticsearch'
+      header: X-Elastic-Product
+      body: 'You Know, for Search'
+    requests:
+      - path: /
+        extract: {from: json, key: version.number}
+        confirm:
+          body: '"tagline"\s*:\s*"You Know, for Search"'
+
+  # Kibana status API: {"name":..,"version":{"number":"7.17.0",..},"status":{"overall":..}}.
+  # Public only when security is off or anonymous status is allowed.
+  - name: kibana
+    product: Kibana
+    service: kibana
+    cpe: cpe:/a:elastic:kibana
+    trigger:
+      ports: [5601]
+      identified: '(?i)kibana'
+      header: Kbn-Name
+    requests:
+      - path: /api/status
+        extract: {from: json, key: version.number}
+        confirm:
+          json_keys: [status.overall]
+
+  # Grafana health endpoint: {"commit":"..","database":"ok","version":"8.3.0"}.
+  - name: grafana
+    product: Grafana
+    service: grafana
+    cpe: cpe:/a:grafana:grafana
+    trigger:
+      ports: [3000]
+      identified: '(?i)grafana'
+      body: '(?i)<title>\s*Grafana\s*</title>'
+    requests:
+      - path: /api/health
+        extract: {from: json, key: version}
+        confirm:
+          json_keys: [database]
+
+  # Gitea API: {"version":"1.21.0"}. The strict version regex rejects
+  # Forgejo's "7.0.5+gitea-1.21.11"-style strings, which are not Gitea
+  # versions. i_like_gitea is Gitea's default session cookie name.
+  - name: gitea
+    product: Gitea
+    service: gitea
+    cpe: cpe:/a:gitea:gitea
+    trigger:
+      ports: [3000]
+      identified: '(?i)gitea'
+      header: Set-Cookie
+      header_regex: '^i_like_gitea='
+      body: '(?i)\bGitea\b'
+    requests:
+      - path: /api/v1/version
+        extract: {from: json, key: version, regex: '^(?P<version>\d+\.\d+\.\d+)$'}
+
+  # Prometheus build info: {"status":"success","data":{"version":"2.45.0","revision":..,"goVersion":..}}.
+  - name: prometheus
+    product: Prometheus
+    service: prometheus
+    cpe: cpe:/a:prometheus:prometheus
+    trigger:
+      ports: [9090]
+      identified: '(?i)prometheus'
+      body: '(?i)<title>\s*Prometheus'
+    requests:
+      - path: /api/v1/status/buildinfo
+        extract: {from: json, key: data.version}
+        confirm:
+          json_keys: [status, data.revision, data.goVersion]
+
+  # Consul agent: {"Config":{"Datacenter":"dc1","Version":"1.16.1",..},..}.
+  # Needs no token only when ACLs are off or allow anonymous agent:read.
+  - name: consul
+    product: Consul
+    service: consul
+    cpe: cpe:/a:hashicorp:consul
+    trigger:
+      ports: [8500]
+      identified: '(?i)consul'
+    requests:
+      - path: /v1/agent/self
+        extract: {from: json, key: Config.Version}
+        confirm:
+          json_keys: [Config.Datacenter]
+
+  # Vault health endpoint (always unauthenticated):
+  # {"initialized":true,"sealed":false,..,"version":"1.14.1"}.
+  - name: vault
+    product: Vault
+    service: vault
+    cpe: cpe:/a:hashicorp:vault
+    trigger:
+      ports: [8200]
+      identified: '(?i)vault'
+    requests:
+      - path: /v1/sys/health
+        extract: {from: json, key: version}
+        confirm:
+          json_keys: [initialized, sealed]
+
+  # etcd: {"etcdserver":"3.5.9","etcdcluster":"3.5.0"}.
+  - name: etcd
+    product: etcd
+    service: etcd
+    cpe: cpe:/a:etcd:etcd
+    trigger:
+      ports: [2379]
+      identified: '(?i)etcd'
+    requests:
+      - path: /version
+        extract: {from: json, key: etcdserver}
+        confirm:
+          json_keys: [etcdcluster]
+
+  # Kubernetes API server: {"major":"1","minor":"27","gitVersion":"v1.27.3",..}.
+  # Readable anonymously through the default system:public-info-viewer role
+  # unless anonymous auth is disabled. The root answers either a path list
+  # or a v1 Status object, which is the body trigger.
+  - name: kubernetes
+    product: Kubernetes
+    service: kubernetes
+    cpe: cpe:/a:kubernetes:kubernetes
+    trigger:
+      ports: [6443]
+      identified: '(?i)kubernetes'
+      body: '"kind"\s*:\s*"Status"|"/version"'
+    requests:
+      - path: /version
+        extract: {from: json, key: gitVersion, regex: '^v?(?P<version>\d+\.\d+\.\d+\S*)$'}
+        confirm:
+          json_keys: [major, minor]
+
+  # Docker Engine API: {"Version":"24.0.5","ApiVersion":"1.43","Components":[{"Name":"Engine",..}],..}.
+  # The Components check keeps Podman's compatible API (component
+  # "Podman Engine") from being reported as Docker.
+  - name: docker
+    product: Docker
+    service: docker
+    cpe: cpe:/a:docker:docker
+    trigger:
+      ports: [2375, 2376]
+      identified: '(?i)docker'
+    requests:
+      - path: /version
+        extract: {from: json, key: Version}
+        confirm:
+          json_keys: [ApiVersion]
+          body: '"Name"\s*:\s*"Engine"'
+
+  # SonarQube: GET /api/server/version answers the bare version in plain
+  # text, always four components ("9.9.1.69595").
+  - name: sonarqube
+    product: SonarQube
+    service: sonarqube
+    cpe: cpe:/a:sonarsource:sonarqube
+    trigger:
+      ports: [9000]
+      identified: '(?i)sonarqube'
+      body: '(?i)<title>\s*SonarQube'
+    requests:
+      - path: /api/server/version
+        extract: {from: body, regex: '^\s*(?P<version>\d+\.\d+\.\d+\.\d+)\s*$'}
+
+  # Argo CD: {"Version":"v2.8.4+c279299",..}. The "+commit" build metadata
+  # carries no precedence and is dropped.
+  - name: argocd
+    product: Argo CD
+    service: argocd
+    cpe: cpe:/a:linuxfoundation:argo-cd
+    trigger:
+      identified: '(?i)argo'
+      body: '(?i)<title>\s*Argo CD\s*</title>'
+    requests:
+      - path: /api/version
+        extract: {from: json, key: Version, regex: '^v?(?P<version>\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)(?:\+\S*)?$'}
+
+  # Apache Tomcat: the default ROOT page title and the default error report
+  # page footer both read "Apache Tomcat/9.0.71" (unless the operator
+  # replaced them or set the ErrorReportValve's showServerInfo=false).
+  - name: tomcat
+    product: Tomcat
+    service: tomcat
+    cpe: cpe:/a:apache:tomcat
+    trigger:
+      ports: [8080]
+      identified: '(?i)tomcat|coyote'
+      body: 'Apache Tomcat'
+    requests:
+      - path: /
+        extract: {from: body, regex: 'Apache Tomcat(?: \(TomEE\))?/(?P<version>\d+\.\d+\.\d+)'}
+      - path: /groma-version-probe-404
+        extract: {from: body, regex: 'Apache Tomcat(?: \(TomEE\))?/(?P<version>\d+\.\d+\.\d+)'}

@@ -38,6 +38,57 @@ func guessServiceByPort(port int) string {
 	return discovery.FingerprintByPort(port)
 }
 
+// credServiceKey picks the default-credential checker key for a port: the
+// fingerprint's canonical Service ("ssh" for an OpenSSH banner — never the
+// lowercased product, which no checker is registered under), else the
+// well-known-port guess. A generic web result defers to a more specific
+// port guess, since the credential checkers for web apps (grafana on 3000,
+// minio on 9000) are keyed by the application, not by "http".
+func credServiceKey(si *discovery.ServiceInfo, port int) string {
+	guess := guessServiceByPort(port)
+	if si == nil || si.Service == "" {
+		return guess
+	}
+	if isGenericWeb(si.Service) && guess != "" && !isGenericWeb(guess) {
+		return guess
+	}
+	return si.Service
+}
+
+func isGenericWeb(service string) bool {
+	return service == "http" || service == "https"
+}
+
+// scanBudget is the scan-wide pacing every phase shares: the --rate limiter
+// (nil = unlimited) on new connections and packets, and the global
+// concurrency gate on connections in flight.
+type scanBudget struct {
+	limiter *discovery.RateLimiter
+	gate    chan struct{}
+}
+
+func newScanBudget() scanBudget {
+	return scanBudget{
+		limiter: discovery.NewRateLimiter(scanRate),
+		gate:    make(chan struct{}, max(1, scanConcurrencyLimit())),
+	}
+}
+
+// scanConcurrencyLimit is the global in-flight connection budget:
+// --concurrency when set, else the scanner's ulimit-aware default.
+func scanConcurrencyLimit() int {
+	if scanConcurrency > 0 {
+		return scanConcurrency
+	}
+	return discovery.NewScanner().Concurrency
+}
+
+// paced returns ctx carrying the budget, so every probe, hygiene check and
+// legacy-protocol check dialed under it is rate- and concurrency-bounded.
+func (b scanBudget) paced(ctx context.Context) context.Context {
+	return discovery.WithPacing(ctx, b.limiter, b.gate)
+}
+
 // hostDiscovery is the per-host result of the port-discovery phase: the
 // open ports found, the service observations fed to the CVE engine, the
 // (service, port) candidates fed to the default-credential checker, and
@@ -50,6 +101,9 @@ type hostDiscovery struct {
 	// incomplete marks a host whose port sweep did not finish; it is never
 	// checkpointed, so --resume scans it again.
 	incomplete bool
+	// osGuess is the best-effort OS identification (nil when nothing
+	// pointed anywhere); it is also in findings as an os-detected finding.
+	osGuess *discovery.OSGuess
 }
 
 // scanTargets runs the whole pipeline over every host and returns all
@@ -68,8 +122,14 @@ type hostDiscovery struct {
 // or ports left unreached); the caller fails a CI gate closed on it rather
 // than reporting a truncated scan as clean.
 func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check, compliancePolicy *compliance.Policy) (core.Findings, bool) {
+	// One budget for the whole scan: --rate is a total for host discovery,
+	// port discovery AND the post-discovery probes, not a per-phase or
+	// per-host allowance.
+	budget := newScanBudget()
+
 	if scanPing {
-		live := discovery.FilterAlive(ctx, hosts, 1*time.Second, hostPoolSize(len(hosts)))
+		// Rate only: FilterAlive bounds its own concurrency.
+		live := discovery.FilterAlive(discovery.WithPacing(ctx, budget.limiter, nil), hosts, 1*time.Second, hostPoolSize(len(hosts)))
 		if verbose || len(live) != len(hosts) {
 			fmt.Fprintf(os.Stderr, "groma: host discovery: %d/%d host(s) responded\n", len(live), len(hosts))
 		}
@@ -121,7 +181,7 @@ func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check,
 		}
 	}
 	if len(toScan) > 0 {
-		discovered, incomplete = discoverNative(ctx, toScan)
+		discovered, incomplete = discoverNative(ctx, toScan, budget)
 	} else {
 		discovered = map[string]*hostDiscovery{}
 	}
@@ -149,7 +209,7 @@ func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check,
 		go func(i int, host string, hd *hostDiscovery) {
 			defer wg.Done()
 			defer func() { <-pool }()
-			perHost[i] = analyzeHost(ctx, host, hd, checkList, compliancePolicy)
+			perHost[i] = analyzeHost(budget.paced(ctx), host, hd, checkList, compliancePolicy)
 			if cp != nil && !hd.incomplete {
 				cp.add(host, perHost[i], hd)
 			}
@@ -180,27 +240,9 @@ func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check,
 				allObs = append(allObs, hd.observations...)
 			}
 		}
-		all = append(all, queryNVD(ctx, allObs)...)
-	}
-
-	// Mark version-based findings on distro-packaged hosts as unproven:
-	// distros backport security fixes without bumping the upstream version,
-	// so a version match there is a lead, not a confirmed vulnerability.
-	distroByHost := map[string]string{}
-	for host, hd := range discovered {
-		distroByHost[host] = detectDistro(hd.portResults)
-	}
-	for _, f := range all {
-		// Credentialed-audit findings (Protocol "local") read the real
-		// installed package version, not an unauthenticated banner, so the
-		// backport caveat does not apply — leaving them confirmed is exactly
-		// how --ssh-audit resolves a host the gate would otherwise skip.
-		if f.Protocol == "local" {
-			continue
-		}
-		if distro := distroByHost[f.Host]; distro != "" && isVersionBased(f) {
-			markBackportUnproven(f, distro)
-		}
+		nvdFindings, nvdIncomplete := lookupNVD(ctx, allObs)
+		all = append(all, nvdFindings...)
+		incomplete = incomplete || nvdIncomplete
 	}
 
 	// Collapse the same CVE reported by both a bundled check and NVD.
@@ -243,7 +285,7 @@ func connectTimeoutForRTT(rtt time.Duration) int {
 // port across a sample of the hosts, or 0 if none answer within the cap.
 // The fastest success approximates the base RTT; the connect timeout is
 // then scaled off it.
-func sampleRTT(ctx context.Context, hosts []string) time.Duration {
+func sampleRTT(ctx context.Context, hosts []string, limiter *discovery.RateLimiter) time.Duration {
 	probePorts := []int{443, 80, 22, 8080, 3389, 25}
 	sample := hosts
 	if len(sample) > 4 {
@@ -259,6 +301,9 @@ func sampleRTT(ctx context.Context, hosts []string) time.Duration {
 			wg.Add(1)
 			go func(h string, p int) {
 				defer wg.Done()
+				if limiter.Wait(ctx) != nil {
+					return
+				}
 				start := time.Now()
 				var d net.Dialer
 				conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(h, strconv.Itoa(p)))
@@ -286,9 +331,15 @@ func sampleRTT(ctx context.Context, hosts []string) time.Duration {
 // connection count is bounded regardless of how many hosts are scanned.
 // The second return value is true if any host's scan left ports
 // unreached (context ended early), so the scan is incomplete.
-func discoverNative(ctx context.Context, hosts []string) (map[string]*hostDiscovery, bool) {
+func discoverNative(ctx context.Context, hosts []string, budget scanBudget) (map[string]*hostDiscovery, bool) {
 	ports, err := nativePortList()
 	if err != nil {
+		fmt.Fprintf(os.Stderr, "groma: %v\n", err)
+		return map[string]*hostDiscovery{}, true
+	}
+	// Fail closed on a bad operator rule file: scanning without the rules
+	// the operator asked for would silently under-identify services.
+	if err := discovery.ServicesFileError(); err != nil {
 		fmt.Fprintf(os.Stderr, "groma: %v\n", err)
 		return map[string]*hostDiscovery{}, true
 	}
@@ -302,15 +353,14 @@ func discoverNative(ctx context.Context, hosts []string) (map[string]*hostDiscov
 	// slow host's handshakes or, on a drop-heavy host, spends the whole
 	// budget waiting out filtered ports. It only ever shortens the default,
 	// and only on evidence: if nothing answers the probe, the default stands.
-	base.DialTimeout = nativeDialTimeout(base.DialTimeout, sampleRTT(ctx, hosts))
+	base.DialTimeout = nativeDialTimeout(base.DialTimeout, sampleRTT(ctx, hosts, budget.limiter))
 	if verbose {
 		fmt.Fprintf(os.Stderr, "groma: dial timeout %v, concurrency %d\n", base.DialTimeout, base.Concurrency)
 	}
-	gate := make(chan struct{}, max(1, base.Concurrency))
-	// One shared rate cap across every host (nil/unlimited unless --rate set),
-	// so the limit is a total connections-per-second budget for the scan, not
-	// per host — the same reason the gate is shared.
-	limiter := discovery.NewRateLimiter(scanRate)
+	// One shared gate and rate cap across every host (the limiter is
+	// nil/unlimited unless --rate is set), so both are totals for the scan,
+	// not per host.
+	gate, limiter := budget.gate, budget.limiter
 
 	out := make(map[string]*hostDiscovery, len(hosts))
 	var mu sync.Mutex
@@ -377,20 +427,17 @@ func discoverNative(ctx context.Context, hosts []string) (map[string]*hostDiscov
 					continue
 				}
 				hd.findings = append(hd.findings, r.ToFinding(host))
-				svc := ""
-				if si := r.Fingerprint(); si != nil {
-					svc = strings.ToLower(si.Product)
-				}
-				if svc == "" {
-					svc = guessServiceByPort(r.Port)
-				}
+				svc := credServiceKey(bannerServiceInfo(r), r.Port)
 				hd.svcCandidates = append(hd.svcCandidates, svcCandidate{Port: r.Port, Protocol: "tcp", Service: svc})
 			}
 			hd.observations = checks.ObservationsFromBanners(host, results)
-			enrichWithProbes(scanCtx, host, hd)
+			probeCtx := budget.paced(scanCtx)
+			enrichWithProbes(probeCtx, host, hd)
+			addSMBFindings(probeCtx, host, hd)
 			if scanUDP {
-				addUDPServices(scanCtx, host, hd)
+				addUDPServices(probeCtx, host, hd)
 			}
+			attachOSGuess(host, hd)
 
 			mu.Lock()
 			out[host] = hd
@@ -399,6 +446,19 @@ func discoverNative(ctx context.Context, hosts []string) (map[string]*hostDiscov
 	}
 	wg.Wait()
 	return out, incomplete
+}
+
+// bannerServiceInfo identifies a port from the scan's passive banner grab:
+// the product fingerprint, or failing that the protocol the greeting's
+// syntax reveals (an unnamed SSH server is still ssh).
+func bannerServiceInfo(r discovery.PortResult) *discovery.ServiceInfo {
+	if si := r.Fingerprint(); si != nil {
+		return si
+	}
+	if svc := discovery.ServiceFromBanner(r.Banner); svc != "" {
+		return &discovery.ServiceInfo{Service: svc}
+	}
+	return nil
 }
 
 // synDisabled is set once a SYN scan proves unavailable (no raw sockets), so
@@ -440,6 +500,7 @@ func warnIfNoResponse(host string, results []discovery.PortResult) bool {
 // addUDPServices probes common UDP services and records each one that
 // gives a valid protocol reply as an open udp port, feeding it to the
 // credential checker too (so e.g. SNMP default-community checks can run).
+// The probes take their rate limiter and gate from ctx (see scanBudget.paced).
 func addUDPServices(ctx context.Context, host string, hd *hostDiscovery) {
 	for _, u := range discovery.ProbeUDP(ctx, host, 2*time.Second, nil) {
 		f := core.NewFinding("open_port", core.SeverityInfo)
@@ -448,6 +509,44 @@ func addUDPServices(ctx context.Context, host string, hd *hostDiscovery) {
 		f.Title = fmt.Sprintf("Port %d/udp open (%s)", u.Port, u.Service)
 		hd.findings = append(hd.findings, f)
 		hd.svcCandidates = append(hd.svcCandidates, svcCandidate{Port: u.Port, Protocol: "udp", Service: u.Service})
+	}
+}
+
+// smbInspectTimeout bounds each of the two SMB negotiate exchanges.
+const smbInspectTimeout = 5 * time.Second
+
+// addSMBFindings negotiates SMB (no authentication) on an open 445 and
+// records the dialect, a signing-not-required weakness and SMB1 support.
+func addSMBFindings(ctx context.Context, host string, hd *hostDiscovery) {
+	for _, r := range hd.portResults {
+		if !r.Open || r.Port != discovery.SMBPort {
+			continue
+		}
+		for _, w := range discovery.InspectSMB(ctx, host, r.Port, smbInspectTimeout) {
+			hd.findings = append(hd.findings, weaknessFinding(host, "smb", w))
+		}
+	}
+}
+
+// attachOSGuess derives the host's best-effort OS guess from its open TCP
+// ports (SYN+ACK stack features when the SYN scanner ran, banners, and the
+// products the probes identified) and records it as an informational
+// os-detected finding.
+func attachOSGuess(host string, hd *hostDiscovery) {
+	products := make(map[int]string, len(hd.observations))
+	for _, o := range hd.observations {
+		if o.Protocol == "tcp" || o.Protocol == "" {
+			products[o.Port] = o.Product
+		}
+	}
+	g := discovery.GuessOS(hd.portResults, products)
+	if g == nil {
+		return
+	}
+	hd.osGuess = g
+	hd.findings = append(hd.findings, g.ToFinding(host))
+	if verbose {
+		fmt.Fprintf(os.Stderr, "groma: %s: OS guess %s (confidence %d/100)\n", host, g.Name, g.Confidence)
 	}
 }
 
@@ -475,10 +574,18 @@ func enrichWithProbes(ctx context.Context, host string, hd *hostDiscovery) {
 		fmt.Fprintf(os.Stderr, "groma: %s: active service probes on %d open port(s)\n", host, open)
 	}
 	svcMap := discovery.ProbeResultsSkipping(ctx, host, hd.portResults, identified)
+	// Web ports whose Server header names no application: read the app's
+	// version from its documented public endpoint (bounded, see apps.yaml).
+	discovery.ProbeApps(ctx, host, hd.portResults, svcMap)
 	hd.observations = append(hd.observations, checks.ObservationsFromProbes(host, hd.portResults, svcMap)...)
 	for i, c := range hd.svcCandidates {
-		if si, ok := svcMap[c.Port]; ok && si != nil && si.Product != "" {
-			hd.svcCandidates[i].Service = strings.ToLower(si.Product)
+		if c.Protocol != "tcp" {
+			continue
+		}
+		if si, ok := svcMap[c.Port]; ok && si != nil {
+			if svc := credServiceKey(si, c.Port); svc != "" {
+				hd.svcCandidates[i].Service = svc
+			}
 		}
 	}
 }

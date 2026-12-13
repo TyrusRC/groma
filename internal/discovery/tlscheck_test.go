@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -129,5 +130,100 @@ func TestInspectTLSWeakProtocol(t *testing.T) {
 	ws := InspectTLS(context.Background(), host, port, 3*time.Second)
 	if !codes(ws)["tls-weak-protocol"] {
 		t.Skipf("TLS 1.0/1.1 not negotiable by this Go toolchain (GODEBUG); got %+v", ws)
+	}
+}
+
+// serveTLS accepts connections with cfg and completes each handshake.
+func serveTLS(t *testing.T, cfg *tls.Config) (host string, port int) {
+	t.Helper()
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", cfg)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				_ = c.(*tls.Conn).Handshake()
+				c.Close()
+			}(c)
+		}
+	}()
+	h, p, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ = strconv.Atoi(p)
+	return h, port
+}
+
+func TestInspectTLSLegacyRSAKexOnlyServerStillInspected(t *testing.T) {
+	now := time.Now()
+	_, tlsCert, _ := makeCert(t, "legacy.local", now.AddDate(0, 0, -1), now.AddDate(1, 0, 0), nil, nil)
+	// A legacy appliance: TLS 1.0 only, RSA key exchange only — dropped from
+	// Go's default client suites in 1.22, so a default probe cannot connect.
+	host, port := serveTLS(t, &tls.Config{
+		Certificates: []tls.Certificate{tlsCert},
+		MinVersion:   tls.VersionTLS10,
+		MaxVersion:   tls.VersionTLS10,
+		CipherSuites: []uint16{tls.TLS_RSA_WITH_AES_128_CBC_SHA},
+	})
+	got := codes(InspectTLS(context.Background(), host, port, 3*time.Second))
+	if !got["tls-cert-self-signed"] {
+		t.Skipf("TLS 1.0 not negotiable by this Go toolchain (GODEBUG); got %v", got)
+	}
+	if !got["tls-weak-protocol"] {
+		t.Errorf("TLS 1.0-only server must be reported, got %v", got)
+	}
+}
+
+func TestInspectTLSWeakCipher(t *testing.T) {
+	now := time.Now()
+	_, tlsCert, _ := makeCert(t, "weak.local", now.AddDate(0, 0, -1), now.AddDate(1, 0, 0), nil, nil)
+	host, port := serveTLS(t, &tls.Config{
+		Certificates: []tls.Certificate{tlsCert},
+		MaxVersion:   tls.VersionTLS12,
+		CipherSuites: []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, tls.TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA},
+	})
+	ws := InspectTLS(context.Background(), host, port, 3*time.Second)
+	var detail string
+	for _, w := range ws {
+		if w.Code == "tls-weak-cipher" {
+			detail = w.Detail
+		}
+	}
+	if !strings.Contains(detail, "3DES") {
+		t.Errorf("3DES acceptance must be reported, got %+v", ws)
+	}
+}
+
+func TestInspectTLSModernServerHasNoWeakCipher(t *testing.T) {
+	srv := httptest.NewTLSServer(nil)
+	defer srv.Close()
+	host, portStr, _ := net.SplitHostPort(srv.Listener.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	if got := codes(InspectTLS(context.Background(), host, port, 3*time.Second)); got["tls-weak-cipher"] || got["tls-weak-protocol"] {
+		t.Errorf("default Go server must be clean on protocol/cipher, got %v", got)
+	}
+}
+
+func TestHostnameMismatch(t *testing.T) {
+	now := time.Now()
+	leaf, _, _ := makeCert(t, "other.example\x1b[31m", now.AddDate(0, 0, -1), now.AddDate(1, 0, 0), nil, nil)
+	if _, ok := hostnameMismatch(443, "127.0.0.1", leaf); ok {
+		t.Error("an IP target must never be reported as a hostname mismatch")
+	}
+	w, ok := hostnameMismatch(443, "www.example.com", leaf)
+	if !ok || w.Code != "tls-cert-hostname-mismatch" {
+		t.Fatalf("mismatch not reported: %+v", w)
+	}
+	if strings.ContainsRune(w.Detail, 0x1b) {
+		t.Errorf("certificate names must be sanitized: %q", w.Detail)
+	}
+
+	leaf.DNSNames = []string{"*.example.com"}
+	if _, ok := hostnameMismatch(443, "www.example.com", leaf); ok {
+		t.Error("a wildcard SAN covering the host is not a mismatch")
 	}
 }

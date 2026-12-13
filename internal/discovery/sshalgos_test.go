@@ -142,3 +142,35 @@ func TestInspectSSHNonSSHPortIsSilent(t *testing.T) {
 		t.Errorf("non-SSH port must yield no findings, got %+v", ws)
 	}
 }
+
+func TestInspectSSHBoundsPreambleLines(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		chunk := make([]byte, 4096)
+		for i := range chunk {
+			chunk[i] = 'A'
+		}
+		for i := 0; i < 4096; i++ { // 16 MiB without a newline
+			if _, err := c.Write(chunk); err != nil {
+				return
+			}
+		}
+	}()
+	port := ln.Addr().(*net.TCPAddr).Port
+	start := time.Now()
+	if ws := InspectSSH(context.Background(), "127.0.0.1", port, 3*time.Second); ws != nil {
+		t.Errorf("non-SSH stream must be silent: %+v", ws)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Error("an overlong line must be rejected promptly, not read to the deadline")
+	}
+}

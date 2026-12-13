@@ -9,7 +9,7 @@ import (
 func TestBuildSYNHasValidChecksumAndFields(t *testing.T) {
 	src, dst := netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("198.51.100.7")
 	seg := buildSYN(src, dst, 41000, 443, 0xdeadbeef)
-	if len(seg) != 24 || seg[12]>>4 != 6 || seg[13] != tcpFlagSYN {
+	if len(seg) != 40 || seg[12]>>4 != 10 || seg[13] != tcpFlagSYN {
 		t.Fatalf("bad header: % x", seg)
 	}
 	if binary.BigEndian.Uint16(seg[0:]) != 41000 || binary.BigEndian.Uint16(seg[2:]) != 443 || binary.BigEndian.Uint32(seg[4:]) != 0xdeadbeef {

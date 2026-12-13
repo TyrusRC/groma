@@ -5,10 +5,13 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/TyrusRC/groma/internal/netutil"
 )
 
 const (
@@ -19,6 +22,14 @@ const (
 	// tlsGreetingWait is how long to wait for a server-first greeting after
 	// a completed TLS handshake before falling back to an HTTP request.
 	tlsGreetingWait = 1500 * time.Millisecond
+
+	// maxProbeLine caps one line of a probe reply, maxProbeHeaderLines the
+	// header lines read from an HTTP reply, and maxProbeReadBytes the total
+	// read from any one probe connection: a hostile service must not be able
+	// to stream an unbounded reply into memory.
+	maxProbeLine        = 4096
+	maxProbeHeaderLines = 100
+	maxProbeReadBytes   = 64 << 10
 )
 
 // webTLSPorts are implicit-TLS ports that carry HTTP, where the server never
@@ -58,8 +69,13 @@ func ProbeResultsSkipping(ctx context.Context, host string, results []PortResult
 		if !results[i].Open || skip[results[i].Port] {
 			continue
 		}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			wg.Wait()
+			return services
+		}
 		wg.Add(1)
-		sem <- struct{}{}
 		go func(r *PortResult) {
 			defer wg.Done()
 			defer func() { <-sem }()
@@ -118,57 +134,78 @@ func probePort(ctx context.Context, host string, r *PortResult) *ServiceInfo {
 		return si
 	}
 
-	// Phase 5: Fall back to port-based guess.
+	// Phase 5: a silent port that is not HTTP or TLS may still be a
+	// client-first service on a non-default port (Redis on 6380, PostgreSQL
+	// on 5433). A port that sent any greeting is server-first, so skip it.
+	if r.Banner == "" {
+		if si := probeClientFirstAnyPort(ctx, addr, r); si != nil {
+			return si
+		}
+	}
+
+	// Phase 6: Fall back to port-based guess.
 	svc := FingerprintByPort(r.Port)
 	if svc != "" {
-		return &ServiceInfo{Product: svc}
+		return &ServiceInfo{Product: svc, Service: svc}
 	}
 	return nil
 }
 
+// dialProbe opens a paced probe connection (see WithPacing).
+func dialProbe(ctx context.Context, addr string) (net.Conn, error) {
+	return DialTCP(ctx, addr, probeTimeout)
+}
+
+// limitedReader bounds everything read from a probe connection.
+func limitedReader(conn net.Conn) *bufio.Reader {
+	return bufio.NewReader(io.LimitReader(conn, maxProbeReadBytes))
+}
+
 // probeNull connects and waits for a spontaneous banner.
 func probeNull(ctx context.Context, addr string, r *PortResult) *ServiceInfo {
-	dialCtx, cancel := context.WithTimeout(ctx, probeTimeout)
-	defer cancel()
-	conn, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", addr)
+	conn, err := dialProbe(ctx, addr)
 	if err != nil {
 		return nil
 	}
 	defer conn.Close()
-	conn.SetReadDeadline(time.Now().Add(probeBannerWait))
+	_ = conn.SetReadDeadline(time.Now().Add(probeBannerWait))
 
-	reader := bufio.NewReader(conn)
-	line, _ := reader.ReadString('\n')
+	line, _ := netutil.ReadLineLimited(limitedReader(conn), maxProbeLine)
 	banner := trimBanner(line)
-	if banner != "" {
-		r.Banner = banner
-		return FingerprintBanner(banner)
+	if banner == "" {
+		return nil
+	}
+	r.Banner = banner
+	if si := FingerprintBanner(banner); si != nil {
+		return si
+	}
+	// An unnamed implementation of a recognised protocol still tells the
+	// credential checker which protocol to speak.
+	if svc := ServiceFromBanner(banner); svc != "" {
+		return &ServiceInfo{Service: svc}
 	}
 	return nil
 }
 
 // probeHTTP sends an HTTP GET request and parses the response.
 func probeHTTP(ctx context.Context, addr string, r *PortResult) *ServiceInfo {
-	dialCtx, cancel := context.WithTimeout(ctx, probeTimeout)
-	defer cancel()
-	conn, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", addr)
+	conn, err := dialProbe(ctx, addr)
 	if err != nil {
 		return nil
 	}
 	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(probeTimeout))
+	_ = conn.SetDeadline(time.Now().Add(probeTimeout))
 
-	host, _, _ := net.SplitHostPort(addr)
-	req := fmt.Sprintf("GET / HTTP/1.0\r\nHost: %s\r\nUser-Agent: groma/1.0\r\nAccept: */*\r\n\r\n", host)
+	req := httpProbeRequest(hostFromAddr(addr))
 	if _, err := conn.Write([]byte(req)); err != nil {
 		return nil
 	}
 
-	reader := bufio.NewReader(conn)
-	var serverHeader string
-	var poweredBy string
-	for {
-		line, err := reader.ReadString('\n')
+	reader := limitedReader(conn)
+	var serverHeader, poweredBy string
+	sawHTTP := false
+	for i := 0; i < maxProbeHeaderLines; i++ {
+		line, err := netutil.ReadLineLimited(reader, maxProbeLine)
 		if err != nil {
 			break
 		}
@@ -176,55 +213,74 @@ func probeHTTP(ctx context.Context, addr string, r *PortResult) *ServiceInfo {
 		if line == "" {
 			break // end of headers
 		}
+		if i == 0 && strings.HasPrefix(line, "HTTP/") {
+			sawHTTP = true
+		}
 		lower := strings.ToLower(line)
 		if strings.HasPrefix(lower, "server:") {
-			serverHeader = strings.TrimSpace(line[7:])
+			serverHeader = trimBanner(line[7:])
 		}
 		if strings.HasPrefix(lower, "x-powered-by:") {
-			poweredBy = strings.TrimSpace(line[13:])
+			poweredBy = trimBanner(line[13:])
 		}
 	}
 
 	if serverHeader != "" {
-		// Try to fingerprint from the Server header.
-		if si := FingerprintBanner("Server: " + serverHeader); si != nil {
-			r.Banner = "Server: " + serverHeader
+		r.Banner = "Server: " + serverHeader
+		if si := FingerprintBanner(r.Banner); si != nil {
+			return si
+		}
+		// A generic or proxy Server header can hide the application that a
+		// recognised X-Powered-By (PHP/8.1.2, Express) names precisely.
+		if si := fingerprintPoweredBy(poweredBy); si != nil {
 			return si
 		}
 		// Even without a match, record it.
-		r.Banner = "Server: " + serverHeader
-		return &ServiceInfo{Product: serverHeader}
+		return &ServiceInfo{Product: serverHeader, Service: "http"}
 	}
 	if poweredBy != "" {
-		return &ServiceInfo{Product: poweredBy}
+		r.Banner = "X-Powered-By: " + poweredBy
+		if si := fingerprintPoweredBy(poweredBy); si != nil {
+			return si
+		}
+		return &ServiceInfo{Product: poweredBy, Service: "http"}
+	}
+	if sawHTTP {
+		// An HTTP server that names no product: keep the well-known port's
+		// application name (grafana on 3000) as the product, as before.
+		product := FingerprintByPort(r.Port)
+		if product == "" {
+			product = "http"
+		}
+		return &ServiceInfo{Product: product, Service: "http"}
 	}
 	return nil
 }
 
 // probeTLS tries a TLS handshake. If it succeeds, the port serves TLS.
-func probeTLS(ctx context.Context, addr string, r *PortResult) *ServiceInfo {
-	dialCtx, cancel := context.WithTimeout(ctx, probeTimeout)
-	defer cancel()
-	conn, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", addr)
+func probeTLS(ctx context.Context, addr string, r *PortResult) (si *ServiceInfo) {
+	conn, err := dialProbe(ctx, addr)
 	if err != nil {
 		return nil
 	}
 	defer conn.Close()
 
-	tlsConn := tls.Client(conn, &tls.Config{
-		InsecureSkipVerify: true,
-		ServerName:         hostFromAddr(addr),
-	})
-	tlsConn.SetDeadline(time.Now().Add(probeTimeout))
+	tlsConn := tls.Client(conn, inspectionTLSConfig(hostFromAddr(addr), tls.VersionTLS10, 0))
+	_ = tlsConn.SetDeadline(time.Now().Add(probeTimeout))
 
 	if err := tlsConn.Handshake(); err != nil {
 		return nil
 	}
 	defer tlsConn.Close()
+	defer func() {
+		if si != nil {
+			si.TLS = true
+		}
+	}()
 
 	state := tlsConn.ConnectionState()
 	if len(state.PeerCertificates) > 0 {
-		cn := state.PeerCertificates[0].Subject.CommonName
+		cn := netutil.SanitizeText(state.PeerCertificates[0].Subject.CommonName, 0)
 		if cn != "" {
 			r.Banner = "TLS CN: " + cn
 		}
@@ -235,29 +291,31 @@ func probeTLS(ctx context.Context, addr string, r *PortResult) *ServiceInfo {
 	// request to a mail server is both noise and what used to mislabel
 	// every such port as "https".
 	// Known web-TLS ports wait for the client, so skip the greeting wait there.
-	reader := bufio.NewReader(tlsConn)
+	reader := limitedReader(tlsConn)
 	if !webTLSPorts[r.Port] {
 		_ = tlsConn.SetReadDeadline(time.Now().Add(tlsGreetingWait))
-		if greeting, _ := reader.ReadString('\n'); strings.TrimSpace(greeting) != "" {
-			r.Banner = trimBanner(greeting)
+		greeting, _ := netutil.ReadLineLimited(reader, maxProbeLine)
+		if g := trimBanner(greeting); g != "" {
+			r.Banner = g
 			if si := FingerprintBanner(r.Banner); si != nil {
 				return si
 			}
-			return &ServiceInfo{Product: tlsPortLabel(r.Port, "tls")}
+			label := tlsPortLabel(r.Port, "tls")
+			return &ServiceInfo{Product: label, Service: label}
 		}
 	}
 
 	// No greeting: try HTTP over TLS.
 	_ = tlsConn.SetDeadline(time.Now().Add(probeTimeout))
-	host := hostFromAddr(addr)
-	req := fmt.Sprintf("GET / HTTP/1.0\r\nHost: %s\r\nUser-Agent: groma/1.0\r\nAccept: */*\r\n\r\n", host)
+	req := httpProbeRequest(hostFromAddr(addr))
+	label := tlsPortLabel(r.Port, "tls")
 	if _, err := tlsConn.Write([]byte(req)); err != nil {
-		return &ServiceInfo{Product: tlsPortLabel(r.Port, "tls")}
+		return &ServiceInfo{Product: label, Service: label}
 	}
 
 	isHTTP := false
-	for {
-		line, err := reader.ReadString('\n')
+	for i := 0; i < maxProbeHeaderLines; i++ {
+		line, err := netutil.ReadLineLimited(reader, maxProbeLine)
 		if err != nil {
 			break
 		}
@@ -269,18 +327,21 @@ func probeTLS(ctx context.Context, addr string, r *PortResult) *ServiceInfo {
 			break
 		}
 		if strings.HasPrefix(strings.ToLower(line), "server:") {
-			serverHeader := strings.TrimSpace(line[7:])
+			serverHeader := trimBanner(line[7:])
 			r.Banner = "Server: " + serverHeader
-			if si := FingerprintBanner("Server: " + serverHeader); si != nil {
+			if si := FingerprintBanner(r.Banner); si != nil {
+				if si.Service == "http" {
+					si.Service = "https"
+				}
 				return si
 			}
-			return &ServiceInfo{Product: serverHeader}
+			return &ServiceInfo{Product: serverHeader, Service: "https"}
 		}
 	}
 	if isHTTP {
-		return &ServiceInfo{Product: "https"}
+		return &ServiceInfo{Product: "https", Service: "https"}
 	}
-	return &ServiceInfo{Product: tlsPortLabel(r.Port, "tls")}
+	return &ServiceInfo{Product: label, Service: label}
 }
 
 // tlsPortLabel names a TLS service that gave no identifying banner: the
@@ -291,6 +352,29 @@ func tlsPortLabel(port int, fallback string) string {
 		return name
 	}
 	return fallback
+}
+
+// fingerprintPoweredBy identifies an X-Powered-By header value, or nil.
+func fingerprintPoweredBy(value string) *ServiceInfo {
+	if value == "" {
+		return nil
+	}
+	return FingerprintBanner("X-Powered-By: " + value)
+}
+
+// httpProbeRequest is the minimal GET every HTTP probe sends. An IPv6
+// literal must be bracketed in the Host header (RFC 7230 section 5.4); a
+// bare "::1" is a malformed request some servers reject outright.
+func httpProbeRequest(host string) string {
+	if strings.Contains(host, ":") {
+		// The zone ("%eth0") is local routing information, not part of the
+		// authority a server knows itself by.
+		if i := strings.IndexByte(host, '%'); i >= 0 {
+			host = host[:i]
+		}
+		host = "[" + host + "]"
+	}
+	return fmt.Sprintf("GET / HTTP/1.0\r\nHost: %s\r\nUser-Agent: groma/1.0\r\nAccept: */*\r\n\r\n", host)
 }
 
 func hostFromAddr(addr string) string {

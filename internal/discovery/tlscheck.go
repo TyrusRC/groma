@@ -3,12 +3,19 @@ package discovery
 import (
 	"bytes"
 	"context"
+	"crypto/dsa" //nolint:staticcheck // only to recognise DSA certificate keys
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
 	"net"
 	"strconv"
+	"strings"
 	"time"
+
+	"github.com/TyrusRC/groma/internal/netutil"
 )
 
 // Weakness is one actively-proven configuration weakness found on an open
@@ -22,22 +29,32 @@ type Weakness struct {
 	Detail string
 }
 
-// InspectTLS reports TLS/SSL weaknesses on one port. It only emits what it
-// actively observes: an expired / not-yet-valid / self-signed certificate,
-// and support for a deprecated protocol version (TLS 1.0 / 1.1). If the
-// port does not complete a TLS handshake at all, it returns nil — a plain
-// TCP service is not a finding. SSLv3 is not probed because Go's TLS stack
-// can no longer negotiate it, so its absence here is a tool limit, not a
-// clean result.
+// InspectTLS reports TLS/SSL weaknesses on one port, preceded by one
+// informational "tls-info" entry (negotiated version, cipher, ALPN, key and
+// signature). It only emits what it actively observes: an expired /
+// not-yet-valid / self-signed certificate, a weak certificate key (RSA/DSA
+// under 2048 bits) or signature (MD5/SHA-1, CA-signed certificates only),
+// a certificate that does not cover the scanned hostname, support for a
+// deprecated protocol version (TLS 1.0 / 1.1), and acceptance of a weak
+// cipher suite (RC4, 3DES). If the port does not complete a TLS handshake
+// at all, it returns nil — a plain TCP service is not a finding.
+//
+// Tool limits, not clean results: SSLv3, export and NULL suites are not
+// probed because Go's TLS stack cannot negotiate them at all.
 func InspectTLS(ctx context.Context, host string, port int, timeout time.Duration) []Weakness {
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
 
-	leaf := grabLeafCert(ctx, addr, host, timeout)
-	if leaf == nil {
+	state, ok := tlsHandshake(ctx, addr, host, tls.VersionTLS10, 0, nil, timeout)
+	if !ok || len(state.PeerCertificates) == 0 {
 		return nil // not a TLS port (or unreachable) — nothing to report
 	}
+	leaf := state.PeerCertificates[0]
 
-	weaknesses := evaluateCert(port, leaf, time.Now())
+	weaknesses := []Weakness{tlsInfo(port, state, negotiatedALPN(ctx, addr, host, timeout))}
+	weaknesses = append(weaknesses, evaluateCert(port, leaf, time.Now())...)
+	if w, ok := hostnameMismatch(port, host, leaf); ok {
+		weaknesses = append(weaknesses, w)
+	}
 
 	// A server that negotiates TLS 1.0 or 1.1 is a confirmed weak-protocol
 	// finding. Probe each version explicitly (Min==Max) so success proves
@@ -50,15 +67,94 @@ func InspectTLS(ctx context.Context, host string, port int, timeout time.Duratio
 		{tls.VersionTLS10, "TLS 1.0"},
 		{tls.VersionTLS11, "TLS 1.1"},
 	} {
-		if tlsVersionSupported(ctx, addr, host, v.ver, timeout) {
-			weaknesses = append(weaknesses, Weakness{
-				Port:   port,
-				Code:   "tls-weak-protocol",
-				Detail: "server negotiates deprecated " + v.name,
-			})
+		state, ok := tlsHandshake(ctx, addr, host, v.ver, v.ver, nil, timeout)
+		if !ok {
+			continue
 		}
+		weaknesses = append(weaknesses, Weakness{
+			Port:   port,
+			Code:   "tls-weak-protocol",
+			Detail: fmt.Sprintf("server negotiates deprecated %s (cipher %s)", v.name, tls.CipherSuiteName(state.CipherSuite)),
+		})
+	}
+
+	if accepted := weakCiphersAccepted(ctx, addr, host, timeout); len(accepted) > 0 {
+		weaknesses = append(weaknesses, Weakness{
+			Port:   port,
+			Code:   "tls-weak-cipher",
+			Detail: "server accepts weak cipher suite(s): " + strings.Join(accepted, ", "),
+		})
 	}
 	return weaknesses
+}
+
+// weakCipherSuites are the broken suites Go can still offer: RC4 (biased
+// keystream, RFC 7465) and 3DES (64-bit block, Sweet32).
+var weakCipherSuites = func() []uint16 {
+	var ids []uint16
+	for _, cs := range tls.InsecureCipherSuites() {
+		if strings.Contains(cs.Name, "_RC4_") || strings.Contains(cs.Name, "_3DES_") {
+			ids = append(ids, cs.ID)
+		}
+	}
+	return ids
+}()
+
+// weakCiphersAccepted offers only weak suites and records which one the
+// server picks, then removes it and offers the rest again, so every weak
+// suite the server accepts is listed. Bounded by len(weakCipherSuites)+1
+// handshakes.
+func weakCiphersAccepted(ctx context.Context, addr, host string, timeout time.Duration) []string {
+	offer := append([]uint16(nil), weakCipherSuites...)
+	var accepted []string
+	for len(offer) > 0 && ctx.Err() == nil {
+		state, ok := tlsHandshake(ctx, addr, host, tls.VersionTLS10, tls.VersionTLS12, offer, timeout)
+		if !ok {
+			break
+		}
+		idx := -1
+		for i, id := range offer {
+			if id == state.CipherSuite {
+				idx = i
+			}
+		}
+		if idx < 0 {
+			break // the server picked something we did not offer: never trust it
+		}
+		accepted = append(accepted, tls.CipherSuiteName(state.CipherSuite))
+		offer = append(offer[:idx], offer[idx+1:]...)
+	}
+	return accepted
+}
+
+// hostnameMismatch reports a certificate that does not cover the scanned
+// name. Only a hostname target is checked: scanning by IP says nothing
+// about which name clients use, so a mismatch there is not evidence.
+func hostnameMismatch(port int, host string, leaf *x509.Certificate) (Weakness, bool) {
+	if host == "" || net.ParseIP(host) != nil {
+		return Weakness{}, false
+	}
+	if leaf.VerifyHostname(host) == nil {
+		return Weakness{}, false
+	}
+	const maxListedNames = 10
+	source := leaf.DNSNames
+	if len(source) == 0 && leaf.Subject.CommonName != "" {
+		source = []string{leaf.Subject.CommonName}
+	}
+	names := make([]string, 0, min(len(source), maxListedNames)+1)
+	for i, n := range source {
+		if i == maxListedNames {
+			names = append(names, "...")
+			break
+		}
+		names = append(names, netutil.SanitizeText(n, 0))
+	}
+	return Weakness{
+		Port:   port,
+		Code:   "tls-cert-hostname-mismatch",
+		Detail: fmt.Sprintf("certificate does not cover %s (names: %s)", host, strings.Join(names, ", ")),
+	}, true
 }
 
 // evaluateCert checks a leaf certificate for validity-window and
@@ -86,7 +182,111 @@ func evaluateCert(port int, leaf *x509.Certificate, now time.Time) []Weakness {
 			Detail: "certificate is self-signed (issuer equals subject and self-signature verifies)",
 		})
 	}
+	if desc, weak := weakPublicKey(leaf); weak {
+		w = append(w, Weakness{
+			Port:   port,
+			Code:   "tls-cert-weak-key",
+			Detail: "certificate public key is " + desc + " (minimum 2048-bit RSA/DSA)",
+		})
+	}
+	// A self-issued certificate's own signature carries no trust (nothing
+	// verifies it against an issuer), so its algorithm is not a finding. The
+	// DN comparison alone decides here: Go refuses to verify SHA-1
+	// signatures, so isSelfSigned cannot recognise a SHA-1 self-signed one.
+	if !bytes.Equal(leaf.RawSubject, leaf.RawIssuer) && weakSignatureAlgorithms[leaf.SignatureAlgorithm] {
+		w = append(w, Weakness{
+			Port:   port,
+			Code:   "tls-cert-weak-signature",
+			Detail: "certificate is signed with " + leaf.SignatureAlgorithm.String() + " (collision-prone hash)",
+		})
+	}
 	return w
+}
+
+// minFiniteFieldKeyBits is the smallest acceptable RSA/DSA modulus (NIST SP
+// 800-131A, CA/Browser Forum baseline requirements).
+const minFiniteFieldKeyBits = 2048
+
+// weakSignatureAlgorithms are certificate signatures over a hash with
+// practical collision attacks (MD2, MD5, SHA-1).
+var weakSignatureAlgorithms = map[x509.SignatureAlgorithm]bool{
+	x509.MD2WithRSA:    true,
+	x509.MD5WithRSA:    true,
+	x509.SHA1WithRSA:   true,
+	x509.DSAWithSHA1:   true,
+	x509.ECDSAWithSHA1: true,
+}
+
+// weakPublicKey reports a certificate key below minFiniteFieldKeyBits, with
+// a description such as "RSA 1024-bit". Elliptic-curve keys Go can parse
+// (P-224 and up, Ed25519) are not flagged.
+func weakPublicKey(c *x509.Certificate) (string, bool) {
+	desc, bits := publicKeyDesc(c)
+	switch c.PublicKey.(type) {
+	case *rsa.PublicKey, *dsa.PublicKey: //nolint:staticcheck // DSA is inspected, never used
+		return desc, bits > 0 && bits < minFiniteFieldKeyBits
+	}
+	return desc, false
+}
+
+// publicKeyDesc names a certificate's key type and size ("RSA 2048-bit").
+func publicKeyDesc(c *x509.Certificate) (string, int) {
+	switch k := c.PublicKey.(type) {
+	case *rsa.PublicKey:
+		bits := k.N.BitLen()
+		return fmt.Sprintf("RSA %d-bit", bits), bits
+	case *dsa.PublicKey: //nolint:staticcheck // DSA is inspected, never used
+		bits := k.P.BitLen()
+		return fmt.Sprintf("DSA %d-bit", bits), bits
+	case *ecdsa.PublicKey:
+		bits := k.Curve.Params().BitSize
+		return fmt.Sprintf("ECDSA %d-bit (%s)", bits, k.Curve.Params().Name), bits
+	case ed25519.PublicKey:
+		return "Ed25519", 256
+	}
+	return c.PublicKeyAlgorithm.String(), 0
+}
+
+// tlsInfo is the informational summary of a TLS port: the highest version
+// the server negotiates with a client offering up to TLS 1.3, the cipher,
+// the ALPN protocol (if any) and the certificate's key and signature. It is
+// observed, not a weakness, and is mapped to severity info.
+func tlsInfo(port int, state tls.ConnectionState, alpn string) Weakness {
+	leaf := state.PeerCertificates[0]
+	key, _ := publicKeyDesc(leaf)
+	if alpn == "" {
+		alpn = "none"
+	}
+	return Weakness{
+		Port: port,
+		Code: "tls-info",
+		Detail: fmt.Sprintf("negotiated %s (%s); ALPN %s; certificate %s, signed %s",
+			tls.VersionName(state.Version), tls.CipherSuiteName(state.CipherSuite),
+			netutil.SanitizeText(alpn, 32), key, leaf.SignatureAlgorithm),
+	}
+}
+
+// alpnOffer is what a browser would offer. ALPN gets its own handshake: a
+// server with no protocol in common may abort it, which must not cost the
+// certificate inspection above.
+var alpnOffer = []string{"h2", "http/1.1"}
+
+// negotiatedALPN returns the ALPN protocol the server selects from
+// alpnOffer, or "" when it selects none or the handshake fails.
+func negotiatedALPN(ctx context.Context, addr, host string, timeout time.Duration) string {
+	conn, err := DialTCP(ctx, addr, timeout)
+	if err != nil {
+		return ""
+	}
+	defer conn.Close()
+	cfg := inspectionTLSConfig(host, tls.VersionTLS10, 0)
+	cfg.NextProtos = alpnOffer
+	tlsConn := tls.Client(conn, cfg)
+	_ = tlsConn.SetDeadline(time.Now().Add(timeout))
+	if err := tlsConn.Handshake(); err != nil {
+		return ""
+	}
+	return tlsConn.ConnectionState().NegotiatedProtocol
 }
 
 // isSelfSigned is true only when the issuer DN equals the subject DN AND
@@ -100,47 +300,55 @@ func isSelfSigned(c *x509.Certificate) bool {
 	return c.CheckSignature(c.SignatureAlgorithm, c.RawTBSCertificate, c.Signature) == nil
 }
 
-// grabLeafCert completes one permissive handshake (any TLS >= 1.0) and
-// returns the leaf certificate, or nil if the port is not TLS / unreachable.
-func grabLeafCert(ctx context.Context, addr, host string, timeout time.Duration) *x509.Certificate {
-	state, ok := tlsHandshake(ctx, addr, host, tls.VersionTLS10, 0, timeout)
-	if !ok || len(state.PeerCertificates) == 0 {
-		return nil
+// allCipherSuites is every TLS 1.0-1.2 suite Go implements, secure and
+// insecure. Go 1.22+ dropped RSA key exchange and 3DES from the default
+// client list, so a TLS 1.0-only legacy server would fail the handshake
+// and its weak-protocol and certificate findings would go unreported;
+// offering everything is what an inspection probe needs.
+var allCipherSuites = func() []uint16 {
+	var ids []uint16
+	for _, cs := range tls.CipherSuites() {
+		ids = append(ids, cs.ID)
 	}
-	return state.PeerCertificates[0]
-}
+	for _, cs := range tls.InsecureCipherSuites() {
+		ids = append(ids, cs.ID)
+	}
+	return ids
+}()
 
-// tlsVersionSupported reports whether the server completes a handshake
-// pinned to exactly version v.
-func tlsVersionSupported(ctx context.Context, addr, host string, v uint16, timeout time.Duration) bool {
-	_, ok := tlsHandshake(ctx, addr, host, v, v, timeout)
-	return ok
+// inspectionTLSConfig is the client config for every inspection probe:
+// verification off (groma reports what the server serves, it never trusts
+// it), all suites offered, version bounded by [min,max] (max 0 = default).
+func inspectionTLSConfig(serverName string, min, max uint16) *tls.Config {
+	cfg := &tls.Config{
+		InsecureSkipVerify: true, //nolint:gosec // inspection probe: groma reports what the server serves, never trusts it
+		ServerName:         serverName,
+		MinVersion:         min,
+		CipherSuites:       allCipherSuites,
+	}
+	if max != 0 {
+		cfg.MaxVersion = max
+	}
+	return cfg
 }
 
 // tlsHandshake dials addr and attempts a TLS handshake bounded by [min,max]
-// (max == 0 means the library default). Certificate verification is
-// disabled on purpose: groma inspects whatever the server presents, it does
-// not trust it. Returns the connection state and whether the handshake
+// (max == 0 means the library default), offering suites (nil = every
+// suite). Returns the connection state and whether the handshake
 // succeeded.
-func tlsHandshake(ctx context.Context, addr, host string, min, max uint16, timeout time.Duration) (tls.ConnectionState, bool) {
-	dialCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	conn, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", addr)
+func tlsHandshake(ctx context.Context, addr, host string, min, max uint16, suites []uint16, timeout time.Duration) (tls.ConnectionState, bool) {
+	conn, err := DialTCP(ctx, addr, timeout)
 	if err != nil {
 		return tls.ConnectionState{}, false
 	}
 	defer conn.Close()
 
-	cfg := &tls.Config{
-		InsecureSkipVerify: true, //nolint:gosec // inspection probe: groma reports what the server serves, never trusts it
-		ServerName:         host,
-		MinVersion:         min,
-	}
-	if max != 0 {
-		cfg.MaxVersion = max
+	cfg := inspectionTLSConfig(host, min, max)
+	if suites != nil {
+		cfg.CipherSuites = suites
 	}
 	tlsConn := tls.Client(conn, cfg)
-	tlsConn.SetDeadline(time.Now().Add(timeout))
+	_ = tlsConn.SetDeadline(time.Now().Add(timeout))
 	if err := tlsConn.Handshake(); err != nil {
 		return tls.ConnectionState{}, false
 	}

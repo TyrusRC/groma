@@ -24,7 +24,26 @@ var ErrSYNUnavailable = errors.New("SYN scan unavailable")
 // replies.
 const synSettle = 1500 * time.Millisecond
 
-// ScanSYN is a half-open scan: it sends a bare SYN to each port and
+// defaultSYNRate caps SYN probes per second, across every host, when no
+// --rate is set: a raw sender is otherwise limited only by the NIC, and an
+// unpaced burst overruns the local send queue, upstream buffers and the
+// target's SYN-flood defences alike.
+const defaultSYNRate = 20000
+
+var defaultSYNLimiter = NewRateLimiter(defaultSYNRate)
+
+// Transient-send backoff: ENOBUFS/EAGAIN mean the local queue is full, not
+// that the scan is broken, so wait for it to drain instead of aborting.
+const (
+	sendBackoffInitial = time.Millisecond
+	sendBackoffMax     = 200 * time.Millisecond
+	sendMaxRetries     = 8
+)
+
+// synRecvBuffer is the shared receive socket's buffer request.
+const synRecvBuffer = 8 << 20
+
+// ScanSYN is a half-open scan: it sends a SYN to each port and
 // classifies the reply (SYN+ACK open, RST closed, silence filtered) without
 // completing a handshake, which is faster and lighter than connect()
 // because no socket or file descriptor is held per port. Open ports are
@@ -34,6 +53,13 @@ const synSettle = 1500 * time.Millisecond
 // Replies are validated against a per-scan secret cookie in the sequence
 // number, so unrelated or spoofed packets cannot add ports. Unanswered ports
 // are re-probed Retries times (the same lost-packet handling as connect).
+// All concurrent scans share one raw send and one raw receive socket; the
+// receiver routes each reply by its source address and our source port.
+// Each open port's first SYN+ACK is kept in PortResult.Stack for GuessOS.
+//
+// IPv4 only: an IPv6 target (literal, or a name with no A record) returns
+// ErrSYNUnavailable and the caller falls back to the connect scanner, which
+// handles IPv6 fully.
 func (s *Scanner) ScanSYN(ctx context.Context, host string, ports []int) ([]PortResult, error) {
 	if len(ports) == 0 {
 		ports = DefaultPorts
@@ -47,27 +73,16 @@ func (s *Scanner) ScanSYN(ctx context.Context, host string, ports []int) ([]Port
 		return nil, fmt.Errorf("%w: no route: %v", ErrSYNUnavailable, err)
 	}
 
-	sendFD, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_RAW, syscall.IPPROTO_TCP)
+	eng, err := acquireSYNEngine()
 	if err != nil {
-		return nil, fmt.Errorf("%w: raw socket: %v (needs root or CAP_NET_RAW)", ErrSYNUnavailable, err)
+		return nil, err
 	}
-	defer syscall.Close(sendFD)
-	recvFD, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_RAW, syscall.IPPROTO_TCP)
-	if err != nil {
-		return nil, fmt.Errorf("%w: raw socket: %v", ErrSYNUnavailable, err)
-	}
-	defer syscall.Close(recvFD)
-	_ = syscall.SetsockoptInt(recvFD, syscall.SOL_SOCKET, syscall.SO_RCVBUF, 8<<20)
+	defer releaseSYNEngine()
 
 	secret := make([]byte, 16)
 	if _, err := rand.Read(secret); err != nil {
 		return nil, err
 	}
-	var srcPortRaw [2]byte
-	if _, err := rand.Read(srcPortRaw[:]); err != nil {
-		return nil, err
-	}
-	srcPort := 40000 + binary.BigEndian.Uint16(srcPortRaw[:])%20000
 
 	results := make([]PortResult, len(ports))
 	index := make(map[uint16]int, len(ports))
@@ -78,49 +93,39 @@ func (s *Scanner) ScanSYN(ctx context.Context, host string, ports []int) ([]Port
 
 	var mu sync.Mutex
 	answered := make([]bool, len(ports)) // open or closed
-	stop := make(chan struct{})
-	recvDone := make(chan struct{})
-	go func() {
-		defer close(recvDone)
-		buf := make([]byte, 2048)
-		tv := syscall.NsecToTimeval(int64(100 * time.Millisecond))
-		_ = syscall.SetsockoptTimeval(recvFD, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &tv)
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-			}
-			n, _, err := syscall.Recvfrom(recvFD, buf, 0)
-			if err != nil || n <= 0 {
-				continue // timeout or transient: re-check stop
-			}
-			r, ok := parseIPv4TCP(buf[:n])
-			if !ok || r.srcIP != dst || r.dstPort != srcPort {
-				continue
-			}
-			i, ok := index[r.srcPort]
-			if !ok || (!r.open && !r.closed) {
-				continue
-			}
-			if r.ack != synCookie(secret, dst, r.srcPort)+1 {
-				continue // not a reply to one of our probes
-			}
-			mu.Lock()
-			answered[i] = true
-			results[i].Checked = true
-			results[i].Open = r.open
-			results[i].Filtered = false
-			mu.Unlock()
+	handle := func(r synReply) {
+		i, ok := index[r.srcPort]
+		if !ok || r.ack != synCookie(secret, dst, r.srcPort)+1 {
+			return // not a reply to one of our probes
 		}
-	}()
+		mu.Lock()
+		answered[i] = true
+		results[i].Checked = true
+		results[i].Open = r.open
+		results[i].Filtered = false
+		if r.open && results[i].Stack == nil {
+			st := r.stack
+			results[i].Stack = &st
+		}
+		mu.Unlock()
+	}
+	srcPort, err := eng.register(dst, handle)
+	if err != nil {
+		return nil, err
+	}
+	defer eng.demux.unregister(dst, srcPort)
 
+	limiter := s.Limiter
+	if limiter == nil {
+		limiter = defaultSYNLimiter
+	}
 	to := syscall.SockaddrInet4{Addr: dst.As4()}
 	send := func(i int) error {
 		seg := buildSYN(src, dst, srcPort, uint16(ports[i]), synCookie(secret, dst, uint16(ports[i])))
-		return syscall.Sendto(sendFD, seg, 0, &to)
+		return sendWithBackoff(ctx, func() error { return syscall.Sendto(eng.sendFD, seg, 0, &to) })
 	}
 
+	sent := make([]bool, len(ports)) // at least one probe left the host
 	order := priorityOrder(ports)
 	var sendErr error
 	for round := 0; round <= s.Retries && sendErr == nil; round++ {
@@ -136,14 +141,19 @@ func (s *Scanner) ScanSYN(ctx context.Context, host string, ports []int) ([]Port
 			break
 		}
 		for _, i := range pending {
-			if err := s.Limiter.Wait(ctx); err != nil {
+			if err := limiter.Wait(ctx); err != nil {
 				sendErr = err
 				break
 			}
-			if err := send(i); err != nil {
+			err := send(i)
+			if errors.Is(err, errSendCongested) {
+				continue // queue stayed full: leave it for the next round
+			}
+			if err != nil {
 				sendErr = err
 				break
 			}
+			sent[i] = true
 		}
 		// Let replies to this round arrive before deciding what to retry.
 		select {
@@ -152,22 +162,21 @@ func (s *Scanner) ScanSYN(ctx context.Context, host string, ports []int) ([]Port
 			sendErr = ctx.Err()
 		}
 	}
-	close(stop)
-	<-recvDone
+	// Stop routing replies before reading the results.
+	eng.demux.unregister(dst, srcPort)
 
 	if sendErr != nil && sendErr != ctx.Err() {
 		return results, fmt.Errorf("SYN send failed: %w", sendErr)
 	}
-	// Silence after every round: filtered/dropped. A context that ended first
-	// leaves the unanswered ports unknown, never "closed".
-	mu.Lock()
+	// Silence after every round: filtered/dropped. A context that ended first,
+	// or a port no probe ever reached the wire for, stays unknown, never
+	// "closed" or "filtered".
 	for i := range results {
 		if !answered[i] {
-			results[i].Checked = ctx.Err() == nil && sendErr == nil
+			results[i].Checked = ctx.Err() == nil && sendErr == nil && sent[i]
 			results[i].Filtered = results[i].Checked
 		}
 	}
-	mu.Unlock()
 
 	s.confirmOpen(ctx, host, results)
 
@@ -178,9 +187,152 @@ func (s *Scanner) ScanSYN(ctx context.Context, host string, ports []int) ([]Port
 		}
 	}
 	if unchecked > 0 {
-		return results, fmt.Errorf("scan incomplete: %d of %d port(s) were never reached before the context ended (status unknown, not confirmed closed)", unchecked, len(results))
+		return results, fmt.Errorf("scan incomplete: %d of %d port(s) were never probed before the context ended or the send queue stayed full (status unknown, not confirmed closed)", unchecked, len(results))
 	}
 	return results, nil
+}
+
+// errSendCongested means the local send queue stayed full through every
+// backoff retry.
+var errSendCongested = errors.New("raw send queue full")
+
+// isTransientSendErr reports a send failure that clears once the local
+// queue drains.
+func isTransientSendErr(err error) bool {
+	return errors.Is(err, syscall.ENOBUFS) || errors.Is(err, syscall.EAGAIN) ||
+		errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EINTR)
+}
+
+// sendWithBackoff runs send, retrying transient failures with exponential
+// backoff. A persistent transient failure yields errSendCongested; any
+// other error (or ctx ending) is returned as is.
+func sendWithBackoff(ctx context.Context, send func() error) error {
+	backoff := sendBackoffInitial
+	for attempt := 0; ; attempt++ {
+		err := send()
+		if err == nil || !isTransientSendErr(err) {
+			return err
+		}
+		if attempt == sendMaxRetries {
+			return fmt.Errorf("%w: %v", errSendCongested, err)
+		}
+		t := time.NewTimer(backoff)
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+			t.Stop()
+			return ctx.Err()
+		}
+		backoff = min(backoff*2, sendBackoffMax)
+	}
+}
+
+// synEngine is the raw send socket and the single raw receive socket that
+// every concurrent SYN scan shares, plus the goroutine that reads replies
+// and routes them through demux.
+type synEngine struct {
+	sendFD, recvFD int
+	demux          *synDemux
+	stop           chan struct{}
+	done           chan struct{}
+}
+
+var (
+	synEngineMu   sync.Mutex
+	synEngineCur  *synEngine
+	synEngineRefs int
+)
+
+// acquireSYNEngine returns the shared engine, opening it on first use.
+// Every successful call must be paired with releaseSYNEngine.
+func acquireSYNEngine() (*synEngine, error) {
+	synEngineMu.Lock()
+	defer synEngineMu.Unlock()
+	if synEngineCur == nil {
+		eng, err := openSYNEngine()
+		if err != nil {
+			return nil, err
+		}
+		synEngineCur = eng
+	}
+	synEngineRefs++
+	return synEngineCur, nil
+}
+
+// releaseSYNEngine drops a reference and closes the sockets with the last.
+func releaseSYNEngine() {
+	synEngineMu.Lock()
+	defer synEngineMu.Unlock()
+	synEngineRefs--
+	if synEngineRefs > 0 || synEngineCur == nil {
+		return
+	}
+	eng := synEngineCur
+	synEngineCur = nil
+	close(eng.stop)
+	<-eng.done
+	syscall.Close(eng.sendFD)
+	syscall.Close(eng.recvFD)
+}
+
+func openSYNEngine() (*synEngine, error) {
+	sendFD, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_RAW, syscall.IPPROTO_TCP)
+	if err != nil {
+		return nil, fmt.Errorf("%w: raw socket: %v (needs root or CAP_NET_RAW)", ErrSYNUnavailable, err)
+	}
+	recvFD, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_RAW, syscall.IPPROTO_TCP)
+	if err != nil {
+		syscall.Close(sendFD)
+		return nil, fmt.Errorf("%w: raw socket: %v", ErrSYNUnavailable, err)
+	}
+	_ = syscall.SetsockoptInt(recvFD, syscall.SOL_SOCKET, syscall.SO_RCVBUF, synRecvBuffer)
+	tv := syscall.NsecToTimeval(int64(100 * time.Millisecond))
+	_ = syscall.SetsockoptTimeval(recvFD, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &tv)
+
+	eng := &synEngine{
+		sendFD: sendFD,
+		recvFD: recvFD,
+		demux:  newSYNDemux(),
+		stop:   make(chan struct{}),
+		done:   make(chan struct{}),
+	}
+	go eng.receive()
+	return eng, nil
+}
+
+func (e *synEngine) receive() {
+	defer close(e.done)
+	buf := make([]byte, 2048)
+	for {
+		select {
+		case <-e.stop:
+			return
+		default:
+		}
+		n, _, err := syscall.Recvfrom(e.recvFD, buf, 0)
+		if err != nil || n <= 0 {
+			continue // timeout or transient: re-check stop
+		}
+		e.demux.dispatch(buf[:n])
+	}
+}
+
+// register claims a source port for a scan of dst: random, outside the
+// kernel's ephemeral range, and not in use by a concurrent scan of the same
+// host.
+func (e *synEngine) register(dst netip.Addr, handle func(synReply)) (uint16, error) {
+	lo, hi := ephemeralPortRange()
+	for attempt := 0; attempt < 32; attempt++ {
+		var raw [2]byte
+		if _, err := rand.Read(raw[:]); err != nil {
+			return 0, err
+		}
+		p := pickSourcePort(lo, hi, binary.BigEndian.Uint16(raw[:]))
+		if e.demux.register(dst, p, handle) {
+			return p, nil
+		}
+	}
+	return 0, fmt.Errorf("SYN scan: no free source port for %s", dst)
 }
 
 // confirmOpen re-dials every SYN-open port with a full handshake to grab its
@@ -197,8 +349,19 @@ func (s *Scanner) confirmOpen(ctx context.Context, host string, results []PortRe
 		if !results[i].Open {
 			continue
 		}
+		// Confirmation dials are new connections too: pace them like the
+		// connect scanner does, and never block on a full gate after ctx
+		// has ended.
+		if err := s.Limiter.Wait(ctx); err != nil {
+			break
+		}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			wg.Wait()
+			return
+		}
 		wg.Add(1)
-		sem <- struct{}{}
 		go func(i int) {
 			defer wg.Done()
 			defer func() { <-sem }()
@@ -210,6 +373,7 @@ func (s *Scanner) confirmOpen(ctx context.Context, host string, results []PortRe
 				}
 			}
 			if r.Open {
+				r.Stack = results[i].Stack // the confirming connect cannot see the SYN+ACK
 				results[i] = r
 				return
 			}

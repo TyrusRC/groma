@@ -49,14 +49,23 @@ type UDPResult struct {
 
 // ProbeUDP sends each known UDP service probe to host and returns the
 // ports that gave a valid protocol response. gate, when non-nil, bounds
-// the probe sockets against the shared global budget.
+// the probe sockets against the shared global budget (otherwise the gate
+// carried by ctx, if any, is used); the rate limiter carried by ctx (see
+// WithPacing) paces every probe packet.
 func ProbeUDP(ctx context.Context, host string, timeout time.Duration, gate chan struct{}) []UDPResult {
+	pace := pacingFrom(ctx)
+	if gate == nil {
+		gate = pace.gate
+	}
 	results := make([]UDPResult, len(udpProbes))
 	var wg sync.WaitGroup
 	for i, p := range udpProbes {
 		wg.Add(1)
 		go func(i int, p udpProbe) {
 			defer wg.Done()
+			if err := pace.limiter.Wait(ctx); err != nil {
+				return
+			}
 			if gate != nil {
 				select {
 				case gate <- struct{}{}:

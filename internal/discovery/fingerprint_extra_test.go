@@ -142,3 +142,11 @@ func TestScanCapturesBinaryGreetingForFingerprint(t *testing.T) {
 		t.Errorf("scan should fingerprint a MySQL greeting from the first bytes: %+v (banner %q)", si, results[0].Banner)
 	}
 }
+
+func TestFingerprintRawMySQL555LogKeepsVersion(t *testing.T) {
+	// Regression (found by FuzzFingerprintRaw): stripping MariaDB's "5.5.5-"
+	// prefix blindly left MySQL 5.5.5 with an empty version.
+	if si := FingerprintRaw(mysqlGreeting("5.5.5-log")); si == nil || si.Product != "MySQL" || si.Version != "5.5.5" {
+		t.Errorf("got %+v", si)
+	}
+}
