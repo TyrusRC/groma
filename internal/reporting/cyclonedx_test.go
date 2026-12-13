@@ -3,6 +3,7 @@ package reporting
 import (
 	"bytes"
 	"encoding/json"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -309,5 +310,115 @@ func TestWriteCycloneDXSanitisesHostileData(t *testing.T) {
 	}
 	if strings.ContainsAny(v["recommendation"].(string), "\x00") || v["description"] != "line1\nline2[0m" {
 		t.Errorf("text: %q / %q", v["description"], v["recommendation"])
+	}
+}
+
+// TestAdvisoryURLIsValidIRIReference is a regression test for the CycloneDX
+// 1.5 schema, which requires advisory urls to be IRI references: raw spaces
+// and similar characters made the document invalid.
+func TestAdvisoryURLIsValidIRIReference(t *testing.T) {
+	cases := []struct {
+		in, want string
+		ok       bool
+	}{
+		{"https://example.com/a b", "https://example.com/a%20b", true},
+		{"  http://example.com/x?q=<a>&r=\"b\"  ", "http://example.com/x?q=%3Ca%3E&r=%22b%22", true},
+		{"https://example.com/\x07ok", "https://example.com/ok", true},
+		{"https://example.com/p|q{r}^s", "https://example.com/p%7Cq%7Br%7D%5Es", true},
+		{"javascript:alert(1)", "", false},
+		{"https:///no-host", "", false},
+		{"ftp://example.com/x", "", false},
+		{"", "", false},
+	}
+	for _, c := range cases {
+		got, ok := advisoryURL(c.in)
+		if ok != c.ok || got != c.want {
+			t.Errorf("advisoryURL(%q) = %q, %v; want %q, %v", c.in, got, ok, c.want, c.ok)
+		}
+	}
+}
+
+func TestCVSSMethodByVectorFamily(t *testing.T) {
+	cases := map[string]string{
+		"CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:N/VA:N/SC:N/SI:N/SA:N": "CVSSv4",
+		"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H":                    "CVSSv31",
+		"CVSS:3.0/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H":                    "CVSSv3",
+		"AV:N/AC:L/Au:N/C:P/I:N/A:N":                                      "CVSSv2",
+		"(AV:N/AC:L/Au:N/C:P/I:N/A:N)":                                    "CVSSv2",
+		"":                                                                "other",
+		"garbage":                                                         "other",
+	}
+	for vector, want := range cases {
+		if got := cvssMethod(vector); got != want {
+			t.Errorf("cvssMethod(%q) = %q, want %q", vector, got, want)
+		}
+	}
+}
+
+// TestWriteCycloneDXSchemaConstraints asserts, without a schema validator, the
+// structural rules of the official CycloneDX 1.5 JSON schema that the output
+// must meet (checked against the real schema with a JSON-Schema validator).
+func TestWriteCycloneDXSchemaConstraints(t *testing.T) {
+	report, inventories := cdxFixture()
+	inventories = append(inventories, HostInventory{Host: "win\x01", Ecosystem: EcosystemWindows,
+		Packages: []InventoryPackage{{Name: "7-zip", Version: "23.01"}, {Name: strings.Repeat("n", 3000)}}})
+	doc, _ := decodeCDX(t, report, inventories)
+
+	serial, _ := doc["serialNumber"].(string)
+	if !regexp.MustCompile(`^urn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`).MatchString(serial) {
+		t.Errorf("serialNumber %q does not match the schema pattern", serial)
+	}
+	meta := doc["metadata"].(map[string]any)
+	if _, err := time.Parse(time.RFC3339, meta["timestamp"].(string)); err != nil {
+		t.Errorf("timestamp is not RFC 3339: %v", err)
+	}
+
+	componentTypes := map[string]bool{"application": true, "library": true, "device": true}
+	refs := map[string]bool{}
+	for _, c := range objects(t, doc["components"]) {
+		if !componentTypes[c["type"].(string)] {
+			t.Errorf("unexpected component type %v", c["type"])
+		}
+		if c["name"] == "" {
+			t.Error("component with empty name")
+		}
+		ref, _ := c["bom-ref"].(string)
+		if ref == "" || refs[ref] {
+			t.Errorf("bom-ref %q is empty or duplicated", ref)
+		}
+		refs[ref] = true
+	}
+
+	severities := map[string]bool{"critical": true, "high": true, "medium": true, "low": true, "info": true, "none": true, "unknown": true}
+	methods := map[string]bool{"CVSSv2": true, "CVSSv3": true, "CVSSv31": true, "CVSSv4": true, "OWASP": true, "SSVC": true, "other": true}
+	states := map[string]bool{"resolved": true, "resolved_with_pedigree": true, "exploitable": true, "in_triage": true, "false_positive": true, "not_affected": true}
+	statuses := map[string]bool{"affected": true, "unaffected": true, "unknown": true}
+	for _, v := range objects(t, doc["vulnerabilities"]) {
+		for _, rating := range objects(t, v["ratings"]) {
+			if !severities[rating["severity"].(string)] {
+				t.Errorf("bad rating severity %v", rating["severity"])
+			}
+			if method, ok := rating["method"]; ok && !methods[method.(string)] {
+				t.Errorf("bad rating method %v", method)
+			}
+		}
+		if a, ok := v["analysis"].(map[string]any); ok && !states[a["state"].(string)] {
+			t.Errorf("bad analysis state %v", a["state"])
+		}
+		for _, adv := range objects(t, v["advisories"]) {
+			if u := adv["url"].(string); strings.ContainsAny(u, " <>\"\\^`{|}") {
+				t.Errorf("advisory url %q has characters invalid in an IRI", u)
+			}
+		}
+		for _, affect := range objects(t, v["affects"]) {
+			if !refs[affect["ref"].(string)] {
+				t.Errorf("affects ref %v is not a component bom-ref", affect["ref"])
+			}
+			for _, ver := range objects(t, affect["versions"]) {
+				if !statuses[ver["status"].(string)] {
+					t.Errorf("bad affects status %v", ver["status"])
+				}
+			}
+		}
 	}
 }

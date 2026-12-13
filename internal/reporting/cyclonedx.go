@@ -3,6 +3,7 @@ package reporting
 import (
 	"encoding/json"
 	"io"
+	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
@@ -28,9 +29,9 @@ const (
 )
 
 var (
-	cveIDPattern  = regexp.MustCompile(`^CVE-\d{4}-\d{4,}$`)
-	cweIDPattern  = regexp.MustCompile(`^(?i)CWE-(\d+)$`)
-	httpURLPrefix = regexp.MustCompile(`^(?i)https?://`)
+	cveIDPattern = regexp.MustCompile(`^CVE-\d{4}-\d{4,}$`)
+	cweIDPattern = regexp.MustCompile(`^(?i)CWE-(\d+)$`)
+	cvssV2Vector = regexp.MustCompile(`^\(?AV:[LAN]/AC:[HML]/Au:[MSN]/C:[NPC]/I:[NPC]/A:[NPC]`)
 )
 
 // InventoryPackage is one installed package or product found by a
@@ -386,8 +387,8 @@ func (b *vulnBuilder) add(f *core.Finding, host *cdxHost) {
 		}
 	}
 	for _, ref := range f.References {
-		if ref = stripControl(ref); httpURLPrefix.MatchString(ref) {
-			b.advisories[ref] = true
+		if advisory, ok := advisoryURL(ref); ok {
+			b.advisories[advisory] = true
 		}
 	}
 
@@ -533,6 +534,34 @@ func cdxSeverity(s core.Severity) string {
 	}
 }
 
+// advisoryURL returns ref as an absolute http(s) IRI reference safe for the
+// CycloneDX advisory url field, or false when ref is not an http(s) URL with
+// a host. Characters the IRI grammar forbids (spaces, quotes, angle brackets,
+// ...) are percent-encoded rather than emitted raw.
+func advisoryURL(ref string) (string, bool) {
+	parsed, err := url.Parse(stripControl(ref))
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return "", false
+	}
+	const (
+		hex          = "0123456789ABCDEF"
+		iriForbidden = "\"<>\\^`{|}"
+	)
+	var b strings.Builder
+	raw := parsed.String()
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c <= 0x20 || c == 0x7f || strings.IndexByte(iriForbidden, c) >= 0 {
+			b.WriteByte('%')
+			b.WriteByte(hex[c>>4])
+			b.WriteByte(hex[c&0xf])
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String(), true
+}
+
 // cvssMethod names the CVSS version a vector string is written in.
 func cvssMethod(vector string) string {
 	switch {
@@ -542,6 +571,8 @@ func cvssMethod(vector string) string {
 		return "CVSSv31"
 	case strings.HasPrefix(vector, "CVSS:3.0/"):
 		return "CVSSv3"
+	case cvssV2Vector.MatchString(vector):
+		return "CVSSv2"
 	default:
 		return "other"
 	}
