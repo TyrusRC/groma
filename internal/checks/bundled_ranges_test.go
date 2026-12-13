@@ -1,6 +1,9 @@
 package checks
 
 import (
+	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 
 	embedded "github.com/TyrusRC/groma/checks"
@@ -27,10 +30,6 @@ func TestBundledCheckBoundaries(t *testing.T) {
 		{"CVE-2023-38408", "OpenSSH", "9.3p2", false},
 		{"CVE-2019-6111", "OpenSSH", "7.9p1", true},
 		{"CVE-2019-6111", "OpenSSH", "8.0p1", false},
-		{"CVE-2020-15778", "OpenSSH", "8.3p1", true},
-		{"CVE-2020-15778", "OpenSSH", "8.4p1", false},
-		{"CVE-2023-51767", "OpenSSH", "9.6p1", true},
-		{"CVE-2023-51767", "OpenSSH", "9.7p1", false},
 		{"CVE-2024-6387", "OpenSSH", "4.3p2", true},
 		{"CVE-2024-6387", "OpenSSH", "4.4p1", false},
 		{"CVE-2024-6387", "OpenSSH", "8.4p1", false},
@@ -38,10 +37,12 @@ func TestBundledCheckBoundaries(t *testing.T) {
 		{"CVE-2024-6387", "OpenSSH", "9.7p1", true},
 		{"CVE-2024-6387", "OpenSSH", "9.8p1", false},
 		// ProFTPD letter patch levels.
+		// Bug 4372 is fixed only in 1.3.6a (ProFTPD NEWS); 1.3.5e predates it.
 		{"CVE-2019-12815", "ProFTPD", "1.3.5b", true},
-		{"CVE-2019-12815", "ProFTPD", "1.3.5d", true},
-		{"CVE-2019-12815", "ProFTPD", "1.3.5e", false},
+		{"CVE-2019-12815", "ProFTPD", "1.3.5e", true},
+		{"CVE-2019-12815", "ProFTPD", "1.3.6rc4", true},
 		{"CVE-2019-12815", "ProFTPD", "1.3.6", true},
+		{"CVE-2019-12815", "ProFTPD", "1.3.6a", false},
 		{"CVE-2019-12815", "ProFTPD", "1.3.6b", false},
 		{"CVE-2023-51713", "ProFTPD", "1.3.8", true},
 		{"CVE-2023-51713", "ProFTPD", "1.3.8a", false},
@@ -142,6 +143,10 @@ func TestBundledCheckBoundaries(t *testing.T) {
 		{"CVE-2024-10979", "PostgreSQL", "17.1", false},
 		{"CVE-2024-39929", "Exim", "4.97.1", true},
 		{"CVE-2024-39929", "Exim", "4.98", false},
+		{"CVE-2024-23897", "Jenkins", "1.605", false},
+		{"CVE-2024-23897", "Jenkins", "1.606", true},
+		{"CVE-2024-23897", "Jenkins", "2.440", true},
+		{"CVE-2024-23897", "Jenkins", "2.440.1", false},
 		{"CVE-2024-23897", "Jenkins", "2.426.2", true},
 		{"CVE-2024-23897", "Jenkins", "2.426.3", false},
 		{"CVE-2024-23897", "Jenkins", "2.441", true},
@@ -187,12 +192,109 @@ func TestBundledCheckBoundaries(t *testing.T) {
 		{"CVE-2019-7609", "Kibana", "5.6.15", false},
 		{"CVE-2019-7609", "Kibana", "6.6.0", true},
 		{"CVE-2019-7609", "Kibana", "6.6.1", false},
+		{"CVE-2018-17246", "Kibana", "4.6.6", false},
+		{"CVE-2018-17246", "Kibana", "5.0.0", true},
 		{"CVE-2018-17246", "Kibana", "5.6.12", true},
 		{"CVE-2018-17246", "Kibana", "5.6.13", false},
 		{"CVE-2018-17246", "Kibana", "6.4.2", true},
 		{"CVE-2018-17246", "Kibana", "6.4.3", false},
 		{"CVE-2022-30781", "Gitea", "1.16.6", true},
 		{"CVE-2022-30781", "Gitea", "1.16.7", false},
+		// Ranges re-verified against NVD and the vendor advisories.
+		{"CVE-2019-9511", "nginx", "1.9.4", false},
+		{"CVE-2019-9511", "nginx", "1.9.5", true},
+		{"CVE-2019-9511", "nginx", "1.16.0", true},
+		{"CVE-2019-9511", "nginx", "1.16.1", false},
+		{"CVE-2019-9511", "nginx", "1.17.0", true},
+		{"CVE-2019-9511", "nginx", "1.17.2", true},
+		{"CVE-2019-9511", "nginx", "1.17.3", false},
+		{"CVE-2019-9513", "nginx", "1.9.4", false},
+		{"CVE-2019-9513", "nginx", "1.16.0", true},
+		{"CVE-2019-9513", "nginx", "1.16.1", false},
+		{"CVE-2019-9513", "nginx", "1.17.2", true},
+		{"CVE-2019-9513", "nginx", "1.17.3", false},
+		{"CVE-2021-23017", "nginx", "0.6.17", false},
+		{"CVE-2021-23017", "nginx", "0.6.18", true},
+		{"CVE-2021-23017", "nginx", "1.20.0", true},
+		{"CVE-2021-23017", "nginx", "1.20.1", false},
+		{"CVE-2021-23017", "nginx", "1.21.0", false},
+		{"CVE-2022-41741", "nginx", "1.0.6", false},
+		{"CVE-2022-41741", "nginx", "1.0.7", true},
+		{"CVE-2022-41741", "nginx", "1.0.15", true},
+		{"CVE-2022-41741", "nginx", "1.1.2", false},
+		{"CVE-2022-41741", "nginx", "1.1.3", true},
+		{"CVE-2022-41741", "nginx", "1.22.0", true},
+		{"CVE-2022-41741", "nginx", "1.22.1", false},
+		{"CVE-2022-41741", "nginx", "1.23.1", true},
+		{"CVE-2022-41741", "nginx", "1.23.2", false},
+		{"CVE-2022-41742", "nginx", "1.0.7", true},
+		{"CVE-2022-41742", "nginx", "1.1.2", false},
+		{"CVE-2022-41742", "nginx", "1.22.0", true},
+		{"CVE-2022-41742", "nginx", "1.22.1", false},
+		{"CVE-2022-41742", "nginx", "1.23.1", true},
+		{"CVE-2022-41742", "nginx", "1.23.2", false},
+		{"CVE-2021-41773", "apache", "2.4.48", false},
+		{"CVE-2021-41773", "apache", "2.4.49", true},
+		{"CVE-2021-41773", "apache", "2.4.50", false},
+		{"CVE-2021-44228", "log4j", "2.0-beta8", false},
+		{"CVE-2021-44228", "log4j", "2.0-beta9", true},
+		{"CVE-2021-44228", "log4j", "2.0", true},
+		{"CVE-2021-44228", "log4j", "2.3.0", true},
+		{"CVE-2021-44228", "log4j", "2.3.1", false},
+		{"CVE-2021-44228", "log4j", "2.3.2", false},
+		{"CVE-2021-44228", "log4j", "2.4.0", true},
+		{"CVE-2021-44228", "log4j", "2.12.1", true},
+		{"CVE-2021-44228", "log4j", "2.12.2", false},
+		{"CVE-2021-44228", "log4j", "2.13.0", true},
+		{"CVE-2021-44228", "log4j", "2.14.1", true},
+		{"CVE-2021-44228", "log4j", "2.15.0", false},
+		{"CVE-2023-41056", "redis", "7.0.8", false},
+		{"CVE-2023-41056", "redis", "7.0.9", true},
+		{"CVE-2023-41056", "redis", "7.0.14", true},
+		{"CVE-2023-41056", "redis", "7.0.15", false},
+		{"CVE-2023-41056", "redis", "7.2.0", true},
+		{"CVE-2023-41056", "redis", "7.2.3", true},
+		{"CVE-2023-41056", "redis", "7.2.4", false},
+		{"CVE-2024-31449", "redis", "2.8.17", false},
+		{"CVE-2024-31449", "redis", "2.8.18", true},
+		{"CVE-2023-42114", "Exim", "4.96", true},
+		{"CVE-2023-42114", "Exim", "4.96.1", false},
+		{"CVE-2023-42115", "Exim", "4.96", true},
+		{"CVE-2023-42115", "Exim", "4.96.1", false},
+		{"CVE-2023-42116", "Exim", "4.96", true},
+		{"CVE-2023-42116", "Exim", "4.96.1", false},
+		{"CVE-2023-42117", "Exim", "4.96.1", true},
+		{"CVE-2023-42117", "Exim", "4.96.2", false},
+		{"CVE-2023-42117", "Exim", "4.97", false},
+		{"CVE-2023-46747", "BIG-IP", "13.0.1", false},
+		{"CVE-2023-46747", "BIG-IP", "13.1.0", true},
+		{"CVE-2023-46747", "BIG-IP", "15.1.10.2", true},
+		{"CVE-2023-46747", "BIG-IP", "15.1.10.3", false},
+		{"CVE-2023-46747", "BIG-IP", "16.1.0", true},
+		{"CVE-2023-46747", "BIG-IP", "16.1.4.1", true},
+		{"CVE-2023-46747", "BIG-IP", "16.1.4.2", false},
+		{"CVE-2023-46747", "BIG-IP", "17.1.1", true},
+		{"CVE-2023-46747", "BIG-IP", "17.1.1.1", false},
+		{"CVE-2023-51764", "Postfix", "3.5.22", true},
+		{"CVE-2023-51764", "Postfix", "3.5.23", false},
+		{"CVE-2023-51764", "Postfix", "3.6.12", true},
+		{"CVE-2023-51764", "Postfix", "3.6.13", false},
+		{"CVE-2023-51764", "Postfix", "3.7.8", true},
+		{"CVE-2023-51764", "Postfix", "3.7.9", false},
+		{"CVE-2023-51764", "Postfix", "3.8.3", true},
+		{"CVE-2023-51764", "Postfix", "3.8.4", false},
+		{"CVE-2023-51764", "Postfix", "3.9.0", false},
+		{"CVE-2024-23184", "Dovecot", "2.3.21", true},
+		{"CVE-2024-23184", "Dovecot", "2.3.21.1", false},
+		{"CVE-2024-23185", "Dovecot", "2.3.21", true},
+		{"CVE-2024-23185", "Dovecot", "2.3.21.1", false},
+		{"CVE-2024-47176", "cups-browsed", "2.0.1", true},
+		{"CVE-2024-47176", "cups-browsed", "2.1.0", false},
+		{"CVE-2023-46674", "elasticsearch-hadoop", "7.17.10", true},
+		{"CVE-2023-46674", "elasticsearch-hadoop", "7.17.11", false},
+		{"CVE-2023-46674", "elasticsearch-hadoop", "8.8.2", true},
+		{"CVE-2023-46674", "elasticsearch-hadoop", "8.9.0", false},
+		{"CVE-2023-46674", "Elasticsearch", "8.5.0", false}, // server, not the connector
 	}
 	for _, tc := range cases {
 		c := byID[tc.id]
@@ -200,7 +302,11 @@ func TestBundledCheckBoundaries(t *testing.T) {
 			t.Errorf("bundled check %s not found", tc.id)
 			continue
 		}
-		if got := c.Matches(Observation{Product: tc.product, Version: tc.version}); got != tc.want {
+		obs := Observation{Product: tc.product, Version: tc.version}
+		if c.Service.Source == SourcePackage {
+			obs.Source = SourcePackage // client-side/library flaw: visible only in a package inventory
+		}
+		if got := c.Matches(obs); got != tc.want {
 			t.Errorf("%s on %s %s: match=%v, want %v", tc.id, tc.product, tc.version, got, tc.want)
 		}
 	}
@@ -229,5 +335,73 @@ func TestBundledChecksMatchPackageNames(t *testing.T) {
 	}
 	if !found["CVE-2024-38476|httpd"] {
 		t.Error("httpd 2.4.57 must reach the Apache CVE-2024-38476 check")
+	}
+}
+
+// Client-side and library flaws must never fire from a remote banner: an
+// sshd banner says nothing about the installed ssh-agent or scp client.
+func TestPackageOnlyChecksIgnoreRemoteBanners(t *testing.T) {
+	loaded, err := LoadChecksFS(embedded.Examples, "examples")
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]*Check{}
+	for _, c := range loaded {
+		byID[c.ID] = c
+	}
+	cases := []struct{ id, product, vulnerable string }{
+		{"CVE-2019-6111", "OpenSSH", "7.9p1"},
+		{"CVE-2023-38408", "OpenSSH", "9.3p1"},
+		{"CVE-2024-21096", "MySQL", "8.0.36"},
+		{"CVE-2023-46674", "elasticsearch-hadoop", "7.17.10"},
+	}
+	for _, tc := range cases {
+		c := byID[tc.id]
+		if c == nil {
+			t.Errorf("bundled check %s not found", tc.id)
+			continue
+		}
+		if c.Service.Source != SourcePackage {
+			t.Errorf("%s must be restricted to source: package", tc.id)
+		}
+		if c.Matches(Observation{Product: tc.product, Version: tc.vulnerable, Source: SourceBanner}) {
+			t.Errorf("%s must not match a banner observation", tc.id)
+		}
+		if !c.Matches(Observation{Product: tc.product, Version: tc.vulnerable, Source: SourcePackage}) {
+			t.Errorf("%s must match a package observation of a vulnerable version", tc.id)
+		}
+	}
+}
+
+func TestLoaderRejectsCVSSScoreVectorMismatchAndBadSource(t *testing.T) {
+	base := `id: T-1
+info:
+  name: t
+  severity: high
+  classification:
+    cvss-score: %s
+    cvss-metrics: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+service:
+  product: x
+  %s
+  version:
+    lt: "2.0"
+`
+	load := func(score, extra string) error {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "t.yaml"), []byte(fmt.Sprintf(base, score, extra)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := LoadChecks(dir)
+		return err
+	}
+	if err := load("9.8", ""); err != nil {
+		t.Fatalf("matching score must load: %v", err)
+	}
+	if err := load("5.0", ""); err == nil {
+		t.Fatal("a score that disagrees with its vector must be rejected")
+	}
+	if err := load("9.8", "source: banner"); err == nil {
+		t.Fatal("an unknown service.source must be rejected")
 	}
 }

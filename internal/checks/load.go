@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/TyrusRC/groma/internal/cvss"
 	"gopkg.in/yaml.v3"
 )
 
@@ -101,6 +102,14 @@ func validateCheck(c *Check) error {
 		}
 	} else if c.Service.Product == "" && c.Service.CPE == "" {
 		return fmt.Errorf("service.product or service.cpe is required (a check with neither can never match)")
+	}
+	if c.Service.Source != "" && c.Service.Source != SourcePackage {
+		return fmt.Errorf("service.source %q is not supported (want %q or empty)", c.Service.Source, SourcePackage)
+	}
+	if vector := c.Info.Classification.CVSSMetrics; vector != "" {
+		if err := cvss.Validate(vector, c.Info.Classification.CVSSScore); err != nil {
+			return fmt.Errorf("info.classification: %w", err)
+		}
 	}
 	if c.Service.CPE != "" {
 		cpe, err := normalizeCPE(c.Service.CPE)

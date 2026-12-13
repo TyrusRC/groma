@@ -69,6 +69,7 @@ type Classification struct {
 // branches needs. Setting both is a load error.
 type ServiceMatch struct {
 	Product  string            `yaml:"product,omitempty"` // case-insensitive exact match (package names resolve through ProductForPackage)
+	Source   string            `yaml:"source,omitempty"`  // "package": match only credentialed package inventory (client-side or library flaws a server banner cannot show)
 	CPE      string            `yaml:"cpe,omitempty"`     // CPE 2.2 URI prefix, matched on a ':' boundary
 	Version  VersionConstraint `yaml:"version,omitempty"`
 	Affected []AffectedRange   `yaml:"affected,omitempty"`
@@ -208,6 +209,9 @@ func (c *Check) matchPassive(obs Observation) MatchResult {
 func (s ServiceMatch) matchesService(obs Observation) bool {
 	if s.Product == "" && s.CPE == "" {
 		return false // a check with no service match was never meant to fire
+	}
+	if s.Source == SourcePackage && obs.Source != SourcePackage && obs.Protocol != "local" {
+		return false // flaw is not visible from a remote banner
 	}
 	if s.Product != "" {
 		want := strings.TrimSpace(s.Product)
