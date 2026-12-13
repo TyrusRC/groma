@@ -4,26 +4,26 @@ Network vulnerability scanner. Discovers open ports, fingerprints services, chec
 
 ## Features
 
-- **Targets** — hosts, URLs (reduced to their hostname), CIDR blocks, and IP ranges; `--target-file` (or stdin) for lists. Hosts scan in parallel under one global connection budget.
+- **Targets** — hosts, URLs (reduced to their hostname), CIDR blocks, and IP ranges. Hosts scan in parallel under one global connection budget.
 - **Full range by default** — all 65535 TCP ports, not a top-N sample.
-- **Native engines** — groma's own TCP-connect scanner runs every scan by default (no external scanner, no root). `--scan-type syn` selects a native raw-socket half-open SYN scanner (Linux, IPv4, needs root or `CAP_NET_RAW`): replies are validated with a per-scan sequence cookie, silent ports are re-probed, and every SYN-open port is confirmed and banner-grabbed with a real handshake. Without privileges it warns once and uses connect; IPv6 targets use connect while IPv4 hosts in the same scan keep SYN.
+- **Native engines** — groma's own scanners, no external binary: a raw-socket half-open SYN scanner when it has root or `CAP_NET_RAW` (Linux, IPv4), the TCP-connect scanner otherwise (no privileges needed). In SYN mode replies are validated with a per-scan sequence cookie, silent ports are re-probed, and every SYN-open port is confirmed and banner-grabbed with a real handshake. Without privileges it warns once and uses connect; IPv6 targets use connect while IPv4 hosts in the same scan keep SYN.
 - **Accurate, not sprayed** — every open port is confirmed with a real handshake; the connect timeout adapts to the target's measured RTT, so slow hosts aren't missed and fast ones aren't slowed; a full-range sweep dials every port once (common ports first), then re-dials only the timed-out ones within the remaining time budget, so a firewall that drops unused ports neither stalls the scan nor hides open ports behind a lost SYN; duplicates are collapsed. A scan that can't finish in its budget, a hostname that doesn't resolve, or a host that never answers on any port is flagged **incomplete** with a warning rather than reported as a clean host.
-- **Gentle when it needs to be** — full speed by default, but `--rate` caps new connections/sec (spread evenly, no burst) so a scan can stay under a defended host's rate-based block instead of getting the source IP banned.
+- **Gentle when it needs to be** — adaptive pacing backs off when timeouts or RSTs spike, and `--safe` limits the scan to banner reads, HTTP GETs and TLS handshakes for production systems.
 - **OS detection** — best-effort guess from the SYN-ACK TCP/IP stack (TTL, window, option order), banners and Windows/Linux port hints, reported as an informational `os-detected` finding with an honest confidence (TTL alone is low). A load balancer or NAT can make it describe the wrong device. `GROMA_SERVICES_FILE` adds operator-defined banner rules (validated; an invalid file stops the scan).
 - **Service fingerprinting** — active NULL → port-guided (Redis, memcached, PostgreSQL, RDP) → HTTP → TLS probing with nmap-style banner matching, including binary MySQL/MariaDB greetings. A TLS mail port (SMTPS/IMAPS/POP3S) is identified by its greeting, not mislabelled `https`; one identified port never stops its neighbours from being probed.
 - **Application versions** — on ports identified as HTTP(S), a bounded app probe (at most 4 GETs per port, unauthenticated, same-origin only, 256 KiB per response) reads versions from documented public endpoints so version-range CVE checks can fire: Jenkins (`X-Jenkins`), Elasticsearch (`/`), Kibana (`/api/status`), Grafana (`/api/health`), Gitea, Prometheus, Consul, Vault, etcd, Kubernetes, Docker, SonarQube, Argo CD and Tomcat's default pages. Signatures live in `internal/discovery/data/apps.yaml` and only run when the port, product, headers or root page point at the application.
 - **SMB** — an unauthenticated SMB2/SMB1 negotiate on 445 reports the dialect, `smb-signing-not-required` and `smb1-enabled`.
-- **UDP** — protocol-specific probes for DNS, NTP, SNMP, TFTP, NetBIOS, IPMI/RMCP, OpenVPN, SSDP, SIP, mDNS and memcached (`--udp`); a port is reported only on a valid, protocol-correct reply (an echo of the probe is rejected), never a blind UDP sweep.
-- **CVE matching** — built-in YAML checks plus live NVD lookup with CPE matching and on-disk caching (`--nvd`). Fewer false positives: a CVE is never emitted without a concrete version, duplicates across sources are collapsed, and version-based matches on distro-packaged hosts are flagged *unproven* (distros backport fixes) — `--ssh-audit` confirms against real package versions.
+- **UDP** — protocol-specific probes for DNS, NTP, SNMP, TFTP, NetBIOS, IPMI/RMCP, OpenVPN, SSDP, SIP, mDNS and memcached ; a port is reported only on a valid, protocol-correct reply (an echo of the probe is rejected), never a blind UDP sweep.
+- **CVE matching** — built-in YAML checks plus live NVD lookup with CPE matching and on-disk caching. Fewer false positives: a CVE is never emitted without a concrete version, duplicates across sources are collapsed, and version-based matches on distro-packaged hosts are flagged *unproven* (distros backport fixes) — a credentialed audit (`--auth`) confirms against real package versions.
 - **Default credentials** — wire protocols and common HTTP services, vendor defaults only ([SecLists](https://github.com/danielmiessler/SecLists)). Each check first tries a random credential as a negative control and reports nothing if the service accepts it (catch-all web apps, honeypots, accept-anything servers); HTTP checks do not follow redirects.
 - **Network devices (SNMP)** — when the default-credential check finds an SNMP community, or you supply communities in `GROMA_SNMP_COMMUNITY` (comma-separated, at most 3; also tried on udp/161 when discovery saw no agent), one read-only SNMPv2c GetRequest (plus one retry) reads `sysDescr`, `sysObjectID`, `sysName` and `sysUpTime` — no SET, no walk. Signatures in `internal/devices/data/signatures.yaml` identify Cisco IOS / IOS XE / NX-OS, Junos, MikroTik, HPE ProCurve, APC, Windows, Linux and ~30 vendors by enterprise OID; the result is an informational `snmp-device-identified` finding (community masked to first character and length), and a version-bearing CPE identity feeds the check engine and NVD. Cisco train-notation versions (`15.2(4)M`) are matched by bundled checks only; NVD is skipped for them.
 - **Credentialed audit** — SSH in and match installed `dpkg`/`rpm` versions through the same CVE engine.
-- **Windows credentialed audit** — WinRM (NTLM; HTTPS by default, or NTLM-sealed HTTP) inventories the OS build and installed products and matches them through the same check engine. Set `GROMA_WINRM_USER` / `GROMA_WINRM_PASSWORD`; it runs only on hosts with 5985/5986 open and must be enabled explicitly with `--winrm-audit`. Verified against fixed-script parsing and an unreachable endpoint; not yet exercised against a live Windows host.
+- **Windows credentialed audit** — WinRM (NTLM; HTTPS by default, or NTLM-sealed HTTP) inventories the OS build and installed products and matches them through the same check engine. It runs on hosts an `--auth` profile with a `winrm` section matches, when the transport's port (5986 or 5985) is open. Verified against fixed-script parsing and an unreachable endpoint; not yet exercised against a live Windows host.
 - **Compliance** — Tenable `.audit` CIS/DISA-STIG policies over SSH.
-- **Triage** — optional, **off by default**: `--haruspex` (or `GROMA_HARUSPEX=1`, or `--haruspex-url`) sends findings to a [Haruspex](https://github.com/TyrusRC/haruspex) decision server for confidence scoring, fail-open. Nothing is sent to it unless you opt in.
-- **Exploit intelligence** — CVE findings are enriched with the [CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) catalog (known exploited in the wild, with CISA's due date) and [FIRST EPSS](https://www.first.org/epss/) (probability of exploitation in the next 30 days). Reports rank KEV first, then severity, then EPSS. Severity is never changed: a KEV finding rated below high gets a remediation note instead. On by default (`--intel=false` to skip); data is cached for 24h under `~/.cache/groma/intel`, fetched over HTTPS only, and fail-open — an outage prints a warning and never drops a finding or marks the scan incomplete. `--intel-offline` uses only the cache (any age).
+- **Triage** — optional, **off by default**: `GROMA_HARUSPEX=1` (or `GROMA_HARUSPEX_URL`, or the hidden `--haruspex`) sends findings to a [Haruspex](https://github.com/TyrusRC/haruspex) decision server for confidence scoring, fail-open. Nothing is sent to it unless you opt in.
+- **Exploit intelligence** — CVE findings are enriched with the [CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) catalog (known exploited in the wild, with CISA's due date) and [FIRST EPSS](https://www.first.org/epss/) (probability of exploitation in the next 30 days). Reports rank KEV first, then severity, then EPSS. Severity is never changed: a KEV finding rated below high gets a remediation note instead. On by default; data is cached for 24h under `~/.cache/groma/intel`, fetched over HTTPS only, and fail-open — an outage prints a warning and never drops a finding or marks the scan incomplete. `--offline` uses only the cache (any age).
 - **Output** — text (grouped by host, worst-first, color in a terminal; control characters in scanned-host data are stripped), JSON, SARIF 2.1.0, CSV (formula-injection safe) and a self-contained HTML page.
-- **Resume** — `--resume scan.ckpt` records each finished host as it completes; re-running the same command skips them, so an interrupted subnet scan continues instead of restarting. Hosts whose sweep was incomplete are re-scanned, and a checkpoint made with different scan options (ports, scan type, loaded check set and compliance policy content, SSH/WinRM audit options, `--cred-scope`, …) is ignored. A torn last line from a crash is tolerated.
+- **Resume** — multi-host scans checkpoint each finished host automatically; re-running the same command continues where it stopped (see [How groma decides](#how-groma-decides)). Hosts whose sweep was incomplete are re-scanned, a checkpoint made with different scan options is never reused, and a torn last line from a crash is tolerated.
 - **Diff** — `groma diff old.json new.json` lists what is new, resolved, or changed in severity between two scans, and findings newly listed in CISA KEV (when both reports were KEV-checked); `--fail-on-new <sev>` gates CI on regressions only, counting newly-KEV findings as new.
 
 ## Install
@@ -46,109 +46,241 @@ No external scanner is needed.
 
 ## Usage
 
-Give it a target. Everything runs automatically — port and service
-discovery, the bundled CVE checks, the live NVD lookup, default-credential
-checks, and UDP service probing. There are no flags to learn for a normal
-scan.
+Give it a target. Everything else is decided from context: port and
+service discovery, the bundled CVE checks, the live NVD lookup, exploit
+intelligence, default-credential checks and UDP service probing all run
+automatically, and the scan type, pacing and strategy are planned per run.
 
 ```sh
-# a host, a subnet, a range, or a file of targets — all the same
-./groma scan 10.0.0.5
-./groma scan 10.0.0.0/24
-./groma scan 10.0.0.1-50
-./groma scan https://example.com/   # a URL is scanned as its hostname
-./groma scan --target-file targets.txt
+groma scan 10.0.0.5                                      # one host, every TCP port
+groma scan 10.0.0.0/24                                   # a subnet (resumes automatically)
+groma scan --fail-on high,kev -o results.sarif 10.0.0.5  # CI gate with SARIF output
+groma scan --auth groma-auth.yaml 10.0.0.0/24            # credentialed audit
+groma scan --safe 10.0.0.0/24                            # production-friendly scan
+groma plan 10.0.0.0/24                                   # dry run: what would the scan do?
 ```
 
-It adapts to its environment on its own:
-
-- **Default** → the native connect scanner: reliable, deterministic, no
-  external binary and no root. `--scan-type syn` (as root) swaps in the SYN scanner. The round-trip time to the target sizes the
-  dial timeout automatically.
-- **Autopilot, no timing templates.** Before the first probe groma plans the
-  run from its context and prints one line, e.g.
-  `groma: 1024 hosts → staged scan (triage 25 ports, then full range on live hosts), SYN, adaptive rate`
-  (`-v` adds the reason behind every choice). Up to 256 hosts are scanned
-  directly over the full range. Above that, the scan is staged: every host is
-  first triaged on 25 high-yield ports, and hosts that answer anything (open
-  or RST) get the full 1-65535 range. Hosts silent on the triage set get a
-  short retry on the well-known ports plus a UDP check, and any answer
-  promotes them to the full range. Hosts that stay silent are never dropped
-  without a trace: they are counted in the closing summary line
-  (`N hosts: A live, B silent after triage, C deep-scanned, D still silent`)
-  and the scan is flagged incomplete. Pacing is adaptive: the rate climbs
-  while no loss is seen and halves when timeouts or RSTs spike, packets are
-  lost, or local resources run short (too many open files, send buffer
-  full). Each host is paced on its own share, so one lossy or rate-limiting
-  host does not slow the rest. Raw-socket privileges select SYN on IPv4.
-  Any explicit `--scan-type`, `--rate`, `--concurrency`, `--host-concurrency`,
-  `--timeout`, `--ports`, `--fast` or `--ping` overrides the automatic choice.
-- **Credentialed audits are opt-in.** Setting `GROMA_SSH_USER` or
-  `GROMA_WINRM_USER` does *not* enable them (that would offer the credentials
-  to every host in the range); pass `--ssh-audit` / `--winrm-audit` (or
-  `--compliance`). The audit confirms version-based findings against the
-  real installed versions. Use `--cred-scope <cidr,ip,...>` to restrict it:
-  hosts outside the scope (and hostnames, which are not resolved for scoping)
-  are scanned without credentials. Without a scope and with more than one
-  target, groma warns that credentials go to every host.
-
-```sh
-export GROMA_SSH_USER=admin
-export GROMA_SSH_KEY=~/.ssh/id_ed25519
-./groma scan --ssh-audit --cred-scope 10.0.0.5/32 10.0.0.0/24
-```
-
-Safety rules: SSH password authentication is refused when host-key
-verification is disabled (`--ssh-insecure-host-key`) — use key auth or a
-known_hosts entry. `--winrm-insecure` (no TLS certificate verification)
-prints a warning; WinRM over HTTP (`--winrm-http`) uses NTLM message
-sealing. The NVD API key is read from the `NVD_API_KEY` environment variable
-only (the `--nvd-api-key` flag was removed because flag values leak into the
-process list and shell history).
+Targets can be hosts, URLs (scanned as their hostname), CIDR blocks and
+ranges (`10.0.0.1-50`, `10.0.0.1-10.0.0.50`), several per command.
 
 ### Flags
 
-The common ones — most scans need none of them:
+These are all the flags `groma scan --help` shows:
 
-```
---ports <spec>          port list/range (nmap format, default 1-65535)
---fast                  top-N ports only
---ping                  skip targets that don't answer a quick TCP probe (sparse subnets)
---resume <file>         checkpoint file: skip hosts already finished in a previous run
---target-file <file>    read targets (one host/CIDR/range per line; '-' = stdin)
---compliance <file>     run a Tenable .audit CIS/DISA-STIG policy over SSH
---cred-scope <cidrs>    restrict credentialed audits (--ssh-audit/--winrm-audit/--compliance) to these CIDRs/IPs
---haruspex              opt in to Haruspex triage (off by default)
---fail-on <sev>         exit 2 on a confirmed finding at/above severity (low|medium|high|critical)
---fail-on-kev           exit 2 on a confirmed finding listed in CISA KEV
---fail-on-epss <0-1>    exit 2 on a confirmed finding with EPSS at/above this probability
---format <fmt>          text | json | sarif | csv | html
---no-history           do not save this scan to the local history
---no-app-probe          skip the web-app version probe (also GROMA_NO_APP_PROBE=1)
---webhook <url>         POST a JSON scan summary (repeatable; see History, diffs and alerts)
---notify-on <mode>      new-high (default) | new | always
--o, --output <file>     output file
--v, --verbose           verbose output
+| Flag | What it does |
+|---|---|
+| `--ports <spec>` | Ports to scan, nmap format (`80,443`, `1-1000`). Default: every TCP port, 1-65535. |
+| `--safe` | Production-friendly scanning (see [Safe mode](#safe-mode)). |
+| `--auth <file>` | Credential profile file: which credentials may go to which hosts (see [Credentialed audits](#credentialed-audits---auth)). |
+| `--compliance <file>` | Tenable `.audit` CIS/DISA-STIG policy, run over SSH on hosts with an SSH profile. |
+| `--fail-on <expr>` | Exit code 2 when a finding matches (see [CI gating](#ci-gating---fail-on)). |
+| `--offline` | No update or lookup network calls: no NVD, KEV/EPSS from cache only, no automatic check update. Webhooks still run. |
+| `--webhook <url>` | POST a JSON summary of the scan (repeatable; see [History, diffs and alerts](#history-diffs-and-alerts)). |
+| `--fresh` | Discard this scan's automatic resume checkpoint and start over. |
+| `-o, --output <file>` | Write the report to a file; the format follows the extension. |
+| `-v, --verbose` | Print every decision and its reason. |
+
+`groma plan <targets> [flags]` takes the same flags and prints what the scan
+would do, without sending anything to the targets.
+
+### How groma decides
+
+Before the first probe groma plans the run from its context and prints one
+line, e.g. `groma: 1024 hosts → staged scan (triage 25 ports, then full range
+on live hosts), SYN, adaptive rate`; `-v` (or `groma plan`) adds the reason
+behind every choice. The rules:
+
+- **Scan type.** SYN (half-open, IPv4) when raw sockets are available (root
+  or `CAP_NET_RAW`), otherwise the TCP-connect scanner. IPv6 targets always
+  use connect. Every open port is confirmed with a real handshake.
+- **Strategy.** Up to 256 hosts are scanned directly over the full port
+  range. Above that the scan is staged: every host is triaged on 25
+  high-yield ports, and hosts that answer anything (open or RST) get the full
+  1-65535 range. Hosts silent on the triage set get a short retry on the
+  well-known ports plus a UDP check; any answer promotes them to the full
+  range. Hosts that stay silent are counted in the closing summary and the
+  scan is flagged incomplete, never dropped without a trace.
+- **Pacing.** Adaptive: the rate starts from the measured round-trip time and
+  connection budget, climbs while no loss is seen and halves when timeouts or
+  RSTs spike or local resources run short. Each host is paced on its own
+  share. The dial timeout follows the measured RTT.
+- **Time budget.** Per host, scaled with the sweep size and the open ports
+  found, capped at 5 minutes. A host that runs out of budget is reported
+  incomplete, never "clean".
+- **Output.** The report format follows the `-o` extension (`.json`,
+  `.sarif` or `.sarif.json`, `.csv`, `.html`; anything else and stdout are
+  text). Colour and the live progress line appear only on an interactive
+  terminal, never under CI (`CI`, `GITHUB_ACTIONS`, `GITLAB_CI`, ...) or with
+  `NO_COLOR` set.
+- **Resume.** Every scan of more than one host records each finished host in
+  a checkpoint under `$XDG_DATA_HOME/groma/checkpoints` (default
+  `~/.local/share/groma/checkpoints`; directory 0700, files 0600), named by
+  a hash of the sorted target list and the scan options. Re-running the same
+  command after an interruption prints `resuming: N of M hosts already done`
+  and scans only the rest. A scan that finishes every host deletes its
+  checkpoint; after an incomplete scan it is kept, so the same command retries
+  just the unfinished hosts. Checkpoints untouched for 14 days are ignored and
+  pruned; `--fresh` deletes the current one. Changing any option that affects
+  results (ports, scan type, safe mode, the check set or policy content, the
+  auth file content or profile settings, ...) starts a new checkpoint.
+- **Credentials.** Audits run per host, automatically, when a credential
+  profile matches the host and the matching port is open (see below).
+- **Updates.** The check bundle is refreshed before a scan when the last
+  update is older than 24h (`GROMA_AUTO_UPDATE_INTERVAL`), fail-open and
+  bounded to 15s; `--offline` skips it.
+- **History and alerts.** Every scan is saved to the local history, and
+  webhooks fire on new high/critical or newly-KEV findings (see below).
+
+### CI gating (`--fail-on`)
+
+`--fail-on` takes comma-separated tokens; the scan exits 2 when any finding
+matches any of them:
+
+| Token | Matches |
+|---|---|
+| `low`, `medium`, `high`, `critical` | a finding at or above that severity |
+| `kev` | a finding listed in the CISA Known Exploited Vulnerabilities catalog |
+| `epss>=0.5` (or `epss>0.5`) | a finding whose EPSS exploit probability is at or above the value (0-1) |
+| `unproven` | also count version-based findings that are not confirmed (by default they are excluded: a distro may have backported the fix) |
+
+Example: `--fail-on high,kev`. A bad expression is rejected before the scan
+starts. The gate fails closed (exit 1) when its verdict cannot be trusted:
+the scan was incomplete, or a `kev`/`epss` token was used and the KEV/EPSS
+data could not be obtained (no network and no cache). A bare severity
+(`--fail-on high`) behaves exactly as before.
+
+Text output marks KEV findings with `KEV` and shows `EPSS 0.94 (p99)`; CSV
+appends `kev`, `kev_due_date`, `epss`, `epss_percentile` columns; JSON
+carries `kev`, `kev_due_date`, `epss`, `epss_percentile`, `exploit_refs`;
+SARIF results carry them as properties with `rank` = EPSS × 100.
+
+### Safe mode
+
+`--safe` is the one switch for scanning production systems. It skips:
+
+- default-credential checks (no login attempts of any kind);
+- SNMP community guessing and the other UDP probes (DNS, NTP, SNMP, ...);
+- active YAML `probe:` checks;
+- client-first service probes that send a protocol hello (Redis `INFO`,
+  PostgreSQL SSLRequest, RDP X.224, MongoDB, AMQP, ZooKeeper, memcached);
+- the SMB negotiate on 445 and the FTP anonymous-login check;
+- the UDP liveness check of staged scans.
+
+What still runs: the TCP sweep and passive banner read, HTTP GETs (service
+identification and the web-app version probe), TLS handshakes (TLS
+inspection), the SSH identification and `KEXINIT` read every SSH client
+performs (algorithm inspection, no login), SNMP communities you supply in
+`GROMA_SNMP_COMMUNITY`, and credentialed audits configured with `--auth`
+(they are authorised reads). The scan prints one line listing what it
+skipped, and `--safe` is part of the resume signature.
+
+### Credentialed audits (`--auth`)
+
+A credentialed audit logs in and matches the real installed package
+versions (SSH: `dpkg`/`rpm`/`apk`/`pacman`; WinRM: the Windows uninstall
+registry) through the same check engine, which confirms or clears the
+version-based *unproven* findings. Credentials are bound to hosts by a
+profile file:
+
+```yaml
+# groma-auth.yaml  (chmod 600: groma refuses a file group or others can read)
+version: 1
+profiles:
+  - name: linux-servers
+    scope: ["10.0.0.0/24", "*.prod.example.com"]
+    ssh:
+      user: auditor
+      key_file: ~/.ssh/groma_audit             # a path, not the key
+      key_passphrase_env: GROMA_AUDIT_KEY_PASS # the NAME of an env var
+      # port: 22                     default; if 22 is closed, a port identified as SSH is used
+      # known_hosts: ~/.ssh/known_hosts   default; unknown host keys are refused
+      # insecure_host_key: false
+  - name: windows
+    scope: ["10.0.5.0/24"]
+    winrm:
+      user: 'CORP\auditor'
+      password_env: GROMA_AUDIT_WINRM_PASS
+      # transport: https             default (5986, certificate verified); or http-sealed (5985, NTLM-sealed)
+      # port: 5986
+      # insecure_tls: false
 ```
 
-The KEV/EPSS gates fail closed: if the intel data could not be obtained
-(no network and no cache), `--fail-on-kev` / `--fail-on-epss` exit 1 rather
-than pass. Like `--fail-on`, they ignore unproven version-based findings
-unless `--fail-on-unproven` is set. Text output marks KEV findings with
-`KEV` and shows `EPSS 0.94 (p99)`; CSV appends `kev`, `kev_due_date`,
-`epss`, `epss_percentile` columns; JSON carries `kev`, `kev_due_date`,
-`epss`, `epss_percentile`, `exploit_refs`; SARIF results carry them as
-properties with `rank` = EPSS × 100.
+```sh
+export GROMA_AUDIT_KEY_PASS=...  GROMA_AUDIT_WINRM_PASS=...
+groma scan --auth groma-auth.yaml 10.0.0.0/22
+```
+
+Rules, enforced when the file is loaded, before anything is sent:
+
+- Secrets are never written in the file: a `password:`/`passphrase:` key is
+  an error. Use `*_env` (the name of an environment variable, which must be
+  set) or a `key_file` path. Error messages never quote a value from the file.
+- The file must be mode 0600 or stricter on Unix (a warning on Windows).
+  Strict YAML: one document, `version: 1`, unknown keys rejected.
+- Profiles are tried in order; the first whose scope contains the host wins.
+  A host no profile matches gets no credentials at all.
+- An IP target only matches CIDR/IP scope entries; a hostname target only
+  matches hostname globs (`*` matches within one label: `*.example.com`
+  matches `a.example.com`, not `a.b.example.com`). Names are never resolved to
+  decide whether credentials may be sent.
+- SSH password authentication with `insecure_host_key: true` is refused.
+- The SSH audit runs on a matching host when the profile's port is open (or,
+  with the port left at its default, a port identified as SSH); the WinRM
+  audit when the transport's port is open. `--compliance` runs on hosts with
+  an SSH profile. One closing line counts audited, failed and skipped hosts.
+
+Without `--auth`, `GROMA_SSH_*` / `GROMA_WINRM_*` credentials in the
+environment are used only when the scan has exactly one target host; for a
+multi-host scan groma ignores them and says so.
+
+### Environment variables
+
+| Variable | Purpose |
+|---|---|
+| `GROMA_SSH_USER`, `GROMA_SSH_KEY`, `GROMA_SSH_PASSWORD`, `GROMA_SSH_KEY_PASSPHRASE` | SSH credentials for a single-target scan (or the legacy `--ssh-audit`); an ssh-agent (`SSH_AUTH_SOCK`) is also offered |
+| `GROMA_WINRM_USER`, `GROMA_WINRM_PASSWORD` | WinRM credentials for a single-target scan (or the legacy `--winrm-audit`) |
+| `GROMA_SNMP_COMMUNITY` | up to 3 SNMP communities (comma-separated) for read-only device identification |
+| `NVD_API_KEY` | NVD API key for higher rate limits (never a flag) |
+| `GROMA_WEBHOOK_URL`, `GROMA_WEBHOOK_SECRET` | a webhook URL; the HMAC-SHA256 signing secret |
+| `GROMA_NO_HISTORY=1` | do not save scans to the local history |
+| `GROMA_NO_APP_PROBE=1` | skip the web-app version probe |
+| `GROMA_AUTO_UPDATE=0`, `GROMA_AUTO_UPDATE_INTERVAL` | turn off / tune the automatic check-bundle refresh |
+| `GROMA_HARUSPEX=1`, `GROMA_HARUSPEX_URL` | opt in to Haruspex triage |
+| `GROMA_SERVICES_FILE` | extra operator banner rules |
+| `XDG_DATA_HOME` | base of the history, checks and checkpoint directories |
+| `NO_COLOR`, `CI` | no colour; CI also turns off the progress line |
+
+### Legacy flags
+
+Every flag groma had before is still accepted, hidden from `--help`, with
+unchanged behaviour, so existing scripts keep working: `--fast`, `--checks`,
+`--format` (overrides the `-o` extension), `--fail-on-kev`,
+`--fail-on-epss <v>`, `--fail-on-unproven` (the same as the `kev`, `epss>=v`
+and `unproven` tokens, evaluated by the same gate), `--timeout`,
+`--concurrency`, `--host-concurrency`, `--rate`, `--scan-type`, `--ping`,
+`--udp`, `--target-file`, `--resume <file>` (an explicit checkpoint; takes
+precedence over the automatic one), `--no-app-probe`, `--no-history`,
+`--history-keep`, `--allow-incomplete-baseline`, `--notify-on`,
+`--webhook-format`, `--webhook-insecure`, `--haruspex`, `--haruspex-url`,
+`--no-triage`, `--check-default-creds`, `--tls-check`, `--ssh-algos`,
+`--nvd`, `--nvd-cache`, `--intel`, `--intel-offline`, `--intel-cache`,
+`--auto-update`, and the pre-`--auth` credential flags `--ssh-audit`,
+`--ssh-port`, `--ssh-known-hosts`, `--ssh-insecure-host-key`,
+`--winrm-audit`, `--winrm-http`, `--winrm-insecure`, `--winrm-port` and
+`--cred-scope`. The credential flags keep their old semantics (credentials
+from `GROMA_SSH_*`/`GROMA_WINRM_*`, offered to every target or to
+`--cred-scope`, with the same warnings and refusals); they cannot be combined
+with `--auth`. `--nvd-api-key` is an error: use `NVD_API_KEY`.
 
 ### History, diffs and alerts
 
 Every completed scan is saved to `$XDG_DATA_HOME/groma/history` (default
 `~/.local/share/groma/history`; directory 0700, files 0600) as an append-only
 JSON-lines file per target set, keeping the newest 50 per target set
-(`--history-keep N`). Opt out with `--no-history` or `GROMA_NO_HISTORY=1`.
+Opt out with `GROMA_NO_HISTORY=1`.
 A failure to save only warns; it never fails the scan. Scans that did not
 complete are saved and flagged `INCOMPLETE`, and are never used as a diff
-baseline unless `--allow-incomplete-baseline` is given.
+baseline.
 
 ```sh
 groma history list                      # saved scans (id, time, target key, counts)
@@ -162,14 +294,12 @@ groma history prune --keep 20           # trim every target set
 Webhooks (`--webhook <url>`, repeatable, or `GROMA_WEBHOOK_URL`) post a compact
 JSON summary: counts by severity, new/resolved against the previous scan, the
 top 10 findings by priority (KEV first), the scan id and an `incomplete` flag.
-`--webhook-format slack` sends a Slack-compatible `{"text": ...}` message.
-`--notify-on new-high` (default) posts only when a new high/critical or a
-newly-KEV finding appeared; `new` posts on any new finding; `always` on every
-scan. With no earlier scan (first run, or `--no-history`) every finding counts
+Webhooks post only when a new high/critical or a newly-KEV finding appeared
+(the hidden `--notify-on new|always` and `--webhook-format slack` change
+that). With no earlier scan (first run, or history off) every finding counts
 as new. A webhook failure only warns and never changes the exit code.
 
-Webhook safety: HTTPS is required (plain `http://` only to loopback, or with
-`--webhook-insecure`). Addresses are checked after DNS resolution and on every
+Webhook safety: HTTPS is required (plain `http://` only to loopback). Addresses are checked after DNS resolution and on every
 redirect: link-local/cloud-metadata (169.254.0.0/16, fe80::/10), ULA
 (fc00::/7) and multicast are refused, loopback only when the URL itself names
 a loopback host. Redirects to another host are refused; the timeout is 10s and
@@ -180,15 +310,15 @@ appear in warnings.
 
 #### Scheduled scans
 
-groma has no daemon; use cron or a systemd timer. `--resume` lets an
-interrupted run continue per host, history supplies the baseline, and the
-webhook alerts on what changed:
+groma has no daemon; use cron or a systemd timer. The automatic checkpoint
+lets an interrupted run continue per host, history supplies the baseline,
+and the webhook alerts on what changed:
 
 ```sh
 # /etc/groma/env (chmod 600): GROMA_WEBHOOK_URL=https://hooks.example.com/...
 #                             GROMA_WEBHOOK_SECRET=...
 # cron: every night at 02:30
-30 2 * * *  . /etc/groma/env; groma scan --target-file /etc/groma/targets.txt --resume /var/lib/groma/nightly.resume -o /var/lib/groma/latest.json --format json
+30 2 * * *  . /etc/groma/env; groma scan 10.0.0.0/22 192.168.10.0/24 -o /var/lib/groma/latest.json
 ```
 
 ```ini
@@ -196,7 +326,7 @@ webhook alerts on what changed:
 [Service]
 Type=oneshot
 EnvironmentFile=/etc/groma/env
-ExecStart=/usr/local/bin/groma scan --target-file /etc/groma/targets.txt --resume /var/lib/groma/nightly.resume --notify-on new-high -o /var/lib/groma/latest.json --format json
+ExecStart=/usr/local/bin/groma scan 10.0.0.0/22 192.168.10.0/24 -o /var/lib/groma/latest.json
 # /etc/systemd/system/groma-scan.timer
 [Timer]
 OnCalendar=*-*-* 02:30:00
@@ -205,25 +335,13 @@ Persistent=true
 WantedBy=timers.target
 ```
 
-Delete the `--resume` file once a run finishes cleanly if you want the next
-run to rescan every host; run `groma history prune` occasionally to bound disk use.
+A finished run deletes its checkpoint, so the next night scans every host
+again; run `groma history prune` occasionally to bound disk use.
 
 By default the scan sends at most 4 extra GET requests per web port to read
 an application's version from its documented public endpoint (for example
-Grafana's `/api/health`). Use `--no-app-probe` (or `GROMA_NO_APP_PROBE=1`) to
-skip it entirely; apps whose Server header names no product then go
-unidentified. The flag is part of the `--resume` signature, so a checkpoint
-made with a different setting is ignored.
-
-Advanced overrides exist but are hidden from `--help` to keep it simple —
-e.g. `--nvd=false` / `--check-default-creds=false` / `--udp=false` for a
-lean or offline scan (or the visible `--offline`, which turns off NVD
-lookups, makes KEV/EPSS cache-only and skips the automatic check update; plus
-`--intel=false` or `--intel-offline` for the
-KEV/EPSS lookup, and `--intel-cache <dir>`), `--scan-type`, `--fail-on-unproven`, and the tuning
-flags (`--concurrency`, `--rate`, `--timeout`, …). `--rate` caps new
-connections/sec, spread evenly — set it to probe a host gently enough not to
-trip a rate-based block.
+Grafana's `/api/health`). Set `GROMA_NO_APP_PROBE=1` to skip it; apps whose
+Server header names no product then go unidentified.
 
 ### Writing a check
 
@@ -261,7 +379,7 @@ replaces an earlier one with the same `id`:
 Every file in every layer goes through the strict loader (unknown keys,
 non-version bounds, empty ranges and duplicate IDs are errors). With `-v`
 the scan logs the set's size, the installed bundle version and a content
-hash; the same hash keys `--resume`, so a changed check set re-scans hosts.
+hash; the same hash is part of the resume signature, so a changed check set re-scans hosts.
 
 ### Version ranges
 
@@ -287,7 +405,8 @@ non-default configuration, which the check's description should say.
 
 A check may carry a `probe:` block: one connection, one optional payload,
 one bounded read, then matchers over the response. Probes run after
-service discovery, under the scan's `--rate` limit and connection budget.
+service discovery, under the scan's rate limit and connection budget;
+`--safe` turns them off.
 
 ```yaml
 id: groma-docker-api-unauth
@@ -366,7 +485,7 @@ checks for a newer groma release and prints a one-line notice; the binary is
 **never** replaced automatically. `-v` prints what the auto-update did and the
 check set (bundle version, set SHA-256) the scan loaded. Bookkeeping lives in
 `~/.local/share/groma/auto-update.json` (mode 0600). It stays on in CI; turn
-it off with `GROMA_AUTO_UPDATE=0`, `--offline`, or `--intel-offline`.
+it off with `GROMA_AUTO_UPDATE=0` or `--offline`.
 Concurrent scans and updates share the install lock: an install is a
 directory rename, and a scan waits for a running install to finish before
 loading, so it never sees a half-installed set.
@@ -434,7 +553,9 @@ internal/
   creds/                default-credential checkers (wire + HTTP), read-only SNMP system query
   devices/              SNMP device signatures (sysDescr / sysObjectID → vendor, product, version, CPE)
   nvd/                  NVD API client with CPE 2.2→2.3 conversion + caching
-  audit/                SSH credentialed package audit
+  audit/                SSH/WinRM credentialed audits
+  authprofile/          --auth credential profile file (scopes, env-var secret references)
+  plan/                 the autopilot: scan plan from context
   compliance/           .audit CIS/DISA-STIG parser + evaluator
   intel/                CISA KEV + FIRST EPSS clients (cached, fail-open) and finding enrichment
   haruspex/             finding triage client

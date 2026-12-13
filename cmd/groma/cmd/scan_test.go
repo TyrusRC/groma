@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -202,14 +203,13 @@ func TestValidateCredentialPolicyRefusesPasswordWithInsecureHostKey(t *testing.T
 	defer func() { scanSSHAudit, scanSSHInsecureHostKey = oldAudit, oldInsecure }()
 	scanSSHAudit, scanSSHInsecureHostKey = true, true
 
-	t.Setenv("GROMA_SSH_USER", "u")
-	t.Setenv("GROMA_SSH_PASSWORD", "p")
-	t.Setenv("GROMA_SSH_KEY", "")
-	if err := validateCredentialPolicy(1, true); err == nil {
+	env := map[string]string{"GROMA_SSH_USER": "u", "GROMA_SSH_PASSWORD": "p"}
+	getenv := func(k string) string { return env[k] }
+	if err := validateCredentialPolicy(1, true, getenv, io.Discard); err == nil {
 		t.Error("password auth with host key checking off must be refused")
 	}
-	t.Setenv("GROMA_SSH_KEY", "/some/key")
-	if err := validateCredentialPolicy(1, true); err != nil {
+	env["GROMA_SSH_KEY"] = "/some/key"
+	if err := validateCredentialPolicy(1, true, getenv, io.Discard); err != nil {
 		t.Errorf("key auth is allowed: %v", err)
 	}
 }

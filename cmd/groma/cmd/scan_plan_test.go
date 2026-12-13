@@ -255,7 +255,7 @@ func testScanCommand(t *testing.T, set map[string]string) *cobra.Command {
 func TestPlanInputsDefaultsAreAuto(t *testing.T) {
 	saveScanFlags(t)
 	scanPorts, scanFast, scanPing, scanScanType, scanTimeout, scanConcurrency, scanHostConcurrency, scanRate = "", false, false, "connect", 5*time.Minute, 0, 0, 0
-	// scan-type reads "connect" (resolveAutoDefaults rewrote auto) but was
+	// scan-type reads "connect" (a value applyPlan may have written) but was
 	// never set: still auto.
 	in := planInputs(testScanCommand(t, nil), []string{"10.0.0.1", "::1"}, true, 3*time.Millisecond, true, false)
 	if in.ScanType != "" || in.Timeout != 0 || in.Concurrency != 0 || in.Rate != 0 || in.HostConcurrency != 0 {

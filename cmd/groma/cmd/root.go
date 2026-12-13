@@ -22,35 +22,24 @@ var (
 var rootCmd = &cobra.Command{
 	Use:   "groma",
 	Short: "Network vulnerability scanner",
-	Long: `groma discovers open ports and services on a host, fingerprints
+	Long: `groma discovers open ports and services on hosts, fingerprints
 service versions, and matches them against a declarative YAML check
-library to find known vulnerabilities.
+library, NVD and exploit intelligence to find known vulnerabilities.
 
-Port discovery uses groma's own zero-dependency TCP-connect scanner.
-The default is every TCP port, 1-65535 — groma never silently narrows
-to a top-N subset unless you ask it to with --fast.
+Give it a target; it plans the rest from context: every TCP port by
+default, SYN or connect scan, adaptive pacing, staging of large ranges,
+automatic resume, output format from the -o extension.
 
 Examples:
-  # Scan a single host, every TCP port (the default)
-  groma scan 10.0.0.5
+  groma scan 10.0.0.5                              # one host, every TCP port
+  groma scan 10.0.0.0/24                           # a subnet
+  groma scan --fail-on high,kev -o results.sarif 10.0.0.5
+  groma scan --auth groma-auth.yaml 10.0.0.0/24    # credentialed audit
+  groma scan --safe 10.0.0.0/24                    # production-friendly
+  groma plan 10.0.0.0/24                           # dry run: what would scan do?
 
-  # Faster, narrower first pass (top-N ports)
-  groma scan --fast 10.0.0.5
-
-  # Load a check library and emit JSON
-  groma scan --checks ./checks -o report.json --format json 10.0.0.5
-
-  # CI gate: fail the build (exit code 2) on a high-or-above finding
-  groma scan --checks ./checks --fail-on high 10.0.0.5
-
-  # Compare against the previous scan of the same targets, then alert
-  groma history diff --fail-on-new high
-  groma scan --webhook https://hooks.example.com/x 10.0.0.5
-
-  # Update checks and intel caches, and see if a newer groma is out
-  groma update
-  groma update --check          # dry run: report only
-  groma update --rollback       # restore the previous check set`,
+  groma history diff --fail-on-new high            # compare with the previous scan
+  groma update                                     # checks, intel caches, release check`,
 	Version: version,
 	// main prints the returned error once; without these cobra also dumps the
 	// usage text and repeats the error on every runtime failure or CI gate.
@@ -65,7 +54,7 @@ func Execute() error {
 
 func init() {
 	rootCmd.PersistentFlags().BoolVarP(&verbose, "verbose", "v", false, "enable verbose output")
-	rootCmd.PersistentFlags().StringVarP(&output, "output", "o", "", "output file (default: stdout)")
+	rootCmd.PersistentFlags().StringVarP(&output, "output", "o", "", "write the report to `file` (format from the extension: .json .sarif .csv .html, else text; default stdout)")
 	rootCmd.Version = currentVersion()
 	rootCmd.SetVersionTemplate(versionLine())
 	rootCmd.AddCommand(versionCmd)

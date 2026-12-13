@@ -118,8 +118,11 @@ func probePort(ctx context.Context, host string, r *PortResult) *ServiceInfo {
 
 	// Phase 2b: client-first probe for services that never speak first
 	// (Redis, memcached, PostgreSQL, RDP), tried on their well-known port.
-	if si := probeByPort(ctx, addr, r); si != nil {
-		return si
+	clientFirst := ClientFirstProbesAllowed(ctx)
+	if clientFirst {
+		if si := probeByPort(ctx, addr, r); si != nil {
+			return si
+		}
 	}
 
 	// Phase 3: HTTP probe — send a GET request. Most web services don't
@@ -137,7 +140,7 @@ func probePort(ctx context.Context, host string, r *PortResult) *ServiceInfo {
 	// Phase 5: a silent port that is not HTTP or TLS may still be a
 	// client-first service on a non-default port (Redis on 6380, PostgreSQL
 	// on 5433). A port that sent any greeting is server-first, so skip it.
-	if r.Banner == "" {
+	if clientFirst && r.Banner == "" {
 		if si := probeClientFirstAnyPort(ctx, addr, r); si != nil {
 			return si
 		}
@@ -149,6 +152,22 @@ func probePort(ctx context.Context, host string, r *PortResult) *ServiceInfo {
 		return &ServiceInfo{Product: svc, Service: svc}
 	}
 	return nil
+}
+
+type noClientFirstKey struct{}
+
+// WithoutClientFirstProbes returns a context under which service probing
+// sends no client-first protocol payload (Redis INFO, PostgreSQL SSLRequest,
+// RDP X.224, MongoDB, AMQP, ZooKeeper, ...): only the passive banner read,
+// an HTTP GET and a TLS handshake. Used by groma's --safe mode.
+func WithoutClientFirstProbes(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noClientFirstKey{}, true)
+}
+
+// ClientFirstProbesAllowed reports whether ctx permits client-first probes.
+func ClientFirstProbesAllowed(ctx context.Context) bool {
+	off, _ := ctx.Value(noClientFirstKey{}).(bool)
+	return !off
 }
 
 // dialProbe opens a paced probe connection (see WithPacing).

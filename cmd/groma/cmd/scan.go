@@ -10,14 +10,14 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
-	"github.com/TyrusRC/groma/internal/audit"
 	"github.com/TyrusRC/groma/internal/checks"
 	"github.com/TyrusRC/groma/internal/compliance"
-	"github.com/TyrusRC/groma/internal/core"
 	"github.com/TyrusRC/groma/internal/haruspex"
 	"github.com/TyrusRC/groma/internal/history"
 	"github.com/TyrusRC/groma/internal/intel"
+	"github.com/TyrusRC/groma/internal/notify"
 	"github.com/TyrusRC/groma/internal/reporting"
 	"github.com/TyrusRC/groma/internal/targets"
 	"github.com/TyrusRC/groma/internal/updater"
@@ -74,140 +74,218 @@ var (
 	scanNoAppProbe bool
 	scanOffline    bool
 	scanAutoUpdate bool
+
+	scanSafe     bool
+	scanAuthPath string
+	scanFresh    bool
 )
+
+// visibleScanFlags is the whole user-facing surface of `groma scan` (plus
+// the global -o/-v). Everything else is derived from context; every older
+// flag still works but is hidden. TestScanFlagSurface guards this list.
+var visibleScanFlags = []string{"ports", "safe", "auth", "compliance", "fail-on", "offline", "webhook", "fresh"}
+
+// scanFlagGroups orders the visible flags in `groma scan --help`.
+var scanFlagGroups = []flagGroup{
+	{"What to scan", []string{"ports"}},
+	{"How to scan", []string{"safe", "offline", "fresh"}},
+	{"Credentials", []string{"auth", "compliance"}},
+	{"Results", []string{"output", "fail-on", "webhook"}},
+	{"Global", []string{"verbose", "help"}},
+}
+
+const scanLong = `Scan hosts, subnets or ranges for open ports, services and known
+vulnerabilities. Give it a target: groma plans the rest from context (SYN or
+connect scan, pacing, staging of large ranges, which checks apply, output
+format from the -o extension, automatic resume of multi-host scans).
+Run ` + "`groma plan <target>`" + ` to see what it would do without sending anything.
+
+Examples:
+  # one host, every TCP port
+  groma scan 10.0.0.5
+
+  # a subnet (resumes automatically if interrupted; --fresh starts over)
+  groma scan 10.0.0.0/24
+
+  # CI gate: SARIF output, exit 2 on a high/critical or CISA KEV finding
+  groma scan --fail-on high,kev -o results.sarif 10.0.0.5
+
+  # credentialed audit: profiles map scopes to credentials (secrets stay in env vars)
+  groma scan --auth groma-auth.yaml 10.0.0.0/24
+
+  # production-friendly: no credential guessing, no protocol hellos
+  groma scan --safe 10.0.0.0/24`
 
 var scanCmd = &cobra.Command{
 	Use:   "scan <host|CIDR|range> [target...]",
 	Short: "Scan hosts, subnets (CIDR), or IP ranges for open ports, services, and known vulnerabilities",
+	Long:  scanLong,
 	Args:  cobra.ArbitraryArgs,
 	RunE:  runScan,
 }
 
 func init() {
-	scanCmd.Flags().StringVar(&scanPorts, "ports", "", "explicit port list/range (nmap format, e.g. \"80,443\" or \"1-1000\"); overrides --fast")
-	scanCmd.Flags().BoolVar(&scanFast, "fast", false, "scan only a top-N ports subset instead of the full 1-65535 default (quicker, NOT exhaustive)")
-	scanCmd.Flags().StringVar(&scanChecksDir, "checks", "", "extra directory of check YAML files, added to the bundled and installed checks (overrides by id)")
-	scanCmd.Flags().StringVar(&scanFormat, "format", "text", "output format: text, json, sarif, csv, html")
-	scanCmd.Flags().StringVar(&scanFailOn, "fail-on", "", "exit code 2 if a finding at or above this severity is found (none|low|medium|high|critical); unproven version-based findings are excluded unless --fail-on-unproven")
-	scanCmd.Flags().BoolVar(&scanFailOnUnproven, "fail-on-unproven", false, "also count unproven (version-based, possibly backport-patched) findings toward --fail-on")
-	scanCmd.Flags().DurationVar(&scanTimeout, "timeout", 5*time.Minute, "scan timeout budget per host")
-	scanCmd.Flags().IntVar(&scanConcurrency, "concurrency", 0, "max in-flight connections across the whole scan (0 = auto, ulimit-aware)")
-	scanCmd.Flags().IntVar(&scanHostConcurrency, "host-concurrency", 0, "how many hosts to analyse in parallel (0 = auto); the native scanner's connection budget is bounded globally and separately")
-	scanCmd.Flags().StringVar(&scanTargetFile, "target-file", "", "read additional targets (one host/CIDR/range per line; '-' reads stdin) in addition to any given as arguments")
-	scanCmd.Flags().StringVar(&scanScanType, "scan-type", "auto", "scan type: auto/connect (TCP-connect, no privileges) or syn (raw-socket half-open scan: Linux, IPv4, needs root/CAP_NET_RAW; falls back to connect otherwise)")
-	scanCmd.Flags().BoolVar(&scanPing, "ping", false, "host discovery: skip targets that don't answer a quick TCP probe (faster on sparse subnets; a host firewalled on all common ports will be skipped, so off by default)")
-	scanCmd.Flags().BoolVar(&scanUDP, "udp", true, "probe common UDP services (DNS, NTP, SNMP) with protocol-specific probes (on by default; only ports that give a valid reply are reported — no blind UDP sweep)")
-	scanCmd.Flags().IntVar(&scanRate, "rate", 0, "max new connections/sec, spread evenly (0 = unlimited). Set it to scan a host gently enough not to trip a rate-based block.")
-	scanCmd.Flags().BoolVar(&scanHaruspex, "haruspex", false, "opt in to Haruspex triage: send findings to a Haruspex decision server and annotate them (off by default; also enabled by GROMA_HARUSPEX=1 or --haruspex-url)")
-	scanCmd.Flags().StringVar(&scanHaruspexURL, "haruspex-url", "", "Haruspex decision server base URL (implies --haruspex; default: http://127.0.0.1:3000, or GROMA_HARUSPEX_URL)")
-	scanCmd.Flags().StringVar(&scanCredScope, "cred-scope", "", "comma-separated CIDRs/IPs: credentialed audits (--ssh-audit, --winrm-audit, --compliance) run only on hosts inside this list; other hosts are scanned without credentials")
-	scanCmd.Flags().StringVar(&scanResume, "resume", "", "checkpoint file: finished hosts are appended as they complete, and hosts already in it are skipped on re-run (an interrupted large scan continues instead of restarting)")
-	scanCmd.Flags().BoolVar(&scanNoAppProbe, "no-app-probe", false, "skip the web-application version probe (up to 4 extra GETs per web port; also GROMA_NO_APP_PROBE=1)")
-	scanCmd.Flags().BoolVar(&scanNoHistory, "no-history", false, "do not save this scan to the local history (also GROMA_NO_HISTORY=1)")
-	scanCmd.Flags().IntVar(&scanHistoryKeep, "history-keep", history.DefaultKeep, "scans to keep in the history per target set")
-	scanCmd.Flags().BoolVar(&scanAllowIncompleteBaseline, "allow-incomplete-baseline", false, "allow an incomplete earlier scan as the baseline for webhook new/resolved counts")
-	scanCmd.Flags().StringArrayVar(&scanWebhooks, "webhook", nil, "POST a JSON scan summary to this URL (repeatable; also GROMA_WEBHOOK_URL; https only unless loopback or --webhook-insecure; sign with GROMA_WEBHOOK_SECRET)")
-	scanCmd.Flags().BoolVar(&scanWebhookInsecure, "webhook-insecure", false, "allow plain http:// webhooks to non-loopback hosts")
-	scanCmd.Flags().StringVar(&scanWebhookFormat, "webhook-format", "generic", "webhook payload: generic or slack")
-	scanCmd.Flags().StringVar(&scanNotifyOn, "notify-on", "new-high", "when to post webhooks: new-high (new high/critical or newly-KEV findings), new (any new finding), always")
-	scanCmd.Flags().BoolVar(&scanNoTriage, "no-triage", false, "deprecated no-op unless Haruspex is opted in: forces triage off")
-	scanCmd.Flags().BoolVar(&scanSSHAudit, "ssh-audit", false, "credentialed local check: SSH into the host and version-match its installed packages (needs GROMA_SSH_USER + GROMA_SSH_PASSWORD/GROMA_SSH_KEY env vars, or a running ssh-agent; never auto-enabled by the environment)")
-	scanCmd.Flags().IntVar(&scanSSHPort, "ssh-port", 22, "SSH port for --ssh-audit")
-	scanCmd.Flags().StringVar(&scanSSHKnownHosts, "ssh-known-hosts", "", "known_hosts path for --ssh-audit host key verification (default: ~/.ssh/known_hosts)")
-	scanCmd.Flags().BoolVar(&scanSSHInsecureHostKey, "ssh-insecure-host-key", false, "skip SSH host key verification for --ssh-audit (opt-in, lab/first-connect targets only — vulnerable to MITM)")
-	scanCmd.Flags().BoolVar(&scanWinRM, "winrm-audit", false, "credentialed Windows check: inventory installed products over WinRM and version-match them (needs GROMA_WINRM_USER + GROMA_WINRM_PASSWORD env vars; runs only on hosts with 5985/5986 open)")
-	scanCmd.Flags().BoolVar(&scanWinRMHTTP, "winrm-http", false, "use plaintext WinRM on 5985 (NTLM-sealed) instead of HTTPS on 5986")
-	scanCmd.Flags().BoolVar(&scanWinRMInsecure, "winrm-insecure", false, "skip WinRM HTTPS certificate verification (opt-in, lab targets only — vulnerable to MITM)")
-	scanCmd.Flags().IntVar(&scanWinRMPort, "winrm-port", 0, "WinRM port for --winrm-audit (default 5986, or 5985 with --winrm-http)")
-	scanCmd.Flags().BoolVar(&scanCheckDefaultCreds, "check-default-creds", true, "bounded default-credential check for discovered services (on by default; --check-default-creds=false to skip); well-known vendor defaults only, stops on first hit, never sprays")
-	scanCmd.Flags().BoolVar(&scanTLSCheck, "tls-check", true, "inspect TLS ports for expired/self-signed certificates and deprecated protocols (TLS 1.0/1.1); on by default, actively-proven findings only")
-	scanCmd.Flags().BoolVar(&scanSSHAlgos, "ssh-algos", true, "inspect SSH servers for deprecated key-exchange/cipher/MAC algorithms via a pre-auth KEXINIT read; on by default")
-	scanCmd.Flags().StringVar(&scanCompliancePath, "compliance", "", "path to a Tenable .audit CIS/DISA-STIG compliance policy to run over SSH (needs the same GROMA_SSH_* credentials as --ssh-audit; CMD_EXEC and FILE_CHECK only — see internal/compliance)")
-	scanCmd.Flags().BoolVar(&scanNVD, "nvd", true, "query the NIST NVD API for CVEs matching discovered service CPEs (on by default, fail-open and cached; --nvd=false to skip for a fully offline scan; set the NVD_API_KEY environment variable for higher rate limits)")
-	// Deprecated: a flag value leaks into the process list and shell history.
-	scanCmd.Flags().String("nvd-api-key", "", "removed: set the NVD_API_KEY environment variable instead")
-	scanCmd.Flags().StringVar(&scanNVDCache, "nvd-cache", "", "directory to cache NVD responses (default: $HOME/.cache/groma/nvd)")
-	scanCmd.Flags().BoolVar(&scanIntel, "intel", true, "enrich CVE findings with CISA KEV (known exploited) and FIRST EPSS (exploit probability) data and rank by them (on by default, fail-open and cached 24h; --intel=false to skip)")
-	scanCmd.Flags().BoolVar(&scanIntelOffline, "intel-offline", false, "use only cached KEV/EPSS data (any age), never fetch")
-	scanCmd.Flags().StringVar(&scanIntelCache, "intel-cache", "", "directory to cache KEV/EPSS data (default: $HOME/.cache/groma/intel)")
-	scanCmd.Flags().BoolVar(&scanFailOnKEV, "fail-on-kev", false, "exit code 2 if any finding is listed in the CISA Known Exploited Vulnerabilities catalog (unproven findings excluded unless --fail-on-unproven)")
-	scanCmd.Flags().BoolVar(&scanOffline, "offline", false, "make no update or lookup network calls: no NVD queries, KEV/EPSS from cache only, no automatic check-bundle update (webhooks and Haruspex still run if you configure them)")
-	scanCmd.Flags().BoolVar(&scanAutoUpdate, "auto-update", true, "refresh the check bundle before scanning when the last update is older than GROMA_AUTO_UPDATE_INTERVAL (default 24h); fail-open, at most 15s (also GROMA_AUTO_UPDATE=0)")
-	scanCmd.Flags().Float64Var(&scanFailOnEPSS, "fail-on-epss", 0, "exit code 2 if any finding's EPSS exploit probability is at or above this value (0-1, e.g. 0.5; unproven findings excluded unless --fail-on-unproven)")
+	f := scanCmd.Flags()
+	// Visible.
+	f.StringVar(&scanPorts, "ports", "", "`ports` to scan, nmap format (\"80,443\", \"1-1000\"); default every TCP port 1-65535")
+	f.BoolVar(&scanSafe, "safe", false, "production-friendly: no default-credential or SNMP community guessing, no active YAML probes, no client-first protocol hellos (banner read, HTTP GET, TLS handshake only); --auth audits still run")
+	f.StringVar(&scanAuthPath, "auth", "", "credential profile `file` (YAML, mode 0600) mapping scopes to SSH/WinRM credentials; secrets stay in env vars; audits run where a profile matches and the port is open")
+	f.StringVar(&scanCompliancePath, "compliance", "", "Tenable .audit CIS/DISA-STIG policy `file`, run over SSH on hosts with an SSH credential profile")
+	f.StringVar(&scanFailOn, "fail-on", "", "exit 2 when a finding matches the `expr`: comma-separated low|medium|high|critical (at or above), kev, epss>=<0-1>, unproven (count version-unconfirmed findings too); e.g. high,kev")
+	f.BoolVar(&scanOffline, "offline", false, "no update or lookup network calls: no NVD queries, KEV/EPSS from cache only, no check update (webhooks still run)")
+	f.StringArrayVar(&scanWebhooks, "webhook", nil, "POST a JSON scan summary to this `url` (repeatable; also GROMA_WEBHOOK_URL; https only unless loopback; signed with GROMA_WEBHOOK_SECRET)")
+	f.BoolVar(&scanFresh, "fresh", false, "discard this scan's automatic resume checkpoint and start over")
 
-	// Keep `groma scan --help` short. Everything groma does — port +
-	// service discovery, bundled CVE checks, NVD, default-credential
-	// checks and UDP probing — runs automatically from just a target.
-	// Credentialed audits and Haruspex triage are opt-in. The flags below are
-	// overrides for advanced use; they still work, they're just hidden
-	// from the default help so a new user never has to read them.
-	for _, hidden := range []string{
-		"scan-type", "udp", "nvd", "check-default-creds",
-		"tls-check", "ssh-algos",
-		"winrm-audit", "winrm-http", "winrm-insecure", "winrm-port",
-		"ssh-audit", "ssh-port", "ssh-known-hosts", "ssh-insecure-host-key",
-		"checks", "concurrency", "host-concurrency", "rate", "timeout",
-		"nvd-api-key", "nvd-cache", "haruspex-url", "no-triage",
-		"history-keep", "allow-incomplete-baseline", "webhook-insecure", "webhook-format",
-		"fail-on-unproven", "intel", "intel-offline", "intel-cache",
-		"auto-update",
-	} {
-		_ = scanCmd.Flags().MarkHidden(hidden)
+	// Hidden: older flags and advanced overrides. They keep working exactly
+	// as before so existing scripts do not break.
+	f.BoolVar(&scanFast, "fast", false, "scan only a top-N ports subset instead of the full 1-65535 default (quicker, NOT exhaustive)")
+	f.StringVar(&scanChecksDir, "checks", "", "extra directory of check YAML files, added to the bundled and installed checks (overrides by id)")
+	f.StringVar(&scanFormat, "format", "text", "output format: text, json, sarif, csv, html (default: from the -o extension)")
+	f.BoolVar(&scanFailOnUnproven, "fail-on-unproven", false, "same as the --fail-on token unproven")
+	f.DurationVar(&scanTimeout, "timeout", 5*time.Minute, "scan timeout budget per host")
+	f.IntVar(&scanConcurrency, "concurrency", 0, "max in-flight connections across the whole scan (0 = auto, ulimit-aware)")
+	f.IntVar(&scanHostConcurrency, "host-concurrency", 0, "how many hosts to analyse in parallel (0 = auto)")
+	f.StringVar(&scanTargetFile, "target-file", "", "read additional targets (one host/CIDR/range per line; '-' reads stdin)")
+	f.StringVar(&scanScanType, "scan-type", "auto", "scan type: auto, connect, or syn (raw sockets: Linux, IPv4, root/CAP_NET_RAW; falls back to connect)")
+	f.BoolVar(&scanPing, "ping", false, "host discovery: skip targets that don't answer a quick TCP probe")
+	f.BoolVar(&scanUDP, "udp", true, "probe common UDP services (DNS, NTP, SNMP, ...) with protocol-specific probes")
+	f.IntVar(&scanRate, "rate", 0, "max new connections/sec, spread evenly (0 = adaptive)")
+	f.BoolVar(&scanHaruspex, "haruspex", false, "opt in to Haruspex triage (also GROMA_HARUSPEX=1 or --haruspex-url)")
+	f.StringVar(&scanHaruspexURL, "haruspex-url", "", "Haruspex decision server base URL (implies --haruspex; or GROMA_HARUSPEX_URL)")
+	f.StringVar(&scanCredScope, "cred-scope", "", "legacy: comma-separated CIDRs/IPs that --ssh-audit/--winrm-audit/--compliance may send credentials to (use --auth)")
+	f.StringVar(&scanResume, "resume", "", "explicit checkpoint file (overrides the automatic one): finished hosts are recorded and skipped on re-run")
+	f.BoolVar(&scanNoAppProbe, "no-app-probe", false, "skip the web-application version probe (also GROMA_NO_APP_PROBE=1)")
+	f.BoolVar(&scanNoHistory, "no-history", false, "do not save this scan to the local history (also GROMA_NO_HISTORY=1)")
+	f.IntVar(&scanHistoryKeep, "history-keep", history.DefaultKeep, "scans to keep in the history per target set")
+	f.BoolVar(&scanAllowIncompleteBaseline, "allow-incomplete-baseline", false, "allow an incomplete earlier scan as the baseline for webhook new/resolved counts")
+	f.BoolVar(&scanWebhookInsecure, "webhook-insecure", false, "allow plain http:// webhooks to non-loopback hosts")
+	f.StringVar(&scanWebhookFormat, "webhook-format", "generic", "webhook payload: generic or slack")
+	f.StringVar(&scanNotifyOn, "notify-on", "new-high", "when to post webhooks: new-high, new, always")
+	f.BoolVar(&scanNoTriage, "no-triage", false, "deprecated no-op unless Haruspex is opted in: forces triage off")
+	f.BoolVar(&scanSSHAudit, "ssh-audit", false, "legacy: credentialed SSH package audit with GROMA_SSH_* credentials on every target (or --cred-scope); use --auth")
+	f.IntVar(&scanSSHPort, "ssh-port", 22, "SSH port for the credentialed audit")
+	f.StringVar(&scanSSHKnownHosts, "ssh-known-hosts", "", "known_hosts path for SSH host key verification (default: ~/.ssh/known_hosts)")
+	f.BoolVar(&scanSSHInsecureHostKey, "ssh-insecure-host-key", false, "skip SSH host key verification (lab targets only; vulnerable to MITM)")
+	f.BoolVar(&scanWinRM, "winrm-audit", false, "legacy: credentialed WinRM audit with GROMA_WINRM_* credentials (hosts with 5985/5986 open); use --auth")
+	f.BoolVar(&scanWinRMHTTP, "winrm-http", false, "use NTLM-sealed WinRM over HTTP (5985) instead of HTTPS (5986)")
+	f.BoolVar(&scanWinRMInsecure, "winrm-insecure", false, "skip WinRM HTTPS certificate verification (lab targets only; vulnerable to MITM)")
+	f.IntVar(&scanWinRMPort, "winrm-port", 0, "WinRM port (default 5986, or 5985 with --winrm-http)")
+	f.BoolVar(&scanCheckDefaultCreds, "check-default-creds", true, "bounded default-credential check for discovered services (well-known vendor defaults only)")
+	f.BoolVar(&scanTLSCheck, "tls-check", true, "inspect TLS ports for certificate problems and deprecated protocols")
+	f.BoolVar(&scanSSHAlgos, "ssh-algos", true, "inspect SSH servers for deprecated algorithms via a pre-auth KEXINIT read")
+	f.BoolVar(&scanNVD, "nvd", true, "query the NIST NVD API for CVEs matching discovered service CPEs (NVD_API_KEY env for higher limits)")
+	// Deprecated: a flag value leaks into the process list and shell history.
+	f.String("nvd-api-key", "", "removed: set the NVD_API_KEY environment variable instead")
+	f.StringVar(&scanNVDCache, "nvd-cache", "", "directory to cache NVD responses (default: $HOME/.cache/groma/nvd)")
+	f.BoolVar(&scanIntel, "intel", true, "enrich CVE findings with CISA KEV and FIRST EPSS data")
+	f.BoolVar(&scanIntelOffline, "intel-offline", false, "use only cached KEV/EPSS data (any age), never fetch")
+	f.StringVar(&scanIntelCache, "intel-cache", "", "directory to cache KEV/EPSS data (default: $HOME/.cache/groma/intel)")
+	f.BoolVar(&scanFailOnKEV, "fail-on-kev", false, "same as the --fail-on token kev")
+	f.Float64Var(&scanFailOnEPSS, "fail-on-epss", 0, "same as the --fail-on token epss>=<value>")
+	f.BoolVar(&scanAutoUpdate, "auto-update", true, "refresh the check bundle before scanning when due (GROMA_AUTO_UPDATE_INTERVAL, default 24h; also GROMA_AUTO_UPDATE=0)")
+
+	visible := map[string]bool{}
+	for _, n := range visibleScanFlags {
+		visible[n] = true
 	}
+	f.VisitAll(func(fl *pflag.Flag) {
+		if !visible[fl.Name] {
+			fl.Hidden = true
+		}
+	})
+	scanCmd.SetUsageFunc(groupedUsage(scanFlagGroups))
+
+	// `groma plan` takes exactly the scan's flags, so a plan is always the
+	// plan of the scan command line it was given.
+	planCmd.Flags().AddFlagSet(scanCmd.Flags())
+	planCmd.SetUsageFunc(groupedUsage(scanFlagGroups))
 	rootCmd.AddCommand(scanCmd)
+}
+
+// scanSetup is everything resolved from the command line before any packet
+// is sent: shared by `groma scan` and `groma plan`.
+type scanSetup struct {
+	specs    []string
+	hosts    []string
+	policy   *compliance.Policy
+	creds    *credentialPlan
+	gate     failPolicy
+	webhooks []notify.Options
+	format   string
+	safeSkip []string
+}
+
+// prepareScan validates every option and resolves the targets and the
+// credential plan. It sends nothing to any target.
+func prepareScan(cmd *cobra.Command, args []string) (*scanSetup, error) {
+	s := &scanSetup{}
+	if cmd.Flags().Changed("fresh") && scanResume != "" {
+		return nil, fmt.Errorf("--fresh applies to the automatic checkpoint; to start over with --resume, delete %s", scanResume)
+	}
+	s.safeSkip = applySafeMode()
+	applyOfflineMode()
+	if err := resolveNVDKey(cmd); err != nil {
+		return nil, err
+	}
+	var err error
+	if s.gate, err = resolveFailPolicy(cmd); err != nil {
+		return nil, err
+	}
+	if s.webhooks, err = validateNotifyFlags(); err != nil {
+		return nil, err
+	}
+	if s.format, err = resolveFormat(cmd.Flags().Changed("format"), scanFormat, output); err != nil {
+		return nil, err
+	}
+	if _, err := parseCredScope(scanCredScope); err != nil {
+		return nil, err
+	}
+
+	if scanCompliancePath != "" {
+		raw, err := os.ReadFile(scanCompliancePath)
+		if err != nil {
+			return nil, fmt.Errorf("reading --compliance policy %s: %w", scanCompliancePath, err)
+		}
+		scanPolicyHash = hashBytes(raw)
+		s.policy, err = compliance.Parse(string(raw))
+		if err != nil {
+			return nil, fmt.Errorf("parsing --compliance policy %s: %w", scanCompliancePath, err)
+		}
+	}
+
+	s.specs = append([]string{}, args...)
+	if scanTargetFile != "" {
+		fileSpecs, err := readTargetFile(scanTargetFile)
+		if err != nil {
+			return nil, err
+		}
+		s.specs = append(s.specs, fileSpecs...)
+	}
+	if len(s.specs) == 0 {
+		return nil, fmt.Errorf("no targets given: pass a host/CIDR/range argument or --target-file")
+	}
+	if s.hosts, err = targets.Expand(s.specs); err != nil {
+		return nil, fmt.Errorf("resolving targets: %w", err)
+	}
+	if len(s.hosts) == 0 {
+		return nil, fmt.Errorf("no targets to scan")
+	}
+	if s.creds, err = resolveCredentials(cmd, s.hosts, s.policy, os.Getenv, os.Stderr); err != nil {
+		return nil, err
+	}
+	activeCreds = s.creds
+	return s, nil
 }
 
 func runScan(cmd *cobra.Command, args []string) error {
 	ctx := context.Background()
-	resolveAutoDefaults(cmd)
-	applyOfflineMode()
-	if err := resolveNVDKey(cmd); err != nil {
-		return err
-	}
-	scanNets, err := parseCredScope(scanCredScope)
+	setup, err := prepareScan(cmd, args)
 	if err != nil {
 		return err
 	}
-	intelGateCfg, err := resolveIntelGate(cmd)
-	if err != nil {
-		return err
-	}
-	webhooks, err := validateNotifyFlags()
-	if err != nil {
-		return err
-	}
-
-	var compliancePolicy *compliance.Policy
-	if scanCompliancePath != "" {
-		raw, err := os.ReadFile(scanCompliancePath)
-		if err != nil {
-			return fmt.Errorf("reading --compliance policy %s: %w", scanCompliancePath, err)
-		}
-		scanPolicyHash = hashBytes(raw)
-		compliancePolicy, err = compliance.Parse(string(raw))
-		if err != nil {
-			return fmt.Errorf("parsing --compliance policy %s: %w", scanCompliancePath, err)
-		}
-	}
-
-	specs := append([]string{}, args...)
-	if scanTargetFile != "" {
-		fileSpecs, err := readTargetFile(scanTargetFile)
-		if err != nil {
-			return err
-		}
-		specs = append(specs, fileSpecs...)
-	}
-	if len(specs) == 0 {
-		return fmt.Errorf("no targets given: pass a host/CIDR/range argument or --target-file")
-	}
-
-	hosts, err := targets.Expand(specs)
-	if err != nil {
-		return fmt.Errorf("resolving targets: %w", err)
-	}
-	if len(hosts) == 0 {
-		return fmt.Errorf("no targets to scan")
+	hosts := setup.hosts
+	if len(setup.safeSkip) > 0 {
+		fmt.Fprintf(os.Stderr, "groma: --safe: skipping %s; credentialed audits from --auth still run\n", strings.Join(setup.safeSkip, ", "))
 	}
 
 	// Auto-update (fail-open, bounded) once the targets are known and
@@ -218,7 +296,6 @@ func runScan(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	checkList := checkSet.Checks
 	scanCheckSetHash = checkSet.Hash
 	if verbose {
 		fmt.Fprintf(os.Stderr, "groma: loaded %s\n", checkSet.Summary())
@@ -227,13 +304,19 @@ func runScan(cmd *cobra.Command, args []string) error {
 		fmt.Fprintf(os.Stderr, "groma: %d host(s) to scan\n", len(hosts))
 	}
 
-	if err := validateCredentialPolicy(len(hosts), len(scanNets) > 0); err != nil {
+	prepareAutopilot(ctx, cmd, hosts)
+	cp, err := resolveCheckpoint(hosts, scanResume, scanFresh, time.Now())
+	if err != nil {
 		return err
 	}
+	scanCheckpoint = cp
 
 	start := time.Now()
-	allFindings, incomplete := scanWithCredScope(ctx, hosts, scanNets, checkList, compliancePolicy)
+	allFindings, incomplete := scanTargets(ctx, hosts, checkSet.Checks)
 	duration := time.Since(start)
+	finishAutopilot(os.Stderr)
+	reportCredentialStats(os.Stderr)
+	finishCheckpoint(cp, incomplete, os.Stderr)
 
 	// Exploit intelligence never marks the scan incomplete: a KEV/EPSS
 	// outage only costs ranking, not findings (see internal/intel).
@@ -250,50 +333,54 @@ func runScan(cmd *cobra.Command, args []string) error {
 		haruspex.TriageFindings(ctx, haruspex.NewClient(scanHaruspexURL), allFindings)
 	}
 
-	report := reporting.NewReport(specs, allFindings, duration)
+	report := reporting.NewReport(setup.specs, allFindings, duration)
 	report.KEVChecked = scanIntel && intelResult.KEVComplete
-	if err := writeReport(report); err != nil {
+	if err := writeReport(report, setup.format); err != nil {
 		return err
 	}
 	// Best-effort: saving history and posting webhooks warn but never fail
 	// the scan or change its exit code.
-	recordAndNotify(ctx, report, incomplete, webhooks)
+	recordAndNotify(ctx, report, incomplete, setup.webhooks)
 
 	// Always warn on an incomplete scan, not only under a gate: a run that
-	// hit the --timeout budget or was rate-limited/dropped by the target
+	// hit its time budget or was rate-limited/dropped by the target
 	// produces a report indistinguishable from a genuinely clean host, and
 	// silently presenting "no open ports" for a scan that never finished is
 	// the one false negative a scanner must never hand the user unflagged.
 	if incomplete {
-		fmt.Fprintln(os.Stderr, "groma: WARNING: scan did not complete — results may be partial. A host exceeded the --timeout budget, did not resolve or answer, or the target rate-limited/dropped probes; treat an empty or small result as unverified. Re-run with a higher --timeout or fewer targets at once.")
+		fmt.Fprintln(os.Stderr, "groma: WARNING: scan did not complete — results may be partial. A host exceeded its time budget, did not resolve or answer, or the target rate-limited/dropped probes; treat an empty or small result as unverified. Re-run the same command to retry the unfinished hosts.")
 	}
 
-	fail, count, err := evaluateGate(allFindings, scanFailOn, scanFailOnUnproven)
-	if err != nil {
-		return err
+	return gateOutcome(setup.gate, allFindings, incomplete, intelStatus{
+		kevComplete:  intelResult.KEVComplete,
+		epssComplete: intelResult.EPSSComplete,
+	})
+}
+
+// safeModeSkips names what --safe turns off, in the order it is reported.
+var safeModeSkips = []string{
+	"default-credential checks",
+	"SNMP community guessing and the other UDP probes",
+	"active YAML probe checks",
+	"client-first service probes (Redis, PostgreSQL, RDP, MongoDB, AMQP, ZooKeeper, memcached)",
+	"SMB negotiate",
+	"FTP anonymous-login check",
+}
+
+// applySafeMode implements --safe by switching the existing toggles off.
+// --safe wins over the hidden per-module flags: it is a safety switch. What
+// still runs: the TCP sweep and passive banner read, HTTP GETs (service and
+// app-version probes), TLS handshakes (TLS inspection), the SSH
+// identification + KEXINIT read every SSH client performs (algorithm
+// inspection, no authentication), operator-supplied SNMP communities, and
+// credentialed audits the operator configured.
+func applySafeMode() []string {
+	if !scanSafe {
+		return nil
 	}
-	if fail {
-		threshold, _ := core.ParseSeverity(scanFailOn)
-		return &gateError{Threshold: threshold, Count: count}
-	}
-	if fail, count, reason := evaluateIntelGate(allFindings, intelGateCfg, scanFailOnUnproven); fail {
-		return &gateError{Count: count, Reason: reason}
-	}
-	// Fail closed: if the scan did not finish, a clean gate result is not
-	// trustworthy — an unscanned host could be the one with a critical
-	// finding. Only matters when a gate is actually in use.
-	if incomplete && (scanFailOn != "" || intelGateCfg.enabled()) {
-		return fmt.Errorf("scan incomplete: results may be missing, failing the gate closed (raise --timeout or narrow the scan)")
-	}
-	// Likewise an intel gate cannot pass on data it never received: "not in
-	// KEV" is only meaningful if the catalog was actually consulted.
-	if intelGateCfg.failOnKEV && !intelResult.KEVComplete {
-		return fmt.Errorf("--fail-on-kev: CISA KEV data unavailable, failing the gate closed (check network access, or warm the cache before using --intel-offline)")
-	}
-	if intelGateCfg.epssThreshold >= 0 && !intelResult.EPSSComplete {
-		return fmt.Errorf("--fail-on-epss: EPSS data unavailable for some findings, failing the gate closed")
-	}
-	return nil
+	scanCheckDefaultCreds = false
+	scanUDP = false
+	return safeModeSkips
 }
 
 // applyOfflineMode makes --offline imply no NVD queries and cache-only
@@ -328,21 +415,67 @@ func loadScanCheckSet() (*checks.CheckSet, error) {
 	return nil, err
 }
 
-// resolveIntelGate validates --fail-on-kev / --fail-on-epss up front, so a
-// bad value or an impossible combination fails before any host is scanned.
-func resolveIntelGate(cmd *cobra.Command) (intelGate, error) {
-	threshold, err := parseEPSSThreshold(cmd.Flags().Changed("fail-on-epss"), scanFailOnEPSS)
+// resolveFailPolicy parses --fail-on and folds the hidden --fail-on-kev,
+// --fail-on-epss and --fail-on-unproven into it, before any host is scanned.
+func resolveFailPolicy(cmd *cobra.Command) (failPolicy, error) {
+	p, err := parseFailOn(scanFailOn)
 	if err != nil {
-		return intelGate{}, err
+		return noFailPolicy, err
 	}
-	g := intelGate{failOnKEV: scanFailOnKEV, epssThreshold: threshold}
-	if g.enabled() && !scanIntel {
-		return intelGate{}, fmt.Errorf("--fail-on-kev / --fail-on-epss need exploit intelligence: drop --intel=false")
+	p, err = mergeLegacyFailFlags(p, scanFailOnKEV, cmd.Flags().Changed("fail-on-epss"), scanFailOnEPSS, scanFailOnUnproven)
+	if err != nil {
+		return noFailPolicy, err
 	}
-	return g, nil
+	if p.needsIntel() && !scanIntel {
+		return noFailPolicy, fmt.Errorf("--fail-on kev / epss need exploit intelligence: drop --intel=false")
+	}
+	return p, nil
 }
 
-func writeReport(report *reporting.Report) error {
+// reportFormats are the accepted output formats.
+var reportFormats = map[string]bool{"text": true, "json": true, "sarif": true, "csv": true, "html": true}
+
+// resolveFormat picks the report format: an explicit --format always wins
+// (even over a conflicting -o extension); otherwise the -o extension decides
+// and anything unrecognised (or stdout) is text.
+func resolveFormat(explicit bool, format, outPath string) (string, error) {
+	if explicit {
+		f := strings.ToLower(strings.TrimSpace(format))
+		if f == "" {
+			f = "text"
+		}
+		if !reportFormats[f] {
+			return "", fmt.Errorf("unknown --format %q (want text, json, sarif, csv, or html)", format)
+		}
+		return f, nil
+	}
+	return formatFromPath(outPath), nil
+}
+
+// formatFromPath infers the format from an output file name.
+func formatFromPath(p string) string {
+	l := strings.ToLower(p)
+	switch {
+	case strings.HasSuffix(l, ".sarif"), strings.HasSuffix(l, ".sarif.json"):
+		return "sarif"
+	case strings.HasSuffix(l, ".json"):
+		return "json"
+	case strings.HasSuffix(l, ".csv"):
+		return "csv"
+	case strings.HasSuffix(l, ".html"), strings.HasSuffix(l, ".htm"):
+		return "html"
+	default:
+		return "text"
+	}
+}
+
+// useColor reports whether the text report gets ANSI colour: only on an
+// interactive stdout, never under CI or with NO_COLOR set.
+func useColor(outPath string, getenv func(string) string, stdoutIsTTY bool) bool {
+	return outPath == "" && getenv("NO_COLOR") == "" && !ciEnvironment(getenv) && stdoutIsTTY
+}
+
+func writeReport(report *reporting.Report, format string) error {
 	w := os.Stdout
 	if output != "" {
 		f, err := os.Create(output)
@@ -352,13 +485,10 @@ func writeReport(report *reporting.Report) error {
 		defer f.Close()
 		w = f
 	}
-
-	// Color only when writing to an interactive terminal (not a file or a
-	// pipe) and the operator hasn't opted out via NO_COLOR.
-	report.Color = output == "" && os.Getenv("NO_COLOR") == "" && isTerminal(os.Stdout)
+	report.Color = useColor(output, os.Getenv, isTerminal(os.Stdout))
 
 	var writeErr error
-	switch strings.ToLower(scanFormat) {
+	switch format {
 	case "json":
 		writeErr = report.WriteJSON(w)
 	case "sarif":
@@ -370,36 +500,12 @@ func writeReport(report *reporting.Report) error {
 	case "text", "":
 		writeErr = report.WriteText(w)
 	default:
-		return fmt.Errorf("unknown --format %q (want text, json, sarif, csv, or html)", scanFormat)
+		return fmt.Errorf("unknown --format %q (want text, json, sarif, csv, or html)", format)
 	}
 	if writeErr != nil {
 		return fmt.Errorf("writing report: %w", writeErr)
 	}
 	return nil
-}
-
-// resolveAutoDefaults adapts the scan to its environment so a bare
-// `groma scan <target>` does the right thing with no flags: default to the
-// native connect scanner, and run the credentialed
-// audit automatically when SSH credentials are present in the environment.
-func resolveAutoDefaults(cmd *cobra.Command) {
-	if strings.EqualFold(scanScanType, "auto") {
-		scanScanType = "connect"
-		if verbose {
-			fmt.Fprintln(os.Stderr, "groma: scan-type auto → connect (native)")
-		}
-	}
-
-	// Credentials in the environment do NOT enable a credentialed audit:
-	// that would silently offer them to every host in the range. The
-	// operator must pass --ssh-audit / --winrm-audit explicitly (and may
-	// bound the blast radius with --cred-scope).
-	if !scanSSHAudit && os.Getenv("GROMA_SSH_USER") != "" {
-		fmt.Fprintln(os.Stderr, "groma: note: GROMA_SSH_USER is set but credentialed SSH audit is off; pass --ssh-audit (optionally with --cred-scope) to enable it")
-	}
-	if !scanWinRM && os.Getenv("GROMA_WINRM_USER") != "" {
-		fmt.Fprintln(os.Stderr, "groma: note: GROMA_WINRM_USER is set but credentialed WinRM audit is off; pass --winrm-audit (optionally with --cred-scope) to enable it")
-	}
 }
 
 // resolveNVDKey reads the NVD API key from the environment only; the old
@@ -478,63 +584,6 @@ func splitByCredScope(hosts []string, nets []*net.IPNet) (inScope, outOfScope []
 		}
 	}
 	return inScope, outOfScope
-}
-
-// credentialedAuditRequested reports whether any option would send
-// credentials to a scanned host.
-func credentialedAuditRequested() bool {
-	return scanSSHAudit || scanWinRM || scanCompliancePath != ""
-}
-
-// validateCredentialPolicy refuses or warns about unsafe credentialed
-// audit combinations before any credential leaves the machine.
-func validateCredentialPolicy(hostCount int, hasScope bool) error {
-	if !credentialedAuditRequested() {
-		return nil
-	}
-	sshUsed := scanSSHAudit || scanCompliancePath != ""
-	if sshUsed && scanSSHInsecureHostKey {
-		creds := audit.CredentialsFromEnv()
-		if creds.Password != "" && creds.PrivateKeyPath == "" {
-			return fmt.Errorf("refusing SSH password authentication with --ssh-insecure-host-key: a man-in-the-middle would capture the password; use key authentication (GROMA_SSH_KEY) or verify host keys")
-		}
-		fmt.Fprintln(os.Stderr, "groma: WARNING: SSH host key verification is disabled (--ssh-insecure-host-key); the session is open to man-in-the-middle")
-	}
-	if scanWinRM && scanWinRMInsecure {
-		fmt.Fprintln(os.Stderr, "groma: WARNING: WinRM TLS certificate verification is disabled (--winrm-insecure); the NTLM exchange is open to man-in-the-middle")
-	}
-	if hostCount > 1 && !hasScope {
-		fmt.Fprintf(os.Stderr, "groma: WARNING: credentialed audit will offer your credentials to all %d target hosts; restrict it with --cred-scope <cidr,...>\n", hostCount)
-	}
-	return nil
-}
-
-// scanWithCredScope runs the scan. Without a scope it is a single
-// scanTargets call. With one, hosts outside it are scanned in a second pass
-// with every credentialed option switched off, so no credential is ever
-// offered to them.
-func scanWithCredScope(ctx context.Context, hosts []string, nets []*net.IPNet, checkList []*checks.Check, policy *compliance.Policy) (core.Findings, bool) {
-	if len(nets) == 0 || !credentialedAuditRequested() {
-		return scanTargets(ctx, hosts, checkList, policy)
-	}
-	inScope, outOfScope := splitByCredScope(hosts, nets)
-	if len(outOfScope) > 0 {
-		fmt.Fprintf(os.Stderr, "groma: --cred-scope: %d host(s) outside the scope are scanned without credentials\n", len(outOfScope))
-	}
-	var all core.Findings
-	incomplete := false
-	if len(inScope) > 0 {
-		f, inc := scanTargets(ctx, inScope, checkList, policy)
-		all, incomplete = append(all, f...), inc
-	}
-	if len(outOfScope) > 0 {
-		savedSSH, savedWinRM, savedPolicyPath := scanSSHAudit, scanWinRM, scanCompliancePath
-		scanSSHAudit, scanWinRM, scanCompliancePath = false, false, ""
-		f, inc := scanTargets(ctx, outOfScope, checkList, nil)
-		scanSSHAudit, scanWinRM, scanCompliancePath = savedSSH, savedWinRM, savedPolicyPath
-		all, incomplete = append(all, f...), incomplete || inc
-	}
-	return all, incomplete
 }
 
 // isTerminal reports whether f is an interactive terminal (a character

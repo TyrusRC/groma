@@ -9,9 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/TyrusRC/groma/internal/audit"
 	"github.com/TyrusRC/groma/internal/checks"
-	"github.com/TyrusRC/groma/internal/compliance"
 	"github.com/TyrusRC/groma/internal/core"
 	"github.com/TyrusRC/groma/internal/creds"
 	"github.com/TyrusRC/groma/internal/detection/legacyprotocol"
@@ -26,16 +24,17 @@ import (
 const hygieneTimeout = 4 * time.Second
 
 // analyzeHost runs the post-discovery pipeline for one host: legacy
-// protocol checks, YAML CVE matching, optional NVD lookup, default-
-// credential checks, credentialed SSH audit and compliance.
-func analyzeHost(ctx context.Context, host string, hd *hostDiscovery, checkList []*checks.Check, compliancePolicy *compliance.Policy) core.Findings {
+// protocol checks, YAML CVE matching, default-credential checks, SNMP
+// device identification, the credentialed audits its profile allows
+// (package audit, compliance, WinRM) and TLS/SSH hygiene.
+func analyzeHost(ctx context.Context, host string, hd *hostDiscovery, checkList []*checks.Check) core.Findings {
 	scanCtx, cancel := context.WithTimeout(ctx, scanTimeout)
 	defer cancel()
 
 	findings := append(core.Findings{}, hd.findings...)
-	findings = append(findings, legacyprotocol.Detect(scanCtx, host, hd.portResults)...)
+	findings = append(findings, legacyprotocol.Detect(scanCtx, host, legacyProtocolPorts(hd.portResults))...)
 	findings = append(findings, checks.Evaluate(checkList, hd.observations)...)
-	if checks.HasProbeChecks(checkList) {
+	if !scanSafe && checks.HasProbeChecks(checkList) {
 		serviceByPort := map[int]string{}
 		for _, candidate := range hd.svcCandidates {
 			if candidate.Protocol == "tcp" {
@@ -60,46 +59,15 @@ func analyzeHost(ctx context.Context, host string, hd *hostDiscovery, checkList 
 	if len(deviceObs) > 0 {
 		findings = append(findings, checks.Evaluate(checkList, deviceObs)...)
 		// Appended to the host's observations so the scan-wide NVD pass
-		// (run after every analyzeHost returns) and the --resume
+		// (run after every analyzeHost returns) and the resume
 		// checkpoint both see the device identity.
 		hd.observations = append(hd.observations, deviceObs...)
 	}
 
-	if scanSSHAudit {
-		localObs, err := audit.Query(scanCtx, host, audit.CredentialsFromEnv(), audit.Options{
-			Port:                      scanSSHPort,
-			KnownHostsPath:            scanSSHKnownHosts,
-			InsecureSkipHostKeyVerify: scanSSHInsecureHostKey,
-		})
-		if err != nil {
-			// Fail open: a credential/network problem on the credentialed
-			// pass must never drop the unauthenticated findings above.
-			fmt.Fprintf(os.Stderr, "groma: %s: credentialed audit skipped: %v\n", host, err)
-		} else {
-			findings = append(findings, checks.Evaluate(checkList, localObs)...)
-		}
-	}
-
-	if scanWinRM && hasWinRMPort(hd) {
-		winObs, err := audit.QueryWindows(scanCtx, host, audit.WinCredentialsFromEnv(), audit.WinOptions{
-			HTTP:               scanWinRMHTTP,
-			Port:               scanWinRMPort,
-			InsecureSkipVerify: scanWinRMInsecure,
-		})
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "groma: %s: WinRM audit skipped: %v\n", host, err)
-		} else {
-			findings = append(findings, checks.Evaluate(checkList, winObs)...)
-		}
-	}
-
-	if compliancePolicy != nil {
-		complianceFindings, err := runCompliance(scanCtx, host, compliancePolicy)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "groma: %s: compliance check skipped: %v\n", host, err)
-		} else {
-			findings = append(findings, complianceFindings...)
-		}
+	// Credentialed audits run only where a profile's scope contains the
+	// host: a host no profile matches is never offered a credential.
+	if prof := activeCreds.forHost(host); prof != nil {
+		findings = append(findings, runCredentialedAudits(scanCtx, host, hd, prof, checkList)...)
 	}
 
 	if scanTLSCheck || scanSSHAlgos {
@@ -155,7 +123,9 @@ func checkHygiene(ctx context.Context, host string, hd *hostDiscovery) core.Find
 		if !r.Open {
 			continue
 		}
-		if scanTLSCheck {
+		// Only ports that may speak implicit TLS: a server that sent a
+		// cleartext greeting first cannot be an implicit-TLS listener.
+		if scanTLSCheck && discovery.MaySpeakImplicitTLS(r) {
 			for _, w := range discovery.InspectTLS(ctx, host, r.Port, hygieneTimeout) {
 				out = append(out, weaknessFinding(host, svcByPort[r.Port], w))
 			}
@@ -193,35 +163,20 @@ func weaknessFinding(host, service string, w discovery.Weakness) *core.Finding {
 	return f
 }
 
-// runCompliance opens its own SSH connection (sharing the same
-// GROMA_SSH_* credential/host-key policy as --ssh-audit, but not the
-// same TCP connection, since --ssh-audit may target a different port or
-// not be enabled at all) and evaluates the compliance policy over it.
-func runCompliance(ctx context.Context, host string, policy *compliance.Policy) (core.Findings, error) {
-	client, err := audit.Dial(ctx, host, audit.CredentialsFromEnv(), audit.Options{
-		Port:                      scanSSHPort,
-		KnownHostsPath:            scanSSHKnownHosts,
-		InsecureSkipHostKeyVerify: scanSSHInsecureHostKey,
-	})
-	if err != nil {
-		return nil, err
+// legacyProtocolPorts is what the seed legacy-protocol checks may touch:
+// every open port, or under --safe only the Telnet exposure check (which
+// sends nothing) and not the FTP anonymous-login attempt.
+func legacyProtocolPorts(results []discovery.PortResult) []discovery.PortResult {
+	if !scanSafe {
+		return results
 	}
-	defer client.Close()
-
-	results, err := compliance.Evaluate(ctx, policy, &compliance.SSHExecutor{Client: client})
-	if err != nil {
-		return nil, fmt.Errorf("evaluating compliance policy: %w", err)
-	}
-	findings, unsupported, errored := compliance.ToFindings(host, results)
-	if verbose {
-		for _, r := range unsupported {
-			fmt.Fprintf(os.Stderr, "groma: %s: compliance check %q (%s) not implemented, not scored\n", host, r.Item.Description, r.Item.Type)
-		}
-		for _, r := range errored {
-			fmt.Fprintf(os.Stderr, "groma: %s: compliance check %q errored: %v\n", host, r.Item.Description, r.Err)
+	var out []discovery.PortResult
+	for _, r := range results {
+		if r.Port == 23 {
+			out = append(out, r)
 		}
 	}
-	return findings, nil
+	return out
 }
 
 // checkDefaultCreds runs the bounded default-credential check (Rule-6-

@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/TyrusRC/groma/internal/checks"
-	"github.com/TyrusRC/groma/internal/compliance"
 	"github.com/TyrusRC/groma/internal/core"
 	"github.com/TyrusRC/groma/internal/discovery"
 	"github.com/TyrusRC/groma/internal/plan"
@@ -126,7 +125,7 @@ type hostDiscovery struct {
 // did not finish for at least one host (a host that did not resolve or answer,
 // or ports left unreached); the caller fails a CI gate closed on it rather
 // than reporting a truncated scan as clean.
-func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check, compliancePolicy *compliance.Policy) (core.Findings, bool) {
+func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check) (core.Findings, bool) {
 	// One budget for the whole scan: --rate is a total for host discovery,
 	// port discovery AND the post-discovery probes, not a per-phase or
 	// per-host allowance.
@@ -161,31 +160,22 @@ func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check,
 		}
 	}
 
-	// --resume: hosts already finished in a previous (interrupted) run are
+	// Resume: hosts already finished in a previous (interrupted) run are
 	// restored from the checkpoint instead of being scanned again.
-	var cp *checkpoint
-	resumed := map[string]*hostRecord{}
-	toScan := hosts
-	if scanResume != "" {
-		var err error
-		cp, err = openCheckpoint(scanResume)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "groma: %v\n", err)
-			return nil, true
-		}
+	cp, resumed := openScanCheckpoint(hosts)
+	if cp != nil {
 		defer cp.close()
+	}
+	toScan := hosts
+	if len(resumed) > 0 {
 		toScan = toScan[:0:0]
 		for _, h := range hosts {
-			if rec, ok := cp.done[h]; ok {
-				resumed[h] = rec
-			} else {
+			if _, ok := resumed[h]; !ok {
 				toScan = append(toScan, h)
 			}
 		}
-		if len(resumed) > 0 {
-			fmt.Fprintf(os.Stderr, "groma: --resume: %d host(s) restored from %s, %d to scan\n", len(resumed), scanResume, len(toScan))
-		}
 	}
+	activeCreds.countUnmatched(hosts)
 	if len(toScan) > 0 {
 		discovered, incomplete = discoverPlanned(ctx, toScan, budget)
 	} else {
@@ -215,7 +205,7 @@ func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check,
 		go func(i int, host string, hd *hostDiscovery) {
 			defer wg.Done()
 			defer func() { <-pool }()
-			perHost[i] = analyzeHost(budget.paced(ctx), host, hd, checkList, compliancePolicy)
+			perHost[i] = analyzeHost(budget.paced(ctx), host, hd, checkList)
 			if cp != nil && !hd.incomplete {
 				cp.add(host, perHost[i], hd)
 			}
@@ -483,8 +473,13 @@ func (d *nativeDiscoverer) discoverHost(ctx context.Context, host string, timeou
 	}
 	hd.observations = checks.ObservationsFromBanners(host, results)
 	probeCtx := d.budget.paced(scanCtx)
+	if scanSafe {
+		probeCtx = discovery.WithoutClientFirstProbes(probeCtx)
+	}
 	enrichWithProbes(probeCtx, host, hd)
-	addSMBFindings(probeCtx, host, hd)
+	if !scanSafe {
+		addSMBFindings(probeCtx, host, hd)
+	}
 	if scanUDP {
 		addUDPServices(probeCtx, host, hd)
 	}

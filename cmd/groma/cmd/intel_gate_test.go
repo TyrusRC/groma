@@ -22,45 +22,46 @@ func intelFinding(kev bool, epss float64, unconfirmed bool) *core.Finding {
 	return f
 }
 
-func TestEvaluateIntelGateKEV(t *testing.T) {
-	g := intelGate{failOnKEV: true, epssThreshold: -1}
-	fail, count, reason := evaluateIntelGate(core.Findings{intelFinding(true, 0, false), intelFinding(false, 0.9, false)}, g, false)
-	if !fail || count != 1 || reason != "fail-on-kev" {
+func TestFailPolicyKEV(t *testing.T) {
+	p := failPolicy{kev: true, epss: -1}
+	fail, count, reason := p.evaluate(core.Findings{intelFinding(true, 0, false), intelFinding(false, 0.9, false)})
+	if !fail || count != 1 || !strings.Contains(reason, "kev") {
 		t.Fatalf("fail=%v count=%d reason=%q", fail, count, reason)
 	}
 	err := &gateError{Count: count, Reason: reason}
-	if ExitCode(err) != gateExitCode || !strings.Contains(err.Error(), "fail-on-kev") {
+	if ExitCode(err) != gateExitCode || !strings.Contains(err.Error(), "kev") {
 		t.Errorf("gate error: %v exit=%d", err, ExitCode(err))
 	}
 }
 
-func TestEvaluateIntelGateExcludesUnprovenUnlessOptedIn(t *testing.T) {
-	g := intelGate{failOnKEV: true, epssThreshold: 0.5}
+func TestFailPolicyIntelExcludesUnprovenUnlessOptedIn(t *testing.T) {
+	p := failPolicy{kev: true, epss: 0.5}
 	findings := core.Findings{intelFinding(true, 0.9, true)}
-	if fail, _, _ := evaluateIntelGate(findings, g, false); fail {
+	if fail, _, _ := p.evaluate(findings); fail {
 		t.Error("an unproven KEV finding must not trip the gate by default")
 	}
-	if fail, count, _ := evaluateIntelGate(findings, g, true); !fail || count != 1 {
-		t.Errorf("--fail-on-unproven should count it once, got fail=%v count=%d", fail, count)
+	p.includeUnproven = true
+	if fail, count, _ := p.evaluate(findings); !fail || count != 1 {
+		t.Errorf("unproven should count it once, got fail=%v count=%d", fail, count)
 	}
 }
 
-func TestEvaluateIntelGateEPSSThreshold(t *testing.T) {
-	g := intelGate{epssThreshold: 0.5}
+func TestFailPolicyEPSSThreshold(t *testing.T) {
+	p := failPolicy{epss: 0.5}
 	findings := core.Findings{intelFinding(false, 0.49, false), intelFinding(false, 0.5, false), intelFinding(false, 0, false)}
-	fail, count, reason := evaluateIntelGate(findings, g, false)
-	if !fail || count != 1 || !strings.HasPrefix(reason, "fail-on-epss") {
+	fail, count, reason := p.evaluate(findings)
+	if !fail || count != 1 || !strings.Contains(reason, "EPSS") {
 		t.Fatalf("fail=%v count=%d reason=%q", fail, count, reason)
 	}
 	// Threshold 0 must not trip on findings that simply have no EPSS score.
-	if fail, _, _ := evaluateIntelGate(core.Findings{intelFinding(false, 0, false)}, intelGate{epssThreshold: 0}, false); fail {
-		t.Error("an un-scored finding must not trip --fail-on-epss 0")
+	if fail, _, _ := (failPolicy{epss: 0}).evaluate(core.Findings{intelFinding(false, 0, false)}); fail {
+		t.Error("an un-scored finding must not trip epss>=0")
 	}
 }
 
-func TestEvaluateIntelGateDisabled(t *testing.T) {
-	if fail, _, _ := evaluateIntelGate(core.Findings{intelFinding(true, 1, false)}, intelGate{epssThreshold: -1}, true); fail {
-		t.Error("a disabled intel gate must never trip")
+func TestFailPolicyDisabled(t *testing.T) {
+	if fail, _, _ := noFailPolicy.evaluate(core.Findings{intelFinding(true, 1, false)}); fail {
+		t.Error("a disabled gate must never trip")
 	}
 }
 
@@ -80,27 +81,32 @@ func TestParseEPSSThreshold(t *testing.T) {
 	}
 }
 
-func TestResolveIntelGateRefusesGateWithoutIntel(t *testing.T) {
-	saved := []any{scanIntel, scanFailOnKEV, scanFailOnEPSS}
+func TestResolveFailPolicyRefusesIntelGateWithoutIntel(t *testing.T) {
+	saved := []any{scanIntel, scanFailOnKEV, scanFailOnEPSS, scanFailOn, scanFailOnUnproven}
 	defer func() {
-		scanIntel, scanFailOnKEV, scanFailOnEPSS = saved[0].(bool), saved[1].(bool), saved[2].(float64)
+		scanIntel, scanFailOnKEV, scanFailOnEPSS, scanFailOn, scanFailOnUnproven = saved[0].(bool), saved[1].(bool), saved[2].(float64), saved[3].(string), saved[4].(bool)
 	}()
 	cmd := &cobra.Command{}
 	cmd.Flags().Float64Var(&scanFailOnEPSS, "fail-on-epss", 0, "")
+	scanFailOn, scanFailOnUnproven = "", false
 
 	scanIntel, scanFailOnKEV = false, true
-	if _, err := resolveIntelGate(cmd); err == nil {
+	if _, err := resolveFailPolicy(cmd); err == nil {
 		t.Error("--fail-on-kev with --intel=false must be refused")
 	}
-	scanIntel = true
-	g, err := resolveIntelGate(cmd)
-	if err != nil || !g.failOnKEV || g.epssThreshold >= 0 {
+	scanFailOnKEV, scanFailOn = false, "high,kev"
+	if _, err := resolveFailPolicy(cmd); err == nil {
+		t.Error("--fail-on kev with --intel=false must be refused")
+	}
+	scanIntel, scanFailOn, scanFailOnKEV = true, "", true
+	g, err := resolveFailPolicy(cmd)
+	if err != nil || !g.kev || g.epss >= 0 {
 		t.Errorf("got %+v %v", g, err)
 	}
 	if err := cmd.Flags().Set("fail-on-epss", "2"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := resolveIntelGate(cmd); err == nil {
+	if _, err := resolveFailPolicy(cmd); err == nil {
 		t.Error("--fail-on-epss 2 must be rejected")
 	}
 }

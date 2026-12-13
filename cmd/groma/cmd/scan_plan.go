@@ -18,15 +18,14 @@ import (
 )
 
 // The autopilot: groma plans each scan from its context instead of asking
-// the operator for timing templates. scan.go wires it in three calls:
+// the operator for timing templates. runScan wires it in two calls:
 //
-//	p := prepareAutopilot(ctx, cmd, hosts) // after targets.Expand: plan, apply, print the plan line
-//	... scanWithCredScope(...)             // unchanged; picks the plan up from activeAutopilot
-//	finishAutopilot(os.Stderr)             // one-line summary (+ -v rate events)
+//	prepareAutopilot(ctx, cmd, hosts) // after target expansion: plan, apply, print the plan line
+//	... scanTargets(...)              // picks the plan up from activeAutopilot
+//	finishAutopilot(os.Stderr)        // one-line summary (+ -v rate events)
 //
-// With no prepareAutopilot call activeAutopilot stays nil and every helper
-// below reproduces the historical behaviour exactly, so the scan path works
-// before and after the wiring.
+// With no prepareAutopilot call (tests) activeAutopilot stays nil and every
+// helper below reproduces the historical unplanned behaviour exactly.
 
 // autopilot is the plan of the running scan plus what the scan did with it.
 type autopilot struct {
@@ -73,7 +72,7 @@ func ciEnvironment(getenv func(string) string) bool {
 // discovery phase then reuses.
 func prepareAutopilot(ctx context.Context, cmd *cobra.Command, hosts []string) plan.Plan {
 	rtt := rttSampler(ctx, hosts, discovery.NewRateLimiter(scanRate))
-	in := planInputs(cmd, hosts, rawSocketsAvailable(), rtt, isTerminal(os.Stderr), ciEnvironment(os.Getenv))
+	in := planInputs(cmd, hosts, rawSocketsAvailable(), rtt, interactiveTerminal(), ciEnvironment(os.Getenv))
 	p := plan.Compute(in)
 	applyPlan(p)
 	activeAutopilot = &autopilot{plan: p, rtt: rtt, rttSampled: true}
@@ -278,9 +277,13 @@ func discoverPlanned(ctx context.Context, hosts []string, budget scanBudget) (ma
 			return results
 		},
 		deep: d.discoverHost,
-		udp: func(ctx context.Context, host string) int {
+	}
+	// The UDP liveness check sends protocol probes (an SNMP "public" GET
+	// among them), which --safe rules out.
+	if !scanSafe {
+		eng.udp = func(ctx context.Context, host string) int {
 			return len(discovery.ProbeUDP(budget.paced(ctx), host, 2*time.Second, nil))
-		},
+		}
 	}
 	out, counts, incomplete := runStaged(ctx, hosts, ap.plan, plan.StealthRetryPorts(discovery.DefaultPorts), hostPoolSize(len(hosts)), eng)
 	autopilotAdd(counts)
@@ -514,4 +517,11 @@ func allSilent(results []discovery.PortResult) bool {
 	}
 	v, _ := classifyTriage(results)
 	return v == verdictSilent
+}
+
+// interactiveTerminal reports whether a person is watching: the live
+// progress line is drawn only when both stdout and stderr are terminals
+// (a redirected or piped run is treated as unattended).
+func interactiveTerminal() bool {
+	return isTerminal(os.Stderr) && isTerminal(os.Stdout)
 }
