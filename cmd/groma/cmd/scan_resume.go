@@ -29,6 +29,10 @@ type hostRecord struct {
 	Findings     core.Findings          `json:"findings"`
 	Observations []checks.Observation   `json:"observations"`
 	PortResults  []discovery.PortResult `json:"port_results"`
+	// Inventory is the credentialed audit's package list, kept so a resumed
+	// host still contributes to a CycloneDX SBOM. Absent in older
+	// checkpoints and for hosts that were not audited.
+	Inventory []checks.Observation `json:"inventory,omitempty"`
 }
 
 // Content hashes of the loaded check set and compliance policy, set by
@@ -303,7 +307,7 @@ func readCheckpoint(path, sig string) (map[string]*hostRecord, int, error) {
 // add records a finished host. Errors are reported but never abort the scan:
 // losing a checkpoint costs only a re-scan of that host.
 func (cp *checkpoint) add(host string, findings core.Findings, hd *hostDiscovery) {
-	rec := hostRecord{Signature: cp.sig, Host: host, Findings: findings, Observations: hd.observations, PortResults: hd.portResults}
+	rec := hostRecord{Signature: cp.sig, Host: host, Findings: findings, Observations: hd.observations, PortResults: hd.portResults, Inventory: hd.inventory}
 	line, err := json.Marshal(rec)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "groma: --resume: cannot record %s: %v\n", host, err)

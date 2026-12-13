@@ -22,7 +22,7 @@ Network vulnerability scanner. Discovers open ports, fingerprints services, chec
 - **Compliance** — Tenable `.audit` CIS/DISA-STIG policies over SSH.
 - **Triage** — optional, **off by default**: `GROMA_HARUSPEX=1` (or `GROMA_HARUSPEX_URL`, or the hidden `--haruspex`) sends findings to a [Haruspex](https://github.com/TyrusRC/haruspex) decision server for confidence scoring, fail-open. Nothing is sent to it unless you opt in.
 - **Exploit intelligence** — CVE findings are enriched with the [CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) catalog (known exploited in the wild, with CISA's due date) and [FIRST EPSS](https://www.first.org/epss/) (probability of exploitation in the next 30 days). Reports rank KEV first, then severity, then EPSS. Severity is never changed: a KEV finding rated below high gets a remediation note instead. On by default; data is cached for 24h under `~/.cache/groma/intel`, fetched over HTTPS only, and fail-open — an outage prints a warning and never drops a finding or marks the scan incomplete. `--offline` uses only the cache (any age).
-- **Output** — text (grouped by host, worst-first, color in a terminal; control characters in scanned-host data are stripped), JSON, SARIF 2.1.0, CSV (formula-injection safe) and a self-contained HTML page.
+- **Output** — text (grouped by host, worst-first, color in a terminal; control characters in scanned-host data are stripped), JSON, SARIF 2.1.0, CSV (formula-injection safe) and a self-contained HTML page. A CycloneDX 1.5 JSON SBOM (`--format cyclonedx`, or an `-o` ending in `.cdx.json`, `.cdx` or `.sbom.json`) lists the packages and products a credentialed audit (`--auth`, SSH or WinRM) inventoried on each host, with a purl per package, and the scan's CVE findings on those hosts as `vulnerabilities` (affected component, CVSS, KEV/EPSS properties, `in_triage` for version-unconfirmed matches, `exploitable` for KEV). Without `--auth` no host is audited, so the SBOM has no components and groma says so on stderr.
 - **Resume** — multi-host scans checkpoint each finished host automatically; re-running the same command continues where it stopped (see [How groma decides](#how-groma-decides)). Hosts whose sweep was incomplete are re-scanned, a checkpoint made with different scan options is never reused, and a torn last line from a crash is tolerated.
 - **Diff** — `groma diff old.json new.json` lists what is new, resolved, or changed in severity between two scans, and findings newly listed in CISA KEV (when both reports were KEV-checked); `--fail-on-new <sev>` gates CI on regressions only, counting newly-KEV findings as new.
 
@@ -108,8 +108,8 @@ behind every choice. The rules:
   found, capped at 5 minutes. A host that runs out of budget is reported
   incomplete, never "clean".
 - **Output.** The report format follows the `-o` extension (`.json`,
-  `.sarif` or `.sarif.json`, `.csv`, `.html`; anything else and stdout are
-  text). Colour and the live progress line appear only on an interactive
+  `.sarif` or `.sarif.json`, `.csv`, `.html`, `.cdx.json`, `.cdx` or
+  `.sbom.json` for a CycloneDX SBOM; anything else and stdout are text). Colour and the live progress line appear only on an interactive
   terminal, never under CI (`CI`, `GITHUB_ACTIONS`, `GITLAB_CI`, ...) or with
   `NO_COLOR` set.
 - **Resume.** Every scan of more than one host records each finished host in
@@ -559,7 +559,7 @@ internal/
   compliance/           .audit CIS/DISA-STIG parser + evaluator
   intel/                CISA KEV + FIRST EPSS clients (cached, fail-open) and finding enrichment
   haruspex/             finding triage client
-  reporting/            text / JSON / SARIF / CSV / HTML output, report diff
+  reporting/            text / JSON / SARIF / CSV / HTML / CycloneDX output, report diff
   sysnet/               ulimit-aware concurrency
 checks/examples/        example CVE YAML checks
 ```

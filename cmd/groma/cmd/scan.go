@@ -140,7 +140,7 @@ func init() {
 	// as before so existing scripts do not break.
 	f.BoolVar(&scanFast, "fast", false, "scan only a top-N ports subset instead of the full 1-65535 default (quicker, NOT exhaustive)")
 	f.StringVar(&scanChecksDir, "checks", "", "extra directory of check YAML files, added to the bundled and installed checks (overrides by id)")
-	f.StringVar(&scanFormat, "format", "text", "output format: text, json, sarif, csv, html (default: from the -o extension)")
+	f.StringVar(&scanFormat, "format", "text", "output format: text, json, sarif, csv, html, cyclonedx (SBOM; needs --auth) (default: from the -o extension)")
 	f.BoolVar(&scanFailOnUnproven, "fail-on-unproven", false, "same as the --fail-on token unproven")
 	f.DurationVar(&scanTimeout, "timeout", 5*time.Minute, "scan timeout budget per host")
 	f.IntVar(&scanConcurrency, "concurrency", 0, "max in-flight connections across the whole scan (0 = auto, ulimit-aware)")
@@ -335,6 +335,7 @@ func runScan(cmd *cobra.Command, args []string) error {
 
 	report := reporting.NewReport(setup.specs, allFindings, duration)
 	report.KEVChecked = scanIntel && intelResult.KEVComplete
+	report.ToolVersion = currentVersion()
 	if err := writeReport(report, setup.format); err != nil {
 		return err
 	}
@@ -433,7 +434,7 @@ func resolveFailPolicy(cmd *cobra.Command) (failPolicy, error) {
 }
 
 // reportFormats are the accepted output formats.
-var reportFormats = map[string]bool{"text": true, "json": true, "sarif": true, "csv": true, "html": true}
+var reportFormats = map[string]bool{"text": true, "json": true, "sarif": true, "csv": true, "html": true, "cyclonedx": true}
 
 // resolveFormat picks the report format: an explicit --format always wins
 // (even over a conflicting -o extension); otherwise the -o extension decides
@@ -445,7 +446,7 @@ func resolveFormat(explicit bool, format, outPath string) (string, error) {
 			f = "text"
 		}
 		if !reportFormats[f] {
-			return "", fmt.Errorf("unknown --format %q (want text, json, sarif, csv, or html)", format)
+			return "", fmt.Errorf("unknown --format %q (want text, json, sarif, csv, html, or cyclonedx)", format)
 		}
 		return f, nil
 	}
@@ -458,6 +459,8 @@ func formatFromPath(p string) string {
 	switch {
 	case strings.HasSuffix(l, ".sarif"), strings.HasSuffix(l, ".sarif.json"):
 		return "sarif"
+	case strings.HasSuffix(l, ".cdx.json"), strings.HasSuffix(l, ".cdx"), strings.HasSuffix(l, ".sbom.json"):
+		return "cyclonedx"
 	case strings.HasSuffix(l, ".json"):
 		return "json"
 	case strings.HasSuffix(l, ".csv"):
@@ -497,10 +500,12 @@ func writeReport(report *reporting.Report, format string) error {
 		writeErr = report.WriteCSV(w)
 	case "html":
 		writeErr = report.WriteHTML(w)
+	case "cyclonedx":
+		writeErr = writeSBOM(w, os.Stderr, report)
 	case "text", "":
 		writeErr = report.WriteText(w)
 	default:
-		return fmt.Errorf("unknown --format %q (want text, json, sarif, csv, or html)", format)
+		return fmt.Errorf("unknown --format %q (want text, json, sarif, csv, html, or cyclonedx)", format)
 	}
 	if writeErr != nil {
 		return fmt.Errorf("writing report: %w", writeErr)

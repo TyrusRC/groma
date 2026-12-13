@@ -99,6 +99,13 @@ func writePlan(w io.Writer, s *scanSetup, set *checks.CheckSet, p plan.Plan, now
 		dest = output
 	}
 	fmt.Fprintf(b, "Output:   %s to %s\n", s.format, dest)
+	if s.format == "cyclonedx" {
+		note := "CycloneDX SBOM of the packages a credentialed audit finds"
+		if !s.creds.active() {
+			note += " (empty: no --auth profile, so no host would be audited)"
+		}
+		fmt.Fprintln(b, "          "+note)
+	}
 	fmt.Fprintf(b, "Fail-on:  %s\n", failOnStatus(s.gate))
 	_, err := io.WriteString(w, b.String())
 	return err

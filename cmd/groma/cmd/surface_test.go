@@ -270,6 +270,12 @@ func TestResolveFormat(t *testing.T) {
 		{false, "text", "r.txt", "text"},
 		{false, "text", "report", "text"},
 		{false, "text", "r.xml", "text"},
+		{false, "text", "bom.cdx.json", "cyclonedx"},
+		{false, "text", "BOM.CDX", "cyclonedx"},
+		{false, "text", "host.sbom.json", "cyclonedx"},
+		{true, "CycloneDX", "", "cyclonedx"},
+		{true, "cyclonedx", "out.json", "cyclonedx"},
+		{true, "json", "bom.cdx.json", "json"},
 		{true, "json", "", "json"},
 		{true, "csv", "out.json", "csv"}, // explicit wins silently
 		{true, "TEXT", "out.sarif", "text"},

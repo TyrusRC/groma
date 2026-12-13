@@ -330,6 +330,7 @@ func runCredentialedAudits(ctx context.Context, host string, hd *hostDiscovery, 
 					fmt.Fprintf(os.Stderr, "groma: %s: credentialed audit skipped: %v\n", host, err)
 				} else {
 					c.count(func(s *credentialStats) { s.sshAudited++ })
+					hd.inventory = append(hd.inventory, obs...)
 					out = append(out, checks.Evaluate(checkList, obs)...)
 				}
 			}
@@ -358,6 +359,7 @@ func runCredentialedAudits(ctx context.Context, host string, hd *hostDiscovery, 
 				fmt.Fprintf(os.Stderr, "groma: %s: WinRM audit skipped: %v\n", host, err)
 			} else {
 				c.count(func(s *credentialStats) { s.winrmAudited++ })
+				hd.inventory = append(hd.inventory, obs...)
 				out = append(out, checks.Evaluate(checkList, obs)...)
 			}
 		}

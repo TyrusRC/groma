@@ -108,6 +108,10 @@ type hostDiscovery struct {
 	// osGuess is the best-effort OS identification (nil when nothing
 	// pointed anywhere); it is also in findings as an os-detected finding.
 	osGuess *discovery.OSGuess
+	// inventory is the package/product list a credentialed audit read from
+	// the host (nil when none ran). It feeds the CycloneDX SBOM only and is
+	// kept out of observations, so NVD lookup and JSON findings never see it.
+	inventory []checks.Observation
 }
 
 // scanTargets runs the whole pipeline over every host and returns all
@@ -130,6 +134,7 @@ func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check)
 	// port discovery AND the post-discovery probes, not a per-phase or
 	// per-host allowance.
 	budget := newScanBudget()
+	scanInventories = nil
 
 	if scanPing {
 		// Rate only: FilterAlive bounds its own concurrency.
@@ -182,7 +187,7 @@ func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check)
 		discovered = map[string]*hostDiscovery{}
 	}
 	for h, rec := range resumed {
-		discovered[h] = &hostDiscovery{observations: rec.Observations, portResults: rec.PortResults}
+		discovered[h] = &hostDiscovery{observations: rec.Observations, portResults: rec.PortResults, inventory: rec.Inventory}
 	}
 
 	// Phase 2: analysis, bounded across hosts. Results land in a slice
@@ -223,6 +228,7 @@ func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check)
 	for _, f := range perHost {
 		all = append(all, f...)
 	}
+	scanInventories = collectInventories(hosts, discovered)
 
 	// NVD runs once for the whole scan, not per host: a single client
 	// shares one rate-limit budget (the NVD free tier is 5 req/30s), and

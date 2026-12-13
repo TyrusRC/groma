@@ -45,6 +45,10 @@ type Report struct {
 	// groma versions or scans run with --intel=false.
 	KEVChecked bool `json:"kev_checked,omitempty"`
 
+	// ToolVersion is the groma build version, recorded in the CycloneDX
+	// SBOM. Not serialized: the JSON report schema is unchanged.
+	ToolVersion string `json:"-"`
+
 	// Color enables ANSI color in WriteText. The caller sets it only when
 	// the destination is an interactive terminal (never a file or a pipe),
 	// so colour codes never leak into redirected output. Not serialized.
