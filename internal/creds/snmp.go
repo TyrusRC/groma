@@ -16,7 +16,19 @@ const snmpTimeout = 2 * time.Second
 // means wrong community string. The User field is ignored (SNMP v1/v2c
 // has no username concept).
 func CheckSNMP(ctx context.Context, host string, port int, attempts []Pair) (*Hit, error) {
+	attempts = normalizePairs(attempts)
 	addr := net.JoinHostPort(host, fmt.Sprintf("%d", port))
+	// Negative control: a random community must get no reply. A device that
+	// answers every community string proves nothing about "public".
+	if len(attempts) > 0 {
+		answersAnything, err := trySNMPCommunity(ctx, addr, "groma-"+randomToken())
+		if err != nil {
+			return nil, fmt.Errorf("creds: snmp %s: %w", addr, err)
+		}
+		if answersAnything {
+			return nil, nil
+		}
+	}
 	for i, p := range attempts {
 		if err := ctx.Err(); err != nil {
 			return nil, err

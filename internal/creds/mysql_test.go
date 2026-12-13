@@ -121,10 +121,10 @@ func fakeMySQLGreeting(scramble []byte, plugin string) []byte {
 	b2 := make([]byte, 2)
 	binary.LittleEndian.PutUint16(b2, caps)
 	pkt = append(pkt, b2...)
-	pkt = append(pkt, 33)    // charset utf8
-	pkt = append(pkt, 0, 0)  // status flags
-	pkt = append(pkt, 0, 0)  // capability flags upper
-	pkt = append(pkt, 21)    // auth data length (8+12+NUL=21)
+	pkt = append(pkt, 33)                  // charset utf8
+	pkt = append(pkt, 0, 0)                // status flags
+	pkt = append(pkt, 0, 0)                // capability flags upper
+	pkt = append(pkt, 21)                  // auth data length (8+12+NUL=21)
 	pkt = append(pkt, make([]byte, 10)...) // reserved
 	// Auth data part 2 (max(13, 21-8)=13 bytes)
 	part2 := make([]byte, 13)

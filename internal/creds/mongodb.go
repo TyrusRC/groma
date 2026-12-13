@@ -13,8 +13,11 @@ const mongoDialTimeout = 5 * time.Second
 
 // CheckMongoDB probes a MongoDB service for unauthenticated access — the
 // most common MongoDB misconfiguration (auth disabled entirely, the
-// default before MongoDB 6.0). It sends an OP_MSG {ping:1} to the admin
-// database; a successful reply means no authentication is required.
+// default before MongoDB 6.0). It sends an OP_MSG listDatabases to the
+// admin database (ping is allowed without auth, so it proves nothing);
+// ok:1 means no authentication is required. As a negative control a
+// command that cannot exist is sent too: a peer that answers ok:1 to it
+// accepts anything and is not reported.
 //
 // SCRAM-SHA-1/256 username/password testing is NOT implemented — the
 // protocol is complex and the overwhelming majority of "default MongoDB"
@@ -22,21 +25,30 @@ const mongoDialTimeout = 5 * time.Second
 // exists so the dispatcher knows this service has a checker.
 func CheckMongoDB(ctx context.Context, host string, port int, _ []Pair) (*Hit, error) {
 	addr := net.JoinHostPort(host, fmt.Sprintf("%d", port))
-	noAuth, err := mongoProbeNoAuth(ctx, addr)
+	noAuth, err := mongoProbeCommand(ctx, addr, "listDatabases")
 	if err != nil {
 		return nil, fmt.Errorf("creds: mongodb %s: %w", addr, err)
 	}
-	if noAuth {
-		return &Hit{
-			Service:  "mongodb",
-			User:     "",
-			Password: "(none — no authentication required)",
-		}, nil
+	if !noAuth {
+		return nil, nil
 	}
-	return nil, nil
+	answersAnything, err := mongoProbeCommand(ctx, addr, "groma"+randomToken())
+	if err != nil {
+		return nil, fmt.Errorf("creds: mongodb %s: %w", addr, err)
+	}
+	if answersAnything {
+		return nil, nil
+	}
+	return &Hit{
+		Service:  "mongodb",
+		User:     "",
+		Password: "(none — no authentication required)",
+	}, nil
 }
 
-func mongoProbeNoAuth(ctx context.Context, addr string) (bool, error) {
+// mongoProbeCommand sends {command: 1} to admin and reports whether the
+// reply is ok:1.
+func mongoProbeCommand(ctx context.Context, addr, command string) (bool, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, mongoDialTimeout)
 	defer cancel()
 	conn, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", addr)
@@ -46,9 +58,9 @@ func mongoProbeNoAuth(ctx context.Context, addr string) (bool, error) {
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(mongoDialTimeout))
 
-	msg := mongoBuildPing()
+	msg := mongoBuildCommand(command)
 	if _, err := conn.Write(msg); err != nil {
-		return false, fmt.Errorf("sending ping: %w", err)
+		return false, fmt.Errorf("sending command: %w", err)
 	}
 
 	var hdr [16]byte
@@ -57,12 +69,12 @@ func mongoProbeNoAuth(ctx context.Context, addr string) (bool, error) {
 	}
 
 	respLen := int(binary.LittleEndian.Uint32(hdr[0:4]))
-	if respLen < 16 || respLen > 48*1024*1024 {
+	if respLen < 16 || respLen > maxAuthPacketBytes {
 		return false, nil
 	}
 
-	body := make([]byte, respLen-16)
-	if _, err := mongoReadFull(conn, body); err != nil {
+	body, err := readBounded(conn, respLen-16)
+	if err != nil {
 		return false, nil
 	}
 
@@ -158,8 +170,8 @@ func mongoCheckOk(doc []byte) bool {
 	return false
 }
 
-func mongoBuildPing() []byte {
-	bson := mongoBuildPingBSON()
+func mongoBuildCommand(command string) []byte {
+	bson := mongoBuildCommandBSON(command)
 
 	opMsg := make([]byte, 4+1+len(bson))
 	// flags = 0 (first 4 bytes already zero)
@@ -169,19 +181,19 @@ func mongoBuildPing() []byte {
 	totalLen := 16 + len(opMsg)
 	hdr := make([]byte, 16)
 	binary.LittleEndian.PutUint32(hdr[0:4], uint32(totalLen))
-	binary.LittleEndian.PutUint32(hdr[4:8], 1)    // requestID
+	binary.LittleEndian.PutUint32(hdr[4:8], 1)      // requestID
 	binary.LittleEndian.PutUint32(hdr[12:16], 2013) // OP_MSG
 
 	return append(hdr, opMsg...)
 }
 
-func mongoBuildPingBSON() []byte {
+func mongoBuildCommandBSON(command string) []byte {
 	var doc []byte
 	doc = append(doc, 0, 0, 0, 0) // length placeholder
 
-	// ping: int32(1)
+	// <command>: int32(1)
 	doc = append(doc, 0x10)
-	doc = append(doc, "ping\x00"...)
+	doc = append(doc, command+"\x00"...)
 	b4 := make([]byte, 4)
 	binary.LittleEndian.PutUint32(b4, 1)
 	doc = append(doc, b4...)

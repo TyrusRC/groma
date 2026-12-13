@@ -18,6 +18,7 @@ const vncDialTimeout = 5 * time.Second
 // password (using VNC's bit-reversed key convention). The User field is
 // ignored — VNC has no username concept in the RFB protocol.
 func CheckVNC(ctx context.Context, host string, port int, attempts []Pair) (*Hit, error) {
+	attempts = normalizePairs(attempts)
 	addr := net.JoinHostPort(host, fmt.Sprintf("%d", port))
 
 	// First probe: check for no-auth or get auth type.
@@ -34,6 +35,17 @@ func CheckVNC(ctx context.Context, host string, port int, attempts []Pair) (*Hit
 	}
 	if authType != 2 {
 		return nil, nil // unsupported auth type
+	}
+
+	// Negative control: a random password must be rejected.
+	if len(attempts) > 0 {
+		accepted, err := tryVNCAuth(ctx, addr, randomToken())
+		if err != nil {
+			return nil, fmt.Errorf("creds: vnc %s: %w", addr, err)
+		}
+		if accepted {
+			return nil, nil
+		}
 	}
 
 	for i, p := range attempts {

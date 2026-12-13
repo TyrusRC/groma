@@ -12,7 +12,15 @@
 package creds
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"syscall"
 	"time"
 )
 
@@ -35,9 +43,7 @@ var DefaultPairs = map[string][]Pair{
 		{"root", "password"},
 		{"root", "calvin"},
 		{"root", "alpine"},
-		{"root", "default"},
 		{"admin", "admin"},
-		{"admin", "password"},
 		{"ubuntu", "ubuntu"},
 		{"pi", "raspberry"},
 		{"vagrant", "vagrant"},
@@ -57,8 +63,6 @@ var DefaultPairs = map[string][]Pair{
 		{"postgres", "password"},
 		{"postgres", "admin"},
 		{"postgres", ""},
-		{"postgres", "amber"},
-		{"postgres", "123"},
 		{"admin", "admin"},
 	},
 	"mysql": {
@@ -66,11 +70,9 @@ var DefaultPairs = map[string][]Pair{
 		{"root", "root"},
 		{"root", "mysql"},
 		{"root", "password"},
-		{"root", "123"},
 		{"root", "toor"},
 		{"root", "changeme"},
 		{"admin", "admin"},
-		{"dbuser", "123"},
 	},
 	"redis": {
 		// Redis < 6 is password-only (no username). User="" means the
@@ -79,8 +81,6 @@ var DefaultPairs = map[string][]Pair{
 		{"", "redis"},
 		{"", "password"},
 		{"", "foobared"},
-		{"", "admin"},
-		{"", "123456"},
 		{"", "changeme"},
 		{"default", "redis"},
 		{"default", "password"},
@@ -125,7 +125,6 @@ var DefaultPairs = map[string][]Pair{
 		{"root", "admin"},
 		{"admin", "admin"},
 		{"admin", "password"},
-		{"admin", "1234"},
 		{"user", "user"},
 	},
 	"smtp": {
@@ -268,6 +267,38 @@ func init() {
 	DefaultPairs["sftp"] = DefaultPairs["ssh"]
 	DefaultPairs["postgresql"] = DefaultPairs["postgres"]
 	DefaultPairs["mariadb"] = DefaultPairs["mysql"]
+	for service, pairs := range DefaultPairs {
+		DefaultPairs[service] = normalizePairs(pairs)
+	}
+}
+
+// maxPairsPerService hard-caps how many credential pairs any single
+// service is ever tried with. This is a default-credential control test,
+// not a password spray, and a small cap also keeps us under typical
+// account-lockout thresholds.
+const maxPairsPerService = 10
+
+// normalizePairs removes duplicate pairs (order preserved) and truncates
+// the list to maxPairsPerService. It returns a new slice.
+func normalizePairs(pairs []Pair) []Pair {
+	seen := make(map[Pair]bool, len(pairs))
+	out := make([]Pair, 0, len(pairs))
+	for _, p := range pairs {
+		if seen[p] {
+			continue
+		}
+		seen[p] = true
+		out = append(out, p)
+		if len(out) == maxPairsPerService {
+			break
+		}
+	}
+	return out
+}
+
+// PairsFor returns the capped, de-duplicated default pairs for a service.
+func PairsFor(service string) []Pair {
+	return normalizePairs(DefaultPairs[service])
 }
 
 // Hit is a confirmed default-credential finding.
@@ -279,82 +310,64 @@ type Hit struct {
 
 // attemptDelay is the pause between individual login attempts — gentle
 // by default, never a flood (CLAUDE.md: "no abusive code").
-const attemptDelay = 300 * time.Millisecond
-
-// Checker probes one service with a bounded set of default credentials
-// and stops at the first success. host/port name the target; attempts is
-// the pair list to try (normally DefaultPairs[service]).
-type Checker func(ctx context.Context, host string, port int, attempts []Pair) (*Hit, error)
-
-// Checkers maps a fingerprinted service name (as the native
-// scanner reports it) to its default-credential prober. A service not in
-// this map is simply skipped — not every protocol groma can fingerprint
-// has a check implemented yet (e.g. MySQL's native auth handshake);
-// adding one is a new entry here plus a new prober file, not an
-// architecture change.
-var Checkers = map[string]Checker{
-	// Wire protocols
-	"ssh":        CheckSSH,
-	"sftp":       CheckSSH,
-	"ftp":        CheckFTP,
-	"postgres":   CheckPostgres,
-	"postgresql": CheckPostgres,
-	"mysql":      CheckMySQL,
-	"mariadb":    CheckMySQL,
-	"redis":      CheckRedis,
-	"mongodb":    CheckMongoDB,
-	// Wire protocols (new)
-	"mssql":     CheckMSSQL,
-	"telnet":    CheckTelnet,
-	"smtp":      CheckSMTP,
-	"memcached": CheckMemcached,
-	"snmp":      CheckSNMP,
-	"vnc":       CheckVNC,
-	"ldap":      CheckLDAP,
-	// HTTP-based services (generic framework)
-	"elasticsearch": CheckHTTPService("elasticsearch"),
-	"couchdb":       CheckHTTPService("couchdb"),
-	"tomcat":        CheckHTTPService("tomcat"),
-	"jenkins":       CheckHTTPService("jenkins"),
-	"grafana":       CheckHTTPService("grafana"),
-	"rabbitmq":      CheckHTTPService("rabbitmq"),
-	"docker":        CheckHTTPService("docker"),
-	"kubernetes":    CheckHTTPService("kubernetes"),
-	"consul":        CheckHTTPService("consul"),
-	"minio":         CheckHTTPService("minio"),
-	"portainer":     CheckHTTPService("portainer"),
-	"traefik":       CheckHTTPService("traefik"),
-	"prometheus":    CheckHTTPService("prometheus"),
-	"harbor":        CheckHTTPService("harbor"),
-	"argocd":        CheckHTTPService("argocd"),
-	"gitea":         CheckHTTPService("gitea"),
-	"jupyter":       CheckHTTPService("jupyter"),
-	"ollama":        CheckHTTPService("ollama"),
-	"chromadb":      CheckHTTPService("chromadb"),
-	"qdrant":        CheckHTTPService("qdrant"),
-	"airflow":       CheckHTTPService("airflow"),
-	"metabase":      CheckHTTPService("metabase"),
-	"n8n":           CheckHTTPService("n8n"),
-	"mlflow":        CheckHTTPService("mlflow"),
-	"weaviate":      CheckHTTPService("weaviate"),
-	"keycloak":      CheckHTTPService("keycloak"),
-	"neo4j":         CheckHTTPService("neo4j"),
-	"influxdb":      CheckHTTPService("influxdb"),
-}
+var attemptDelay = 300 * time.Millisecond
 
 // Check runs the registered checker for service, if any. A nil, nil
 // result means "no checker for this service" — not "no default creds
 // found" — callers must not conflate the two.
 func Check(ctx context.Context, service, host string, port int) (*Hit, error) {
-	checker, ok := Checkers[service]
+	checker, ok := Lookup(service)
 	if !ok {
 		return nil, nil
 	}
-	pairs, ok := DefaultPairs[service]
-	if !ok || len(pairs) == 0 {
+	pairs := PairsFor(service)
+	if len(pairs) == 0 {
 		return nil, nil
 	}
-	return checker(ctx, host, port, pairs)
+	return checker.Check(ctx, host, port, pairs)
+}
+
+// ErrLockoutSuspected is returned when the target repeatedly signals an
+// account lockout or throttle; the probe stops rather than risk locking
+// real accounts.
+var ErrLockoutSuspected = errors.New("creds: target signalled lockout or throttling; stopping")
+
+// maxConsecutiveLockoutSignals is how many back-to-back lockout/throttle
+// replies are tolerated before the probe stops.
+const maxConsecutiveLockoutSignals = 2
+
+var lockoutMarkers = []string{
+	"locked", "lockout", "too many", "throttl", "rate limit",
+	"temporarily", "try again later", "blocked", "banned",
+}
+
+// looksLikeLockout reports whether a protocol reply reads like an account
+// lockout or brute-force throttle message.
+func looksLikeLockout(reply string) bool {
+	lower := strings.ToLower(reply)
+	for _, marker := range lockoutMarkers {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// lockoutGuard counts consecutive lockout signals across attempts.
+type lockoutGuard struct{ consecutive int }
+
+// record notes whether the last attempt signalled lockout and returns
+// ErrLockoutSuspected once the consecutive limit is reached.
+func (g *lockoutGuard) record(signalled bool) error {
+	if !signalled {
+		g.consecutive = 0
+		return nil
+	}
+	g.consecutive++
+	if g.consecutive >= maxConsecutiveLockoutSignals {
+		return ErrLockoutSuspected
+	}
+	return nil
 }
 
 func sleepBetweenAttempts(ctx context.Context) error {
@@ -364,4 +377,53 @@ func sleepBetweenAttempts(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// randomToken returns a random string for negative-control credentials: a
+// value no real account or default list can contain.
+func randomToken() string {
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		panic("creds: crypto/rand unavailable: " + err.Error())
+	}
+	return hex.EncodeToString(b)
+}
+
+// maxAuthPacketBytes caps any length a peer announces during an auth
+// handshake. Real handshake/ping replies are a few hundred bytes; the cap
+// keeps an attacker-chosen length from driving a large allocation.
+const maxAuthPacketBytes = 1 << 20
+
+// readBounded reads exactly n bytes from r, growing the buffer only as data
+// actually arrives, so a peer that announces n and then stalls costs memory
+// proportional to what it really sent, not to n.
+func readBounded(r io.Reader, n int) ([]byte, error) {
+	if n < 0 || n > maxAuthPacketBytes {
+		return nil, fmt.Errorf("creds: length %d out of range", n)
+	}
+	var buf bytes.Buffer
+	if _, err := io.CopyN(&buf, r, int64(n)); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// errSignalsLockout reports whether a handshake error from a line-less
+// protocol (SSH) reads like a throttle: an explicit "too many" message or
+// the peer dropping the connection mid-auth, which sshd does once
+// MaxAuthTries or a connection rate limit is hit.
+func errSignalsLockout(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, marker := range []string{"connection reset", "broken pipe", "connection closed", "max auth"} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return looksLikeLockout(msg)
 }

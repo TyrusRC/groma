@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"time"
@@ -18,13 +19,31 @@ const mysqlDialTimeout = 5 * time.Second
 // 8.0+ default) is NOT implemented — a server that demands it is
 // honestly skipped, consistent with how CheckPostgres handles SCRAM.
 func CheckMySQL(ctx context.Context, host string, port int, attempts []Pair) (*Hit, error) {
+	attempts = normalizePairs(attempts)
 	addr := net.JoinHostPort(host, fmt.Sprintf("%d", port))
+	// Negative control: a server that accepts a random password proves nothing.
+	var guard lockoutGuard
+	if len(attempts) > 0 {
+		accepted, unsupported, throttled, err := tryMySQLLogin(ctx, addr, attempts[0].User, randomToken())
+		if err != nil {
+			return nil, fmt.Errorf("creds: mysql %s: %w", addr, err)
+		}
+		if accepted || unsupported {
+			return nil, nil
+		}
+		if err := guard.record(throttled); err != nil {
+			return nil, fmt.Errorf("creds: mysql %s: %w", addr, err)
+		}
+	}
 	for i, p := range attempts {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		accepted, unsupported, err := tryMySQLLogin(ctx, addr, p.User, p.Password)
+		accepted, unsupported, throttled, err := tryMySQLLogin(ctx, addr, p.User, p.Password)
 		if err != nil {
+			return nil, fmt.Errorf("creds: mysql %s: %w", addr, err)
+		}
+		if err := guard.record(throttled); err != nil {
 			return nil, fmt.Errorf("creds: mysql %s: %w", addr, err)
 		}
 		if unsupported {
@@ -46,12 +65,12 @@ func CheckMySQL(ctx context.Context, host string, port int, attempts []Pair) (*H
 	return nil, nil
 }
 
-func tryMySQLLogin(ctx context.Context, addr, user, password string) (accepted, unsupported bool, err error) {
+func tryMySQLLogin(ctx context.Context, addr, user, password string) (accepted, unsupported, throttled bool, err error) {
 	dialCtx, cancel := context.WithTimeout(ctx, mysqlDialTimeout)
 	defer cancel()
 	conn, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", addr)
 	if err != nil {
-		return false, false, fmt.Errorf("dialing: %w", err)
+		return false, false, false, fmt.Errorf("dialing: %w", err)
 	}
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(mysqlDialTimeout))
@@ -59,11 +78,15 @@ func tryMySQLLogin(ctx context.Context, addr, user, password string) (accepted, 
 	r := bufio.NewReader(conn)
 
 	scramble, plugin, err := mysqlReadGreeting(r)
+	var serverErr *mysqlServerError
+	if errors.As(err, &serverErr) {
+		return false, false, serverErr.isThrottle(), nil
+	}
 	if err != nil {
-		return false, false, fmt.Errorf("reading greeting: %w", err)
+		return false, false, false, fmt.Errorf("reading greeting: %w", err)
 	}
 	if plugin != "mysql_native_password" && plugin != "" {
-		return false, true, nil
+		return false, true, false, nil
 	}
 
 	var authResp []byte
@@ -72,23 +95,26 @@ func tryMySQLLogin(ctx context.Context, addr, user, password string) (accepted, 
 	}
 
 	if err := mysqlWriteAuth(conn, user, authResp); err != nil {
-		return false, false, fmt.Errorf("sending auth: %w", err)
+		return false, false, false, fmt.Errorf("sending auth: %w", err)
 	}
 
 	pkt, err := mysqlReadPacket(r)
 	if err != nil {
-		return false, false, fmt.Errorf("reading auth result: %w", err)
+		return false, false, false, fmt.Errorf("reading auth result: %w", err)
 	}
 	if len(pkt) == 0 {
-		return false, false, nil
+		return false, false, false, nil
+	}
+	if pkt[0] == 0xFF {
+		return false, false, parseMySQLError(pkt).isThrottle(), nil
 	}
 	switch pkt[0] {
 	case 0x00:
-		return true, false, nil
+		return true, false, false, nil
 	case 0xFE:
-		return false, true, nil
+		return false, true, false, nil
 	default:
-		return false, false, nil
+		return false, false, false, nil
 	}
 }
 
@@ -101,7 +127,7 @@ func mysqlReadGreeting(r *bufio.Reader) (scramble []byte, plugin string, err err
 		return nil, "", fmt.Errorf("empty greeting")
 	}
 	if pkt[0] == 0xFF {
-		return nil, "", fmt.Errorf("server sent error on connect")
+		return nil, "", parseMySQLError(pkt)
 	}
 
 	pos := 1 // skip protocol version
@@ -214,14 +240,10 @@ func mysqlReadPacket(r *bufio.Reader) ([]byte, error) {
 	if length == 0 {
 		return nil, nil
 	}
-	if length > 16*1024*1024 {
+	if length > maxAuthPacketBytes {
 		return nil, fmt.Errorf("packet too large: %d", length)
 	}
-	payload := make([]byte, length)
-	if _, err := readFull(r, payload); err != nil {
-		return nil, err
-	}
-	return payload, nil
+	return readBounded(r, length)
 }
 
 func mysqlWritePacket(conn net.Conn, seq byte, payload []byte) error {
@@ -233,4 +255,38 @@ func mysqlWritePacket(conn net.Conn, seq byte, payload []byte) error {
 	}
 	_, err := conn.Write(append(hdr, payload...))
 	return err
+}
+
+// mysqlServerError is an ERR packet (0xFF + 2-byte code + message).
+type mysqlServerError struct {
+	code    uint16
+	message string
+}
+
+func (e *mysqlServerError) Error() string {
+	return fmt.Sprintf("server sent error %d on connect: %s", e.code, e.message)
+}
+
+// MySQL error codes that mean "back off", not "wrong password": 1040 too
+// many connections, 1129 host blocked (max_connect_errors), 1203/1226 user
+// resource limits.
+func (e *mysqlServerError) isThrottle() bool {
+	switch e.code {
+	case 1040, 1129, 1203, 1226:
+		return true
+	}
+	return false
+}
+
+func parseMySQLError(pkt []byte) *mysqlServerError {
+	e := &mysqlServerError{}
+	if len(pkt) >= 3 {
+		e.code = binary.LittleEndian.Uint16(pkt[1:3])
+		msg := pkt[3:]
+		if len(msg) > 0 && msg[0] == '#' && len(msg) >= 6 { // SQL state marker
+			msg = msg[6:]
+		}
+		e.message = string(msg)
+	}
+	return e
 }

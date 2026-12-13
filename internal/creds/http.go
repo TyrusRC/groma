@@ -1,6 +1,7 @@
 package creds
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/base64"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -30,8 +32,12 @@ type httpServiceDef struct {
 	AuthPath   string
 	AuthHeader string // for "header" method: custom header name (e.g. "X-Api-Key")
 
-	// For "json" method: template with %s for user and password.
-	JSONTemplate string
+	// For "json" method: the JSON object keys that carry the user and the
+	// password. The body is built with json.Marshal, never string
+	// interpolation, so credentials containing quotes or backslashes
+	// cannot break the document or inject fields.
+	JSONUserKey string
+	JSONPassKey string
 	// Success detection for credential checks.
 	SuccessCodes []int
 	SuccessBody  string // substring match
@@ -47,10 +53,10 @@ var httpServices = map[string]httpServiceDef{
 	},
 	"couchdb": {
 		Service: "couchdb", NoAuthPath: "/_all_dbs", NoAuthCodes: []int{200},
-		AuthMethod: "basic", AuthPath: "/_session", SuccessCodes: []int{200},
+		AuthMethod: "basic", AuthPath: "/_session", SuccessCodes: []int{200}, SuccessBody: `"ok"`,
 	},
 	"tomcat": {
-		Service: "tomcat",
+		Service:    "tomcat",
 		AuthMethod: "basic", AuthPath: "/manager/html", SuccessCodes: []int{200}, SuccessBody: "Tomcat",
 	},
 	"jenkins": {
@@ -59,11 +65,11 @@ var httpServices = map[string]httpServiceDef{
 	},
 	"grafana": {
 		Service:    "grafana",
-		AuthMethod: "json", AuthPath: "/api/login", JSONTemplate: `{"user":"%s","password":"%s"}`,
+		AuthMethod: "json", AuthPath: "/api/login", JSONUserKey: "user", JSONPassKey: "password",
 		SuccessCodes: []int{200}, SuccessBody: "Logged in",
 	},
 	"rabbitmq": {
-		Service: "rabbitmq",
+		Service:    "rabbitmq",
 		AuthMethod: "basic", AuthPath: "/api/overview", SuccessCodes: []int{200}, SuccessBody: "cluster_name",
 	},
 	"docker": {
@@ -76,13 +82,13 @@ var httpServices = map[string]httpServiceDef{
 		Service: "consul", NoAuthPath: "/v1/agent/self", NoAuthCodes: []int{200}, NoAuthBody: "Config",
 	},
 	"minio": {
-		Service: "minio",
-		AuthMethod: "json", AuthPath: "/minio/login", JSONTemplate: `{"accessKey":"%s","secretKey":"%s"}`,
+		Service:    "minio",
+		AuthMethod: "json", AuthPath: "/minio/login", JSONUserKey: "accessKey", JSONPassKey: "secretKey",
 		SuccessCodes: []int{200}, SuccessBody: "token",
 	},
 	"portainer": {
 		Service: "portainer", NoAuthPath: "/api/status", NoAuthCodes: []int{200},
-		AuthMethod: "json", AuthPath: "/api/auth", JSONTemplate: `{"username":"%s","password":"%s"}`,
+		AuthMethod: "json", AuthPath: "/api/auth", JSONUserKey: "username", JSONPassKey: "password",
 		SuccessCodes: []int{200}, SuccessBody: "jwt",
 	},
 	"traefik": {
@@ -97,7 +103,7 @@ var httpServices = map[string]httpServiceDef{
 	},
 	"argocd": {
 		Service:    "argocd",
-		AuthMethod: "json", AuthPath: "/api/v1/session", JSONTemplate: `{"username":"%s","password":"%s"}`,
+		AuthMethod: "json", AuthPath: "/api/v1/session", JSONUserKey: "username", JSONPassKey: "password",
 		SuccessCodes: []int{200}, SuccessBody: "token",
 	},
 	"gitea": {
@@ -121,17 +127,17 @@ var httpServices = map[string]httpServiceDef{
 		SuccessCodes: []int{200}, SuccessBody: "result",
 	},
 	"airflow": {
-		Service: "airflow",
+		Service:    "airflow",
 		AuthMethod: "basic", AuthPath: "/api/v1/dags", SuccessCodes: []int{200}, SuccessBody: "dags",
 	},
 	"metabase": {
 		Service: "metabase", NoAuthPath: "/api/session/properties", NoAuthCodes: []int{200},
-		AuthMethod: "json", AuthPath: "/api/session", JSONTemplate: `{"username":"%s","password":"%s"}`,
+		AuthMethod: "json", AuthPath: "/api/session", JSONUserKey: "username", JSONPassKey: "password",
 		SuccessCodes: []int{200}, SuccessBody: "id",
 	},
 	"n8n": {
 		Service: "n8n", NoAuthPath: "/api/v1/workflows", NoAuthCodes: []int{200},
-		AuthMethod: "basic", AuthPath: "/api/v1/workflows", SuccessCodes: []int{200},
+		AuthMethod: "basic", AuthPath: "/api/v1/workflows", SuccessCodes: []int{200}, SuccessBody: `"data"`,
 	},
 	"mlflow": {
 		Service: "mlflow", NoAuthPath: "/api/2.0/mlflow/experiments/search", NoAuthCodes: []int{200},
@@ -146,11 +152,11 @@ var httpServices = map[string]httpServiceDef{
 	},
 	"neo4j": {
 		Service:    "neo4j",
-		AuthMethod: "basic", AuthPath: "/db/neo4j/tx", SuccessCodes: []int{200},
+		AuthMethod: "basic", AuthPath: "/db/neo4j/tx", SuccessCodes: []int{200}, SuccessBody: "commit",
 	},
 	"influxdb": {
 		Service: "influxdb", NoAuthPath: "/api/v2/authorizations", NoAuthCodes: []int{200},
-		AuthMethod: "basic", AuthPath: "/api/v2/authorizations", SuccessCodes: []int{200},
+		AuthMethod: "basic", AuthPath: "/api/v2/authorizations", SuccessCodes: []int{200}, SuccessBody: "authorizations",
 	},
 }
 
@@ -160,20 +166,18 @@ func newHTTPClient() *http.Client {
 		Transport: &http.Transport{
 			TLSClientConfig:   &tls.Config{InsecureSkipVerify: true},
 			DisableKeepAlives: true,
-			DialContext: (&net.Dialer{Timeout: httpDialTimeout}).DialContext,
+			DialContext:       (&net.Dialer{Timeout: httpDialTimeout}).DialContext,
 		},
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 3 {
-				return fmt.Errorf("too many redirects")
-			}
-			return nil
-		},
+		// Never follow redirects: a login redirect or catch-all SPA bounce
+		// to a 200 page would otherwise look like an accepted credential.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 }
 
 // CheckHTTPService is the generic checker for HTTP-based services.
-func CheckHTTPService(svcName string) Checker {
+func CheckHTTPService(svcName string) CheckFunc {
 	return func(ctx context.Context, host string, port int, attempts []Pair) (*Hit, error) {
+		attempts = normalizePairs(attempts)
 		def, ok := httpServices[svcName]
 		if !ok {
 			return nil, nil
@@ -185,9 +189,11 @@ func CheckHTTPService(svcName string) Checker {
 		base := fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(host, fmt.Sprintf("%d", port)))
 		client := newHTTPClient()
 
-		// Phase 1: no-auth detection.
+		// Phase 1: no-auth detection. Without a body marker a catch-all
+		// server (SPA, reverse proxy) answers 200 everywhere, so an
+		// unknown path must NOT also look like "no auth".
 		if def.NoAuthPath != "" {
-			if noAuth, _ := httpCheckNoAuth(ctx, client, base, def); noAuth {
+			if noAuth, _ := httpCheckNoAuth(ctx, client, base, def); noAuth && (def.NoAuthBody != "" || !httpIsCatchAll(ctx, client, base)) {
 				return &Hit{
 					Service:  def.Service,
 					User:     "",
@@ -200,12 +206,27 @@ func CheckHTTPService(svcName string) Checker {
 		if def.AuthMethod == "" {
 			return nil, nil
 		}
+		// Negative control: a random credential must be rejected. If it is
+		// accepted the endpoint accepts anything, so a "default" login proves nothing.
+		if len(attempts) > 0 {
+			accepted, _, err := httpTryAuth(ctx, client, base, def, Pair{User: "groma-" + randomToken(), Password: randomToken()})
+			if err != nil {
+				return nil, fmt.Errorf("creds: %s %s: %w", def.Service, base, err)
+			}
+			if accepted {
+				return nil, nil
+			}
+		}
+		var guard lockoutGuard
 		for i, p := range attempts {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			ok, err := httpTryAuth(ctx, client, base, def, p)
+			ok, throttled, err := httpTryAuth(ctx, client, base, def, p)
 			if err != nil {
+				return nil, fmt.Errorf("creds: %s %s: %w", def.Service, base, err)
+			}
+			if err := guard.record(throttled); err != nil {
 				return nil, fmt.Errorf("creds: %s %s: %w", def.Service, base, err)
 			}
 			if ok {
@@ -219,6 +240,21 @@ func CheckHTTPService(svcName string) Checker {
 		}
 		return nil, nil
 	}
+}
+
+// httpIsCatchAll reports whether the server answers 200 for a path that
+// cannot exist.
+func httpIsCatchAll(ctx context.Context, client *http.Client, base string) bool {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/groma-"+randomToken(), nil)
+	if err != nil {
+		return false
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
 }
 
 func httpCheckNoAuth(ctx context.Context, client *http.Client, base string, def httpServiceDef) (bool, error) {
@@ -243,39 +279,45 @@ func httpCheckNoAuth(ctx context.Context, client *http.Client, base string, def 
 	return false, nil
 }
 
-func httpTryAuth(ctx context.Context, client *http.Client, base string, def httpServiceDef, p Pair) (bool, error) {
+func httpTryAuth(ctx context.Context, client *http.Client, base string, def httpServiceDef, p Pair) (accepted, throttled bool, err error) {
 	var req *http.Request
-	var err error
 
 	switch def.AuthMethod {
 	case "basic":
 		req, err = http.NewRequestWithContext(ctx, http.MethodGet, base+def.AuthPath, nil)
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 		req.SetBasicAuth(p.User, p.Password)
 
 	case "json":
-		payload := fmt.Sprintf(def.JSONTemplate, p.User, p.Password)
-		req, err = http.NewRequestWithContext(ctx, http.MethodPost, base+def.AuthPath, strings.NewReader(payload))
+		payload, marshalErr := json.Marshal(map[string]string{def.JSONUserKey: p.User, def.JSONPassKey: p.Password})
+		if marshalErr != nil {
+			return false, false, marshalErr
+		}
+		req, err = http.NewRequestWithContext(ctx, http.MethodPost, base+def.AuthPath, bytes.NewReader(payload))
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 		req.Header.Set("Content-Type", "application/json")
 
 	case "form":
-		formData := fmt.Sprintf("grant_type=password&username=%s&password=%s&client_id=admin-cli",
-			p.User, p.Password)
+		formData := url.Values{
+			"grant_type": {"password"},
+			"username":   {p.User},
+			"password":   {p.Password},
+			"client_id":  {"admin-cli"},
+		}.Encode()
 		req, err = http.NewRequestWithContext(ctx, http.MethodPost, base+def.AuthPath, strings.NewReader(formData))
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
 	case "header":
 		req, err = http.NewRequestWithContext(ctx, http.MethodGet, base+def.AuthPath, nil)
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 		if def.AuthHeader == "Authorization" {
 			req.Header.Set("Authorization", "token "+p.Password)
@@ -286,41 +328,40 @@ func httpTryAuth(ctx context.Context, client *http.Client, base string, def http
 	case "bearer":
 		req, err = http.NewRequestWithContext(ctx, http.MethodGet, base+def.AuthPath, nil)
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 		req.Header.Set("Authorization", "Bearer "+p.Password)
 
 	default:
-		return false, nil
+		return false, false, nil
 	}
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return false, nil
+		return false, false, nil
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 	bodyStr := string(body)
 
+	// 429 (Too Many Requests) and 423 (Locked) are explicit throttle/lockout
+	// signals; a failed login whose body reads like a lockout is one too.
+	isRejected := resp.StatusCode >= 400
+	throttled = resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusLocked ||
+		(isRejected && looksLikeLockout(bodyStr))
+
 	if def.FailBody != "" && strings.Contains(bodyStr, def.FailBody) {
-		return false, nil
+		return false, throttled, nil
 	}
 
 	for _, code := range def.SuccessCodes {
 		if resp.StatusCode == code {
 			if def.SuccessBody == "" || strings.Contains(bodyStr, def.SuccessBody) {
-				return true, nil
+				return true, false, nil
 			}
 		}
 	}
-	return false, nil
-}
-
-// jsonEscape escapes a string for safe embedding in a JSON template.
-func jsonEscape(s string) string {
-	b, _ := json.Marshal(s)
-	// Strip surrounding quotes.
-	return string(b[1 : len(b)-1])
+	return false, throttled, nil
 }
 
 // base64Plain encodes user+password as SMTP AUTH PLAIN: \x00user\x00password.

@@ -15,6 +15,14 @@ import (
 // returns an auth-required error.
 func fakeMongoDBServer(t *testing.T, noAuth bool) string {
 	t.Helper()
+	return fakeMongoDBServerMode(t, noAuth, false)
+}
+
+// fakeMongoDBServerMode: when acceptAll is true the server answers ok:1 to
+// every command (including unknown ones); otherwise, with noAuth, only
+// listDatabases/ping succeed, like a real mongod without auth.
+func fakeMongoDBServerMode(t *testing.T, noAuth, acceptAll bool) string {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
@@ -46,7 +54,7 @@ func fakeMongoDBServer(t *testing.T, noAuth bool) string {
 				reqID := binary.LittleEndian.Uint32(hdr[4:8])
 
 				var respBSON []byte
-				if noAuth {
+				if noAuth && (acceptAll || mongoFakeCommandKnown(body)) {
 					respBSON = fakeMongoOkBSON()
 				} else {
 					respBSON = fakeMongoErrBSON()
@@ -60,7 +68,7 @@ func fakeMongoDBServer(t *testing.T, noAuth bool) string {
 				totalLen := 16 + len(opMsg)
 				respHdr := make([]byte, 16)
 				binary.LittleEndian.PutUint32(respHdr[0:4], uint32(totalLen))
-				binary.LittleEndian.PutUint32(respHdr[4:8], 2)    // responseTo's requestID
+				binary.LittleEndian.PutUint32(respHdr[4:8], 2)      // responseTo's requestID
 				binary.LittleEndian.PutUint32(respHdr[8:12], reqID) // responseTo
 				binary.LittleEndian.PutUint32(respHdr[12:16], 2013) // OP_MSG
 
@@ -71,10 +79,28 @@ func fakeMongoDBServer(t *testing.T, noAuth bool) string {
 	return ln.Addr().String()
 }
 
+// mongoFakeCommandKnown reports whether the OP_MSG body carries a command a
+// real server would know (listDatabases or ping).
+func mongoFakeCommandKnown(body []byte) bool {
+	if len(body) < 6 {
+		return false
+	}
+	bson := body[5:]
+	if len(bson) < 6 {
+		return false
+	}
+	end := 5
+	for end < len(bson) && bson[end] != 0 {
+		end++
+	}
+	name := string(bson[5:end])
+	return name == "listDatabases" || name == "ping"
+}
+
 // fakeMongoOkBSON builds {ok: 1.0} as BSON.
 func fakeMongoOkBSON() []byte {
 	var doc []byte
-	doc = append(doc, 0, 0, 0, 0) // length placeholder
+	doc = append(doc, 0, 0, 0, 0)  // length placeholder
 	doc = append(doc, 0x01)        // type: double
 	doc = append(doc, "ok\x00"...) // key
 	b8 := make([]byte, 8)
@@ -88,7 +114,7 @@ func fakeMongoOkBSON() []byte {
 // fakeMongoErrBSON builds {ok: 0.0, errmsg: "auth required"} as BSON.
 func fakeMongoErrBSON() []byte {
 	var doc []byte
-	doc = append(doc, 0, 0, 0, 0) // length placeholder
+	doc = append(doc, 0, 0, 0, 0)  // length placeholder
 	doc = append(doc, 0x01)        // type: double
 	doc = append(doc, "ok\x00"...) // key
 	b8 := make([]byte, 8)
@@ -168,5 +194,19 @@ func TestMongoCheckOkFailure(t *testing.T) {
 	bson := fakeMongoErrBSON()
 	if mongoCheckOk(bson) {
 		t.Error("expected mongoCheckOk to return false for {ok: 0.0}")
+	}
+}
+
+func TestCheckMongoDBAcceptAnythingIsNotAHit(t *testing.T) {
+	addr := fakeMongoDBServerMode(t, true, true)
+	host, portStr, _ := net.SplitHostPort(addr)
+	port, _ := strconv.Atoi(portStr)
+
+	hit, err := CheckMongoDB(context.Background(), host, port, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if hit != nil {
+		t.Errorf("peer answering ok:1 to unknown commands must not be reported, got %+v", hit)
 	}
 }

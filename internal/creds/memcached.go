@@ -12,7 +12,9 @@ const memcachedDialTimeout = 5 * time.Second
 
 // CheckMemcached probes a Memcached service for unauthenticated access.
 // Sends "stats\r\n" — a reply with STAT lines means no authentication
-// is required. Like CheckMongoDB, this ignores the pair list.
+// is required. Like CheckMongoDB, this ignores the pair list. SASL
+// username/password auth (binary protocol) is not implemented; a server
+// that demands SASL simply does not answer "stats" and yields no finding.
 func CheckMemcached(ctx context.Context, host string, port int, _ []Pair) (*Hit, error) {
 	addr := net.JoinHostPort(host, fmt.Sprintf("%d", port))
 	dialCtx, cancel := context.WithTimeout(ctx, memcachedDialTimeout)
@@ -36,6 +38,11 @@ func CheckMemcached(ctx context.Context, host string, port int, _ []Pair) (*Hit,
 	resp := string(buf[:n])
 
 	if strings.Contains(resp, "STAT ") {
+		// Negative control: a random command must not also yield STAT
+		// lines, otherwise this is not memcached (or answers everything).
+		if memcachedAnswersAnything(ctx, addr) {
+			return nil, nil
+		}
 		return &Hit{
 			Service:  "memcached",
 			User:     "",
@@ -43,4 +50,26 @@ func CheckMemcached(ctx context.Context, host string, port int, _ []Pair) (*Hit,
 		}, nil
 	}
 	return nil, nil
+}
+
+// memcachedAnswersAnything sends a nonsense command and reports whether the
+// peer still replies with STAT lines. Real memcached answers "ERROR".
+func memcachedAnswersAnything(ctx context.Context, addr string) bool {
+	dialCtx, cancel := context.WithTimeout(ctx, memcachedDialTimeout)
+	defer cancel()
+	conn, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", addr)
+	if err != nil {
+		return false
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := conn.Write([]byte("groma" + randomToken() + "\r\n")); err != nil {
+		return false
+	}
+	buf := make([]byte, 4096)
+	n, err := conn.Read(buf)
+	if err != nil {
+		return false
+	}
+	return strings.Contains(string(buf[:n]), "STAT ")
 }

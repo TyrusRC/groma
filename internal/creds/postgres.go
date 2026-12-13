@@ -2,12 +2,14 @@ package creds
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/md5"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"net"
+	"strings"
 	"time"
 )
 
@@ -20,13 +22,33 @@ const pgDialTimeout = 5 * time.Second
 // reported as "not checked" (unsupported), never silently scored as "no
 // default creds found".
 func CheckPostgres(ctx context.Context, host string, port int, attempts []Pair) (*Hit, error) {
+	attempts = normalizePairs(attempts)
 	addr := net.JoinHostPort(host, fmt.Sprintf("%d", port))
+	// Negative control: a server that accepts a random password while still
+	// asking for one is a honeypot. Trust auth (no password requested) is a
+	// real finding and is reported by the loop below.
+	var guard lockoutGuard
+	if len(attempts) > 0 {
+		accepted, trustAuth, unsupported, throttled, err := tryPostgresLogin(ctx, addr, attempts[0].User, randomToken())
+		if err != nil {
+			return nil, fmt.Errorf("creds: postgres %s: %w", addr, err)
+		}
+		if unsupported || (accepted && !trustAuth) {
+			return nil, nil
+		}
+		if err := guard.record(throttled); err != nil {
+			return nil, fmt.Errorf("creds: postgres %s: %w", addr, err)
+		}
+	}
 	for i, p := range attempts {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		accepted, trustAuth, unsupported, err := tryPostgresLogin(ctx, addr, p.User, p.Password)
+		accepted, trustAuth, unsupported, throttled, err := tryPostgresLogin(ctx, addr, p.User, p.Password)
 		if err != nil {
+			return nil, fmt.Errorf("creds: postgres %s: %w", addr, err)
+		}
+		if err := guard.record(throttled); err != nil {
 			return nil, fmt.Errorf("creds: postgres %s: %w", addr, err)
 		}
 		if unsupported {
@@ -48,63 +70,65 @@ func CheckPostgres(ctx context.Context, host string, port int, attempts []Pair) 
 	return nil, nil
 }
 
-func tryPostgresLogin(ctx context.Context, addr, user, password string) (accepted, trustAuth, unsupported bool, err error) {
+func tryPostgresLogin(ctx context.Context, addr, user, password string) (accepted, trustAuth, unsupported, throttled bool, err error) {
 	dialCtx, cancel := context.WithTimeout(ctx, pgDialTimeout)
 	defer cancel()
 	conn, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", addr)
 	if err != nil {
-		return false, false, false, fmt.Errorf("dialing: %w", err)
+		return false, false, false, false, fmt.Errorf("dialing: %w", err)
 	}
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(pgDialTimeout))
 
 	if err := pgWriteStartup(conn, user); err != nil {
-		return false, false, false, fmt.Errorf("sending startup packet: %w", err)
+		return false, false, false, false, fmt.Errorf("sending startup packet: %w", err)
 	}
 	r := bufio.NewReader(conn)
 
 	msgType, payload, err := pgReadMessage(r)
 	if err != nil {
-		return false, false, false, fmt.Errorf("reading auth response: %w", err)
+		return false, false, false, false, fmt.Errorf("reading auth response: %w", err)
 	}
 	if msgType == 'E' {
-		return false, false, false, nil // e.g. role/database doesn't exist — not a hit, not unsupported
+		// e.g. role/database doesn't exist — not a hit, not unsupported.
+		// pg_hba rejects (28000) are a policy answer, not a throttle.
+		return false, false, false, pgErrorIsThrottle(payload), nil
 	}
 	if msgType != 'R' || len(payload) < 4 {
-		return false, false, true, nil // unexpected shape — treat as unsupported rather than guessing
+		return false, false, true, false, nil // unexpected shape — treat as unsupported rather than guessing
 	}
 	authCode := binary.BigEndian.Uint32(payload[0:4])
 
 	switch authCode {
 	case 0: // AuthenticationOk — accepted with no password requested at all (trust auth)
-		return true, true, false, nil
+		return true, true, false, false, nil
 	case 3: // AuthenticationCleartextPassword
 		if err := pgWritePassword(conn, password); err != nil {
-			return false, false, false, fmt.Errorf("sending cleartext password: %w", err)
+			return false, false, false, false, fmt.Errorf("sending cleartext password: %w", err)
 		}
 	case 5: // AuthenticationMD5Password, 4-byte salt follows
 		if len(payload) < 8 {
-			return false, false, true, nil
+			return false, false, true, false, nil
 		}
 		salt := payload[4:8]
 		if err := pgWritePassword(conn, pgMD5Password(user, password, salt)); err != nil {
-			return false, false, false, fmt.Errorf("sending md5 password: %w", err)
+			return false, false, false, false, fmt.Errorf("sending md5 password: %w", err)
 		}
 	default:
-		return false, false, true, nil // SCRAM (10) or anything else this client doesn't implement
+		return false, false, true, false, nil // SCRAM (10) or anything else this client doesn't implement
 	}
 
 	msgType, payload, err = pgReadMessage(r)
 	if err != nil {
-		return false, false, false, fmt.Errorf("reading login result: %w", err)
+		return false, false, false, false, fmt.Errorf("reading login result: %w", err)
 	}
 	if msgType == 'E' {
-		return false, false, false, nil
+		return false, false, false, pgErrorIsThrottle(payload), nil
 	}
 	if msgType == 'R' && len(payload) >= 4 && binary.BigEndian.Uint32(payload[0:4]) == 0 {
-		return true, false, false, nil
+		return true, false, false, false, nil
 	}
-	return false, false, false, nil
+	return false, false, false, false, nil
 }
 
 // pgMD5Password implements PostgreSQL's MD5 challenge: "md5" +
@@ -159,11 +183,12 @@ func pgReadMessage(r *bufio.Reader) (byte, []byte, error) {
 	if length < 4 {
 		return msgType, nil, fmt.Errorf("invalid message length %d", length)
 	}
-	payload := make([]byte, length-4)
-	if length > 4 {
-		if _, err := readFull(r, payload); err != nil {
-			return 0, nil, err
-		}
+	if length-4 > maxAuthPacketBytes {
+		return msgType, nil, fmt.Errorf("message too large: %d", length)
+	}
+	payload, err := readBounded(r, int(length-4))
+	if err != nil {
+		return 0, nil, err
 	}
 	return msgType, payload, nil
 }
@@ -178,4 +203,27 @@ func readFull(r *bufio.Reader, buf []byte) (int, error) {
 		}
 	}
 	return total, nil
+}
+
+// pgErrorIsThrottle reports whether an ErrorResponse payload carries
+// SQLSTATE 53300 (too_many_connections) or a "too many" message. Auth
+// rejections such as 28000 (pg_hba.conf) and 28P01 are NOT lockout signals.
+func pgErrorIsThrottle(payload []byte) bool {
+	for _, field := range bytes.Split(payload, []byte{0}) {
+		if len(field) < 2 {
+			continue
+		}
+		value := string(field[1:])
+		switch field[0] {
+		case 'C':
+			if value == "53300" {
+				return true
+			}
+		case 'M':
+			if strings.Contains(strings.ToLower(value), "too many") {
+				return true
+			}
+		}
+	}
+	return false
 }

@@ -12,11 +12,29 @@ const ldapDialTimeout = 5 * time.Second
 // CheckLDAP tries each pair against an LDAP service using a Simple Bind
 // (LDAPv3). The User field is the bind DN (e.g. "cn=admin,dc=example,dc=com").
 // A BindResponse with resultCode 0 = success, 49 = invalidCredentials.
+//
+// A bind with an empty password is an "unauthenticated"/anonymous bind
+// (RFC 4513 5.1.2) that many servers accept for any DN, so such pairs are
+// never tried and never counted as default credentials. A random,
+// non-empty bind is sent first as a negative control.
 func CheckLDAP(ctx context.Context, host string, port int, attempts []Pair) (*Hit, error) {
+	attempts = normalizePairs(attempts)
 	addr := net.JoinHostPort(host, fmt.Sprintf("%d", port))
+	if len(attempts) > 0 {
+		accepted, err := tryLDAPBind(ctx, addr, "cn=groma-"+randomToken()+",dc=example,dc=com", randomToken())
+		if err != nil {
+			return nil, fmt.Errorf("creds: ldap %s: %w", addr, err)
+		}
+		if accepted {
+			return nil, nil
+		}
+	}
 	for i, p := range attempts {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		if p.Password == "" {
+			continue
 		}
 		ok, err := tryLDAPBind(ctx, addr, p.User, p.Password)
 		if err != nil {

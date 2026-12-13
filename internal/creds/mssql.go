@@ -15,7 +15,19 @@ const mssqlDialTimeout = 5 * time.Second
 // using the TDS LOGIN7 packet (SQL authentication). Stops at the first
 // LOGINACK response. Windows/NTLM authentication is NOT implemented.
 func CheckMSSQL(ctx context.Context, host string, port int, attempts []Pair) (*Hit, error) {
+	attempts = normalizePairs(attempts)
 	addr := net.JoinHostPort(host, fmt.Sprintf("%d", port))
+	// Negative control: a random login must be refused, otherwise the
+	// server accepts anything and a "default" login proves nothing.
+	if len(attempts) > 0 {
+		accepted, err := tryMSSQLLogin(ctx, addr, "groma-"+randomToken(), randomToken())
+		if err != nil {
+			return nil, fmt.Errorf("creds: mssql %s: %w", addr, err)
+		}
+		if accepted {
+			return nil, nil
+		}
+	}
 	for i, p := range attempts {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -125,16 +137,16 @@ func tdsLogin7Packet(user, password string) []byte {
 	body := make([]byte, fixedLen)
 	binary.LittleEndian.PutUint32(body[0:4], totalLength)
 	binary.LittleEndian.PutUint32(body[4:8], 0x74000004)   // TDS 7.4
-	binary.LittleEndian.PutUint32(body[8:12], 4096)         // packet size
-	binary.LittleEndian.PutUint32(body[12:16], 0)           // client prog ver
-	binary.LittleEndian.PutUint32(body[16:20], 0)           // client PID
-	binary.LittleEndian.PutUint32(body[20:24], 0)           // connection ID
-	body[24] = 0xE0                                          // OptionFlags1
-	body[25] = 0x03                                          // OptionFlags2
-	body[26] = 0x00                                          // TypeFlags
-	body[27] = 0x00                                          // OptionFlags3
-	binary.LittleEndian.PutUint32(body[28:32], 0)           // ClientTimZone
-	binary.LittleEndian.PutUint32(body[32:36], 0x00000409)  // ClientLCID
+	binary.LittleEndian.PutUint32(body[8:12], 4096)        // packet size
+	binary.LittleEndian.PutUint32(body[12:16], 0)          // client prog ver
+	binary.LittleEndian.PutUint32(body[16:20], 0)          // client PID
+	binary.LittleEndian.PutUint32(body[20:24], 0)          // connection ID
+	body[24] = 0xE0                                        // OptionFlags1
+	body[25] = 0x03                                        // OptionFlags2
+	body[26] = 0x00                                        // TypeFlags
+	body[27] = 0x00                                        // OptionFlags3
+	binary.LittleEndian.PutUint32(body[28:32], 0)          // ClientTimZone
+	binary.LittleEndian.PutUint32(body[32:36], 0x00000409) // ClientLCID
 
 	off := 36
 	// Hostname offset/length
