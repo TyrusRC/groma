@@ -25,6 +25,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          check-latest: true
       - run: go vet ./...
       - run: go test -race ./...
 
@@ -44,6 +45,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          check-latest: true
       - name: Build
         env:
           GOOS: ${{ matrix.goos }}
@@ -90,6 +92,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          check-latest: true
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
