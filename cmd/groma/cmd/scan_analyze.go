@@ -2,11 +2,15 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/TyrusRC/groma/internal/checks"
@@ -15,8 +19,11 @@ import (
 	"github.com/TyrusRC/groma/internal/detection/legacyprotocol"
 	"github.com/TyrusRC/groma/internal/devices"
 	"github.com/TyrusRC/groma/internal/discovery"
+	"github.com/TyrusRC/groma/internal/distro"
 	"github.com/TyrusRC/groma/internal/intel"
+	"github.com/TyrusRC/groma/internal/netutil"
 	"github.com/TyrusRC/groma/internal/nvd"
+	"github.com/TyrusRC/groma/internal/reporting"
 )
 
 // hygieneTimeout bounds each TLS/SSH inspection handshake. Short on
@@ -30,6 +37,7 @@ const hygieneTimeout = 4 * time.Second
 func analyzeHost(ctx context.Context, host string, hd *hostDiscovery, checkList []*checks.Check) core.Findings {
 	scanCtx, cancel := context.WithTimeout(ctx, scanTimeout)
 	defer cancel()
+	scanCtx = withCoverage(scanCtx, &hd.coverage)
 
 	findings := append(core.Findings{}, hd.findings...)
 	findings = append(findings, legacyprotocol.Detect(scanCtx, host, legacyProtocolPorts(hd.portResults))...)
@@ -102,6 +110,37 @@ var weaknessMeta = map[string]struct {
 	"ssh-weak-cipher":            {core.SeverityMedium, "Weak SSH cipher offered", "CWE-327", "Disable arcfour, CBC-mode and 3DES ciphers; prefer AES-GCM or chacha20-poly1305."},
 	"ssh-weak-mac":               {core.SeverityLow, "Weak SSH MAC offered", "CWE-328", "Disable MD5-based and 96-bit MACs; prefer the hmac-sha2-*-etm algorithms."},
 	snmpDeviceFindingID:          {core.SeverityInfo, "Network device identified via SNMP", "", "Restrict SNMP to management networks, prefer SNMPv3 with authPriv, and replace default or guessable community strings."},
+	"redis-no-auth":              {core.SeverityCritical, "Redis accepts commands without authentication", "CWE-306", "Require authentication (requirepass, or ACL users with strong passwords), keep protected-mode on, bind Redis to internal interfaces only and block port 6379 from untrusted networks."},
+	"memcached-no-auth":          {core.SeverityCritical, "Memcached accepts commands without authentication", "CWE-306", "Bind memcached to internal interfaces only (-l), enable SASL if it must be reachable, and block its port from untrusted networks."},
+	"mongodb-no-auth":            {core.SeverityCritical, "MongoDB accepts commands without authentication", "CWE-306", "Enable authorization (security.authorization: enabled), create admin users with strong passwords, bind to internal interfaces and block port 27017 from untrusted networks."},
+	"elasticsearch-no-auth":      {core.SeverityCritical, "Elasticsearch API accessible without authentication", "CWE-306", "Enable Elasticsearch security (xpack.security.enabled) with strong credentials, and keep the HTTP API off untrusted networks."},
+	coverageGapFindingID:         {core.SeverityInfo, "Coverage gap: a check could not complete", "", "Re-run the scan for this host, ideally from a source the target does not rate-limit, or with a lower --rate; until then treat the absence of findings on these ports as unverified."},
+}
+
+// noAuthFindingTypes maps a credential checker's service to the dedicated
+// finding a NoAuth hit becomes; services not listed keep the generic
+// default-credentials-<service> type.
+var noAuthFindingTypes = map[string]string{
+	"redis":         "redis-no-auth",
+	"memcached":     "memcached-no-auth",
+	"mongodb":       "mongodb-no-auth",
+	"elasticsearch": "elasticsearch-no-auth",
+}
+
+// noAuthFinding reports a service that answered an unauthenticated,
+// read-only request. evidence must already be sanitized.
+func noAuthFinding(host string, port int, proto, service, evidence string) *core.Finding {
+	id := noAuthFindingTypes[service]
+	m := weaknessMeta[id]
+	f := core.NewFinding(id, m.Sev)
+	f.Tool = "groma"
+	f.Host, f.Port, f.Protocol, f.Service = host, port, proto, service
+	f.Title = m.Title
+	f.Description = fmt.Sprintf("The %s service on this port answered without any credentials, so anyone who can reach it from the scan source can use it.", service)
+	f.Evidence = evidence
+	f.CWE = []string{m.CWE}
+	f.Remediation = m.Remediation
+	return f
 }
 
 // checkHygiene runs the actively-proven TLS and SSH configuration probes
@@ -126,14 +165,18 @@ func checkHygiene(ctx context.Context, host string, hd *hostDiscovery) core.Find
 		// Only ports that may speak implicit TLS: a server that sent a
 		// cleartext greeting first cannot be an implicit-TLS listener.
 		if scanTLSCheck && discovery.MaySpeakImplicitTLS(r) {
-			for _, w := range discovery.InspectTLS(ctx, host, r.Port, hygieneTimeout) {
+			tctx, tracker := discovery.TrackDials(ctx)
+			for _, w := range discovery.InspectTLS(tctx, host, r.Port, hygieneTimeout) {
 				out = append(out, weaknessFinding(host, svcByPort[r.Port], w))
 			}
+			recordUnreachable(ctx, tracker, host, r.Port, svcByPort[r.Port], "tls-inspection")
 		}
 		if scanSSHAlgos && looksSSH(r.Port, svcByPort[r.Port], r.Banner) {
-			for _, w := range discovery.InspectSSH(ctx, host, r.Port, hygieneTimeout) {
+			tctx, tracker := discovery.TrackDials(ctx)
+			for _, w := range discovery.InspectSSH(tctx, host, r.Port, hygieneTimeout) {
 				out = append(out, weaknessFinding(host, "ssh", w))
 			}
+			recordUnreachable(ctx, tracker, host, r.Port, "ssh", "ssh-inspection")
 		}
 	}
 	return out
@@ -206,9 +249,14 @@ func checkDefaultCreds(ctx context.Context, host string, candidates []svcCandida
 		hit, err := creds.Check(ctx, c.Service, host, c.Port)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "groma: %s: default-credential check on %s/%d: %v\n", host, c.Service, c.Port, err)
+			recordFailure(ctx, host, c.Port, proto, c.Service, "default-credentials", err)
 			continue
 		}
 		if hit == nil {
+			continue
+		}
+		if hit.NoAuth && noAuthFindingTypes[hit.Service] != "" {
+			findings = append(findings, noAuthFinding(host, c.Port, proto, hit.Service, netutil.SanitizeText(hit.Evidence, 200)))
 			continue
 		}
 		f := core.NewFinding("default-credentials-"+hit.Service, core.SeverityCritical)
@@ -218,6 +266,9 @@ func checkDefaultCreds(ctx context.Context, host string, candidates []svcCandida
 		f.Description = fmt.Sprintf("The %s service accepted a well-known default credential. "+
 			"An attacker with network access can authenticate using this publicly known pair.", hit.Service)
 		f.Evidence = fmt.Sprintf("login %q with a well-known default password was accepted", hit.User)
+		if hit.NoAuth {
+			f.Evidence = "no authentication required: " + netutil.SanitizeText(hit.Evidence, 200)
+		}
 		f.CWE = []string{"CWE-798"}
 		f.Remediation = "Change the default credentials immediately and disable any default accounts that are not required."
 		findings = append(findings, f)
@@ -332,6 +383,7 @@ func lookupNVDWith(ctx context.Context, client nvdQuerier, observations []checks
 
 	var findings core.Findings
 	incomplete := false
+	suppressedClientSide := 0
 	for _, key := range order {
 		co := seen[key]
 		matches, used, err := queryFirstNonEmpty(ctx, client, co.names)
@@ -348,8 +400,21 @@ func lookupNVDWith(ctx context.Context, client nvdQuerier, observations []checks
 				}
 			}
 		}
+		// A server banner cannot show the ssh client, ssh-agent, scp & co.
+		// on the host: CVEs whose description names only such a component
+		// are not reported against a remote observation (kept for a
+		// credentialed package inventory).
+		remoteMatches, clientSide := nvd.DropClientSide(used, matches)
+		if verbose && len(clientSide) > 0 {
+			fmt.Fprintf(os.Stderr, "groma: nvd: %s: suppressed %d client-side CVE(s) a server banner cannot show: %s\n", used, len(clientSide), strings.Join(clientSide, ", "))
+		}
 		for _, obs := range co.obs {
-			fs := nvd.ToFindings(obs.Host, obs.Port, obs.Protocol, obs.Product, obs.Product, obs.Version, matches)
+			obsMatches := matches
+			if obs.Source != checks.SourcePackage && obs.Protocol != "local" {
+				obsMatches = remoteMatches
+				suppressedClientSide += len(clientSide)
+			}
+			fs := nvd.ToFindings(obs.Host, obs.Port, obs.Protocol, obs.Product, obs.Product, obs.Version, obsMatches)
 			// Per observation, from this port's own banner: the distro
 			// backport caveat applies to this service, not the whole host.
 			if obs.Distro != "" && obs.Source != checks.SourcePackage {
@@ -360,7 +425,50 @@ func lookupNVDWith(ctx context.Context, client nvdQuerier, observations []checks
 			findings = append(findings, fs...)
 		}
 	}
+	if verbose && suppressedClientSide > 0 {
+		fmt.Fprintf(os.Stderr, "groma: nvd: suppressed %d client-side CVE finding(s) in total (remote banners only)\n", suppressedClientSide)
+	}
 	return findings, incomplete
+}
+
+const distroBudget = 5 * time.Minute
+
+// newDistroResolver builds the distribution tracker client (a var so tests
+// can substitute an offline fake).
+var newDistroResolver = func() distro.Resolver {
+	cacheDir := ""
+	if home, _ := os.UserHomeDir(); home != "" {
+		cacheDir = filepath.Join(home, ".cache", "groma", "distro")
+	}
+	tracker := distro.NewDebianTracker(cacheDir)
+	tracker.Offline = scanOffline || scanIntelOffline
+	return tracker
+}
+
+// applyDistroTracker settles version-based CVE findings on services whose
+// banner names the exact distribution package against the Debian Security
+// Tracker. Fail-open: without the tracker they stay unproven.
+func applyDistroTracker(ctx context.Context, observations []checks.Observation, findings core.Findings) core.Findings {
+	if scanNoDistro || os.Getenv("GROMA_NO_DISTRO_TRACKER") == "1" {
+		return findings
+	}
+	ctx, cancel := context.WithTimeout(ctx, distroBudget)
+	defer cancel()
+	out, st, err := distro.ApplyAll(ctx, newDistroResolver(), observations, findings)
+	switch {
+	case err == nil:
+	case errors.Is(err, distro.ErrOffline):
+		if verbose {
+			fmt.Fprintf(os.Stderr, "groma: distro: %v; distro-packaged matches stay unproven\n", err)
+		}
+	default:
+		fmt.Fprintf(os.Stderr, "groma: distro: Debian security tracker unavailable (%v); distro-packaged matches stay unproven\n", err)
+	}
+	if verbose && st != (distro.Stats{}) {
+		fmt.Fprintf(os.Stderr, "groma: distro: Debian tracker: %d confirmed (%d rated minor, capped at low), %d dropped as backported, %d dropped as not affected, %d left unproven\n",
+			st.Confirmed, st.Minor, st.Fixed, st.NotAffected, st.Unknown)
+	}
+	return out
 }
 
 // queryFirstNonEmpty queries each CPE name in turn and returns the first
@@ -468,6 +576,7 @@ func identifySNMPDevices(ctx context.Context, host string, candidates []svcCandi
 		info, err := querySNMPSystem(ctx, host, port, communities)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "groma: %s: SNMP device identification on udp/%d: %v\n", host, port, err)
+			recordFailure(ctx, host, port, "udp", "snmp", "snmp-device-identification", err)
 			continue
 		}
 		if info == nil {
@@ -583,5 +692,133 @@ func snmpDeviceResult(host string, port int, info *creds.SNMPSystemInfo) (*core.
 		Version:  id.Version,
 		CPEs:     []string{id.CPE},
 		Source:   checks.SourceSNMP,
+	}
+}
+
+// coverageGapFindingID is the informational finding for a check or probe
+// that could not complete on a port (or host).
+const coverageGapFindingID = "coverage-gap"
+
+// hostCoverage collects one host's coverage gaps. It is shared by the
+// discovery and analysis phases of that host, whose probes run
+// concurrently, hence the lock.
+type hostCoverage struct {
+	mu   sync.Mutex
+	gaps []reporting.CoverageGap
+}
+
+func (c *hostCoverage) add(g reporting.CoverageGap) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.gaps = append(c.gaps, g)
+}
+
+func (c *hostCoverage) list() []reporting.CoverageGap {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]reporting.CoverageGap(nil), c.gaps...)
+}
+
+type coverageKey struct{}
+
+// withCoverage returns ctx carrying the host's gap collector.
+func withCoverage(ctx context.Context, c *hostCoverage) context.Context {
+	return context.WithValue(ctx, coverageKey{}, c)
+}
+
+func coverageFrom(ctx context.Context) *hostCoverage {
+	c, _ := ctx.Value(coverageKey{}).(*hostCoverage)
+	return c
+}
+
+// recordFailure records that module could not complete on host/port
+// because of err. A no-op on a context without a collector.
+func recordFailure(ctx context.Context, host string, port int, proto, service, module string, err error) {
+	c := coverageFrom(ctx)
+	if c == nil || err == nil {
+		return
+	}
+	reason, attempts := discovery.FailureReason(err)
+	if errors.Is(err, creds.ErrLockoutSuspected) {
+		reason = "stopped: target signalled lockout or throttling"
+	}
+	if proto == "" {
+		proto = "tcp"
+	}
+	c.add(reporting.CoverageGap{Host: host, Port: port, Protocol: proto, Service: service, Module: module, Reason: reason, Attempts: attempts})
+}
+
+// recordUnreachable records a gap when an inspection under tracker never
+// got a single connection to the port.
+func recordUnreachable(ctx context.Context, tracker *discovery.DialTracker, host string, port int, service, module string) {
+	if err, failed := tracker.Unreachable(); failed {
+		recordFailure(ctx, host, port, "tcp", service, module, err)
+	}
+}
+
+// darkHostGap reports a host that stopped answering on its known-open
+// ports after the sweep, if it did.
+func darkHostGap(host string, res *discovery.Resilience) (reporting.CoverageGap, bool) {
+	d, ok := res.DarkHost(host)
+	if !ok {
+		return reporting.CoverageGap{}, false
+	}
+	ports := make([]string, len(d.Ports))
+	for i, p := range d.Ports {
+		ports[i] = strconv.Itoa(p)
+	}
+	reason := fmt.Sprintf("host stopped answering on known-open port(s) %s after the port sweep (rate limit, tarpit or block suspected)", strings.Join(ports, ", "))
+	if d.Recovered {
+		reason += "; it answered again later"
+	}
+	return reporting.CoverageGap{Host: host, Module: "host-reachability", Reason: reason}, true
+}
+
+// sortCoverageGaps orders gaps by host, port, then module.
+func sortCoverageGaps(gaps []reporting.CoverageGap) {
+	sort.SliceStable(gaps, func(i, j int) bool {
+		a, b := gaps[i], gaps[j]
+		if a.Host != b.Host {
+			return a.Host < b.Host
+		}
+		if a.Port != b.Port {
+			return a.Port < b.Port
+		}
+		return a.Module < b.Module
+	})
+}
+
+// coverageGapFindings renders gaps as informational coverage-gap findings,
+// one per host/port/protocol (findings are de-duplicated on that location,
+// so several modules failing on one port share one finding that names
+// them all).
+func coverageGapFindings(gaps []reporting.CoverageGap) core.Findings {
+	m := weaknessMeta[coverageGapFindingID]
+	byLoc := map[string]*core.Finding{}
+	var out core.Findings
+	for _, g := range gaps {
+		key := fmt.Sprintf("%s|%d|%s", g.Host, g.Port, g.Protocol)
+		f := byLoc[key]
+		if f == nil {
+			f = core.NewFinding(coverageGapFindingID, m.Sev)
+			f.Tool = "groma"
+			f.Host, f.Port, f.Protocol, f.Service = g.Host, g.Port, g.Protocol, g.Service
+			f.Title = m.Title
+			f.Description = "A check or probe could not complete here, so the scan is incomplete: the absence of a finding on this target is unverified."
+			f.Remediation = m.Remediation
+			byLoc[key] = f
+			out = append(out, f)
+			f.Evidence = g.String()
+			continue
+		}
+		f.Evidence += "; " + g.String()
+	}
+	return out
+}
+
+// printCoverageGaps writes one summary line per gap.
+func printCoverageGaps(w io.Writer, gaps []reporting.CoverageGap) {
+	for _, g := range gaps {
+		fmt.Fprintf(w, "groma: coverage: %s: %s\n", netutil.SanitizeText(g.Host, 0), g.String())
 	}
 }

@@ -60,9 +60,7 @@ var telnetPassPrompts = []string{"password:"}
 var telnetFailKeywords = []string{"incorrect", "denied", "failed", "invalid", "bad", "error"}
 
 func tryTelnetLogin(ctx context.Context, addr string, p Pair) (accepted, throttled bool, err error) {
-	dialCtx, cancel := context.WithTimeout(ctx, telnetDialTimeout)
-	defer cancel()
-	conn, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", addr)
+	conn, err := dialTCP(ctx, addr, telnetDialTimeout)
 	if err != nil {
 		return false, false, fmt.Errorf("dialing: %w", err)
 	}

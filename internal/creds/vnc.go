@@ -69,9 +69,7 @@ func CheckVNC(ctx context.Context, host string, port int, attempts []Pair) (*Hit
 }
 
 func vncProbeAuth(ctx context.Context, addr string) (byte, error) {
-	dialCtx, cancel := context.WithTimeout(ctx, vncDialTimeout)
-	defer cancel()
-	conn, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", addr)
+	conn, err := dialTCP(ctx, addr, vncDialTimeout)
 	if err != nil {
 		return 0, fmt.Errorf("dialing: %w", err)
 	}
@@ -118,9 +116,7 @@ func vncProbeAuth(ctx context.Context, addr string) (byte, error) {
 }
 
 func tryVNCAuth(ctx context.Context, addr, password string) (bool, error) {
-	dialCtx, cancel := context.WithTimeout(ctx, vncDialTimeout)
-	defer cancel()
-	conn, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", addr)
+	conn, err := dialTCP(ctx, addr, vncDialTimeout)
 	if err != nil {
 		return false, fmt.Errorf("dialing: %w", err)
 	}

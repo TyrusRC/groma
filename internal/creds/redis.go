@@ -4,33 +4,58 @@ import (
 	"bufio"
 	"context"
 	"fmt"
-	"github.com/TyrusRC/groma/internal/netutil"
 	"net"
+	"regexp"
 	"strings"
 	"time"
+
+	"github.com/TyrusRC/groma/internal/netutil"
 )
 
 const redisDialTimeout = 5 * time.Second
 
+// redisInfoWait bounds the read-only INFO server read after a +PONG.
+const redisInfoWait = 2 * time.Second
+
+// maxRedisInfoLines bounds how many INFO lines are scanned for the version.
+const maxRedisInfoLines = 64
+
+// redisAccess is what an unauthenticated PING revealed.
+type redisAccess int
+
+const (
+	redisAccessUnknown      redisAccess = iota // not a recognisable answer
+	redisAccessOpen                            // commands run without AUTH
+	redisAccessAuthRequired                    // -NOAUTH / -DENIED
+)
+
+var redisVersionValue = regexp.MustCompile(`^[0-9][0-9A-Za-z.\-]{0,31}$`)
+
 // CheckRedis probes a Redis service for default/no-auth access. It
-// first tries PING without authentication — a reply of +PONG means no
-// password is required at all (the most common Redis misconfiguration).
-// If the server demands AUTH, each pair's Password is tried; the User
-// field is used for Redis 6+ ACL mode (AUTH user pass) when a plain
-// AUTH <password> fails with a wrong-number-of-arguments error.
+// first sends PING without authentication — a reply of +PONG means no
+// password is required at all (the most common Redis misconfiguration),
+// reported as a NoAuth hit whose evidence is the redis_version line of a
+// read-only INFO server and nothing else. -NOAUTH/-DENIED means
+// authentication is required, and each pair's Password is tried after a
+// random-password negative control; the User field is used for Redis 6+
+// ACL mode (AUTH user pass) when a plain AUTH <password> fails with a
+// wrong-number-of-arguments error. Only PING, INFO server and AUTH are
+// ever sent: never a command that reads keys or changes configuration.
 func CheckRedis(ctx context.Context, host string, port int, attempts []Pair) (*Hit, error) {
 	attempts = normalizePairs(attempts)
 	addr := net.JoinHostPort(host, fmt.Sprintf("%d", port))
 
-	noAuth, err := redisProbeNoAuth(ctx, addr)
+	access, evidence, err := redisProbeAccess(ctx, addr)
 	if err != nil {
 		return nil, fmt.Errorf("creds: redis %s: %w", addr, err)
 	}
-	if noAuth {
+	if access == redisAccessOpen {
 		return &Hit{
 			Service:  "redis",
 			User:     "",
 			Password: "(none — no authentication required)",
+			NoAuth:   true,
+			Evidence: evidence,
 		}, nil
 	}
 
@@ -71,31 +96,81 @@ func CheckRedis(ctx context.Context, host string, port int, attempts []Pair) (*H
 	return nil, nil
 }
 
-func redisProbeNoAuth(ctx context.Context, addr string) (bool, error) {
-	dialCtx, cancel := context.WithTimeout(ctx, redisDialTimeout)
-	defer cancel()
-	conn, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", addr)
+// redisProbeAccess sends PING without credentials and classifies the
+// reply. On an open server (or one whose PING is renamed but whose INFO
+// answers) it also reads INFO server and returns the evidence: what
+// answered, plus the sanitized redis_version line only.
+func redisProbeAccess(ctx context.Context, addr string) (redisAccess, string, error) {
+	conn, err := dialTCP(ctx, addr, redisDialTimeout)
 	if err != nil {
-		return false, fmt.Errorf("dialing: %w", err)
+		return redisAccessUnknown, "", fmt.Errorf("dialing: %w", err)
 	}
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(redisDialTimeout))
 
 	if _, err := conn.Write([]byte("PING\r\n")); err != nil {
-		return false, fmt.Errorf("sending PING: %w", err)
+		return redisAccessUnknown, "", fmt.Errorf("sending PING: %w", err)
 	}
 	r := bufio.NewReader(conn)
 	line, err := netutil.ReadLineLimited(r, 0)
 	if err != nil {
-		return false, fmt.Errorf("reading PING reply: %w", err)
+		return redisAccessUnknown, "", fmt.Errorf("reading PING reply: %w", err)
 	}
-	return strings.TrimSpace(line) == "+PONG", nil
+	line = strings.TrimSpace(line)
+	if redisAuthRequired(line) {
+		return redisAccessAuthRequired, "", nil
+	}
+	pong := line == "+PONG"
+
+	conn.SetDeadline(time.Now().Add(redisInfoWait))
+	version := ""
+	if _, err := conn.Write([]byte("INFO server\r\n")); err == nil {
+		version = readRedisVersion(r)
+	}
+	switch {
+	case pong && version != "":
+		return redisAccessOpen, "PING answered +PONG without AUTH; INFO server answered: redis_version:" + version, nil
+	case pong:
+		return redisAccessOpen, "PING answered +PONG without AUTH", nil
+	case version != "":
+		return redisAccessOpen, "INFO server answered without AUTH: redis_version:" + version, nil
+	}
+	return redisAccessUnknown, "", nil
+}
+
+// redisAuthRequired recognises the replies of a server that demands AUTH
+// (-NOAUTH) or refuses unauthenticated remote clients (-DENIED, protected
+// mode).
+func redisAuthRequired(line string) bool {
+	return strings.HasPrefix(line, "-NOAUTH") || strings.HasPrefix(line, "-DENIED")
+}
+
+// readRedisVersion reads an INFO bulk reply line by line (bounded) and
+// returns only the redis_version value, validated; any other line is
+// discarded unread by the caller.
+func readRedisVersion(r *bufio.Reader) string {
+	first, err := netutil.ReadLineLimited(r, 0)
+	if err != nil || !strings.HasPrefix(strings.TrimSpace(first), "$") {
+		return ""
+	}
+	for i := 0; i < maxRedisInfoLines; i++ {
+		line, err := netutil.ReadLineLimited(r, 0)
+		if err != nil {
+			return ""
+		}
+		if v, ok := strings.CutPrefix(strings.TrimSpace(line), "redis_version:"); ok {
+			v = netutil.SanitizeText(v, 32)
+			if redisVersionValue.MatchString(v) {
+				return v
+			}
+			return ""
+		}
+	}
+	return ""
 }
 
 func tryRedisAuth(ctx context.Context, addr string, p Pair) (accepted, throttled bool, err error) {
-	dialCtx, cancel := context.WithTimeout(ctx, redisDialTimeout)
-	defer cancel()
-	conn, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", addr)
+	conn, err := dialTCP(ctx, addr, redisDialTimeout)
 	if err != nil {
 		return false, false, fmt.Errorf("dialing: %w", err)
 	}
@@ -120,9 +195,7 @@ func tryRedisAuth(ctx context.Context, addr string, p Pair) (accepted, throttled
 	// Redis 6+ ACL mode: AUTH <user> <password>.
 	if p.User != "" && strings.Contains(line, "wrong number of arguments") {
 		conn.Close()
-		dialCtx2, cancel2 := context.WithTimeout(ctx, redisDialTimeout)
-		defer cancel2()
-		conn2, err := (&net.Dialer{}).DialContext(dialCtx2, "tcp", addr)
+		conn2, err := dialTCP(ctx, addr, redisDialTimeout)
 		if err != nil {
 			return false, false, err
 		}

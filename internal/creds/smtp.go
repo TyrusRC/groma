@@ -96,9 +96,7 @@ func CheckSMTP(ctx context.Context, host string, port int, attempts []Pair) (*Hi
 }
 
 func smtpDial(ctx context.Context, addr string) (net.Conn, *bufio.Reader, error) {
-	dialCtx, cancel := context.WithTimeout(ctx, smtpDialTimeout)
-	defer cancel()
-	conn, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", addr)
+	conn, err := dialTCP(ctx, addr, smtpDialTimeout)
 	if err != nil {
 		return nil, nil, fmt.Errorf("dialing: %w", err)
 	}

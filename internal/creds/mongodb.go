@@ -43,15 +43,15 @@ func CheckMongoDB(ctx context.Context, host string, port int, _ []Pair) (*Hit, e
 		Service:  "mongodb",
 		User:     "",
 		Password: "(none — no authentication required)",
+		NoAuth:   true,
+		Evidence: "listDatabases on admin answered ok:1 without authentication",
 	}, nil
 }
 
 // mongoProbeCommand sends {command: 1} to admin and reports whether the
 // reply is ok:1.
 func mongoProbeCommand(ctx context.Context, addr, command string) (bool, error) {
-	dialCtx, cancel := context.WithTimeout(ctx, mongoDialTimeout)
-	defer cancel()
-	conn, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", addr)
+	conn, err := dialTCP(ctx, addr, mongoDialTimeout)
 	if err != nil {
 		return false, fmt.Errorf("dialing: %w", err)
 	}

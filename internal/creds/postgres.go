@@ -71,9 +71,7 @@ func CheckPostgres(ctx context.Context, host string, port int, attempts []Pair) 
 }
 
 func tryPostgresLogin(ctx context.Context, addr, user, password string) (accepted, trustAuth, unsupported, throttled bool, err error) {
-	dialCtx, cancel := context.WithTimeout(ctx, pgDialTimeout)
-	defer cancel()
-	conn, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", addr)
+	conn, err := dialTCP(ctx, addr, pgDialTimeout)
 	if err != nil {
 		return false, false, false, false, fmt.Errorf("dialing: %w", err)
 	}

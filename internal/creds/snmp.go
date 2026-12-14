@@ -50,9 +50,7 @@ func CheckSNMP(ctx context.Context, host string, port int, attempts []Pair) (*Hi
 }
 
 func trySNMPCommunity(ctx context.Context, addr, community string) (bool, error) {
-	dialCtx, cancel := context.WithTimeout(ctx, snmpTimeout)
-	defer cancel()
-	conn, err := (&net.Dialer{}).DialContext(dialCtx, "udp", addr)
+	conn, err := dialUDP(ctx, addr, snmpTimeout)
 	if err != nil {
 		return false, fmt.Errorf("dialing: %w", err)
 	}

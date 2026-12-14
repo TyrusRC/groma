@@ -17,7 +17,9 @@ import (
 	"github.com/TyrusRC/groma/internal/checks"
 	"github.com/TyrusRC/groma/internal/core"
 	"github.com/TyrusRC/groma/internal/discovery"
+	"github.com/TyrusRC/groma/internal/netutil"
 	"github.com/TyrusRC/groma/internal/plan"
+	"github.com/TyrusRC/groma/internal/reporting"
 )
 
 // svcCandidate is an open port paired with the best service-name guess
@@ -59,6 +61,10 @@ func isGenericWeb(service string) bool {
 	return service == "http" || service == "https"
 }
 
+// scanCoverageGaps is the last scan's coverage gaps across all hosts, in
+// stable order, for the report's coverage_gaps array and summary lines.
+var scanCoverageGaps []reporting.CoverageGap
+
 // scanBudget is the scan-wide pacing every phase shares: the rate limiter on
 // new connections and packets (fixed --rate; the autopilot's adaptive
 // controller when --rate and --concurrency are auto; nil = unlimited), and
@@ -66,12 +72,19 @@ func isGenericWeb(service string) bool {
 type scanBudget struct {
 	limiter *discovery.RateLimiter
 	gate    chan struct{}
+	// resilience is the retry policy and per-host health record for
+	// connections to ports the sweep found open (nil = no retries).
+	resilience *discovery.Resilience
 }
+
+// newResilience builds the scan's known-open retry policy (a var for tests).
+var newResilience = discovery.NewResilience
 
 func newScanBudget() scanBudget {
 	return scanBudget{
-		limiter: scanRateLimiter(),
-		gate:    make(chan struct{}, max(1, scanConcurrencyLimit())),
+		limiter:    scanRateLimiter(),
+		gate:       make(chan struct{}, max(1, scanConcurrencyLimit())),
+		resilience: newResilience(),
 	}
 }
 
@@ -84,10 +97,12 @@ func scanConcurrencyLimit() int {
 	return discovery.NewScanner().Concurrency
 }
 
-// paced returns ctx carrying the budget, so every probe, hygiene check and
-// legacy-protocol check dialed under it is rate- and concurrency-bounded.
+// paced returns ctx carrying the budget, so every probe, hygiene check,
+// legacy-protocol check and default-credential check dialed under it is
+// rate- and concurrency-bounded, and a known-open port that stops
+// answering is retried with backoff before it is reported as a gap.
 func (b scanBudget) paced(ctx context.Context) context.Context {
-	return discovery.WithPacing(ctx, b.limiter, b.gate)
+	return discovery.WithResilience(discovery.WithPacing(ctx, b.limiter, b.gate), b.resilience)
 }
 
 // hostDiscovery is the per-host result of the port-discovery phase: the
@@ -112,6 +127,9 @@ type hostDiscovery struct {
 	// the host (nil when none ran). It feeds the CycloneDX SBOM only and is
 	// kept out of observations, so NVD lookup and JSON findings never see it.
 	inventory []checks.Observation
+	// coverage collects the checks and probes on this host that could not
+	// complete; any entry makes the scan incomplete.
+	coverage hostCoverage
 }
 
 // scanTargets runs the whole pipeline over every host and returns all
@@ -135,6 +153,7 @@ func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check)
 	// per-host allowance.
 	budget := newScanBudget()
 	scanInventories = nil
+	scanCoverageGaps = nil
 
 	if scanPing {
 		// Rate only: FilterAlive bounds its own concurrency.
@@ -211,7 +230,14 @@ func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check)
 			defer wg.Done()
 			defer func() { <-pool }()
 			perHost[i] = analyzeHost(budget.paced(ctx), host, hd, checkList)
-			if cp != nil && !hd.incomplete {
+			if g, dark := darkHostGap(host, budget.resilience); dark {
+				hd.coverage.add(g)
+			}
+			gaps := hd.coverage.list()
+			perHost[i] = append(perHost[i], coverageGapFindings(gaps)...)
+			// A host with a coverage gap is not checkpointed: --resume
+			// scans it again, like any other unfinished host.
+			if cp != nil && !hd.incomplete && len(gaps) == 0 {
 				cp.add(host, perHost[i], hd)
 			}
 			if n := atomic.AddInt64(&done, 1); showProgress(len(hosts)) {
@@ -229,6 +255,15 @@ func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check)
 		all = append(all, f...)
 	}
 	scanInventories = collectInventories(hosts, discovered)
+	for _, host := range hosts {
+		if hd := discovered[host]; hd != nil {
+			scanCoverageGaps = append(scanCoverageGaps, hd.coverage.list()...)
+		}
+	}
+	sortCoverageGaps(scanCoverageGaps)
+	// Fail closed: a check that could not complete leaves the report
+	// unable to vouch for that port, exactly like an unfinished sweep.
+	incomplete = incomplete || len(scanCoverageGaps) > 0
 
 	// NVD runs once for the whole scan, not per host: a single client
 	// shares one rate-limit budget (the NVD free tier is 5 req/30s), and
@@ -246,6 +281,17 @@ func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check)
 		all = append(all, nvdFindings...)
 		incomplete = incomplete || nvdIncomplete
 	}
+
+	// Settle version-based CVE findings on services whose banner names the
+	// exact distro package against the distribution's security tracker,
+	// once per scan (it covers bundled-check and NVD findings alike).
+	var scanObs []checks.Observation
+	for _, host := range hosts {
+		if hd := discovered[host]; hd != nil {
+			scanObs = append(scanObs, hd.observations...)
+		}
+	}
+	all = applyDistroTracker(ctx, scanObs, all)
 
 	// Collapse the same CVE reported by both a bundled check and NVD.
 	return all.Dedup(), incomplete
@@ -478,11 +524,17 @@ func (d *nativeDiscoverer) discoverHost(ctx context.Context, host string, timeou
 		hd.svcCandidates = append(hd.svcCandidates, svcCandidate{Port: r.Port, Protocol: "tcp", Service: svc})
 	}
 	hd.observations = checks.ObservationsFromBanners(host, results)
-	probeCtx := d.budget.paced(scanCtx)
+	if sweepSawTimeouts(results) {
+		// A burst that drew timeouts may have tripped a connection-rate
+		// limit; give it a moment to drain before phase 2 reconnects.
+		_ = sleepCtx(scanCtx, postSweepSettle)
+	}
+	probeCtx := withCoverage(d.budget.paced(scanCtx), &hd.coverage)
 	if scanSafe {
 		probeCtx = discovery.WithoutClientFirstProbes(probeCtx)
 	}
-	enrichWithProbes(probeCtx, host, hd)
+	svcMap := enrichWithProbes(probeCtx, host, hd)
+	annotateOpenPorts(host, hd, svcMap)
 	if !scanSafe {
 		addSMBFindings(probeCtx, host, hd)
 	}
@@ -491,6 +543,37 @@ func (d *nativeDiscoverer) discoverHost(ctx context.Context, host string, timeou
 	}
 	attachOSGuess(host, hd)
 	return hd
+}
+
+// postSweepSettle is the pause between a host's port sweep and its phase-2
+// probes when the sweep saw timeouts on a host with open ports (a var for
+// tests).
+var postSweepSettle = 3 * time.Second
+
+// sweepSawTimeouts reports a sweep that found open ports but also timed
+// out on some: the pattern of a target that rate-limits or tarpits a
+// source after a burst.
+func sweepSawTimeouts(results []discovery.PortResult) bool {
+	var open, filtered bool
+	for _, r := range results {
+		open = open || r.Open
+		filtered = filtered || r.Filtered
+	}
+	return open && filtered
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // bannerServiceInfo identifies a port from the scan's passive banner grab:
@@ -567,9 +650,11 @@ func addSMBFindings(ctx context.Context, host string, hd *hostDiscovery) {
 		if !r.Open || r.Port != discovery.SMBPort {
 			continue
 		}
-		for _, w := range discovery.InspectSMB(ctx, host, r.Port, smbInspectTimeout) {
+		tctx, tracker := discovery.TrackDials(ctx)
+		for _, w := range discovery.InspectSMB(tctx, host, r.Port, smbInspectTimeout) {
 			hd.findings = append(hd.findings, weaknessFinding(host, "smb", w))
 		}
+		recordUnreachable(ctx, tracker, host, r.Port, "smb", "smb-negotiate")
 	}
 }
 
@@ -608,7 +693,10 @@ func appProbeEnabled() bool {
 // observations and credential candidates. Ports that already have an
 // observation are left alone, but never block probing of their neighbours:
 // an SSH banner on one port says nothing about the HTTPS server on another.
-func enrichWithProbes(ctx context.Context, host string, hd *hostDiscovery) {
+//
+// It returns the probe results by port (nil when nothing was probed) and
+// records a coverage gap for every open port no probe could connect to.
+func enrichWithProbes(ctx context.Context, host string, hd *hostDiscovery) map[int]*discovery.ServiceInfo {
 	identified := make(map[int]bool, len(hd.observations))
 	for _, o := range hd.observations {
 		identified[o.Port] = true
@@ -620,12 +708,15 @@ func enrichWithProbes(ctx context.Context, host string, hd *hostDiscovery) {
 		}
 	}
 	if open == 0 {
-		return
+		return nil
 	}
 	if verbose {
 		fmt.Fprintf(os.Stderr, "groma: %s: active service probes on %d open port(s)\n", host, open)
 	}
-	svcMap := discovery.ProbeResultsSkipping(ctx, host, hd.portResults, identified)
+	svcMap, unreachable := discovery.ProbeResultsDetailed(ctx, host, hd.portResults, identified)
+	for port, err := range unreachable {
+		recordFailure(ctx, host, port, "tcp", "", "service-probe", err)
+	}
 	// Web ports whose Server header names no application: read the app's
 	// version from its documented public endpoint (bounded, see apps.yaml).
 	if appProbeEnabled() {
@@ -642,6 +733,86 @@ func enrichWithProbes(ctx context.Context, host string, hd *hostDiscovery) {
 			}
 		}
 	}
+	return svcMap
+}
+
+// annotateOpenPorts completes each tcp open_port finding with what the
+// banner and the service probes identified: the service, a product only
+// when it was observed (not guessed from the port number), and evidence
+// naming the service plus, for web ports, the sanitized Server header,
+// page title and redirect host. A Redis whose INFO answered without AUTH
+// is also reported as redis-no-auth.
+func annotateOpenPorts(host string, hd *hostDiscovery, svcMap map[int]*discovery.ServiceInfo) {
+	results := make(map[int]discovery.PortResult, len(hd.portResults))
+	for _, r := range hd.portResults {
+		results[r.Port] = r
+	}
+	for _, f := range hd.findings {
+		if f.Type != "open_port" || f.Protocol != "tcp" {
+			continue
+		}
+		r := results[f.Port]
+		si := svcMap[f.Port]
+		if si == nil {
+			si = bannerServiceInfo(r)
+		}
+		if si == nil {
+			continue
+		}
+		if f.Service == "" {
+			f.Service = si.Service
+		}
+		if f.Product == "" && productObserved(si) {
+			f.Product, f.Version = si.Product, si.Version
+		}
+		f.Evidence = openPortEvidence(r.Banner, si)
+		if si.NoAuth && si.Service == "redis" {
+			ev := "INFO server answered without AUTH"
+			if si.Version != "" {
+				ev += ": redis_version:" + si.Version
+			}
+			hd.findings = append(hd.findings, noAuthFinding(host, f.Port, "tcp", "redis", ev))
+		}
+	}
+}
+
+// productObserved reports whether si's Product was read from the service
+// (a fingerprint with a CPE or version, or a Server header) rather than
+// inferred from the port number or the protocol.
+func productObserved(si *discovery.ServiceInfo) bool {
+	if si.Product == "" || si.Product == si.Service {
+		return false
+	}
+	return len(si.CPEs) > 0 || si.Version != "" || si.HTTPServer != ""
+}
+
+// openPortEvidence renders an open port's evidence: the banner as before,
+// then the identified service and any web details (all sanitized).
+func openPortEvidence(banner string, si *discovery.ServiceInfo) string {
+	var parts []string
+	if banner != "" {
+		parts = append(parts, "Banner: "+banner)
+	}
+	if si.Service != "" {
+		svc := "service " + si.Service
+		if si.TLS {
+			svc += " (TLS)"
+		}
+		parts = append(parts, svc)
+	}
+	if si.HTTPServer != "" && !strings.Contains(banner, si.HTTPServer) {
+		parts = append(parts, fmt.Sprintf("Server %q", si.HTTPServer))
+	}
+	if si.HTTPTitle != "" {
+		parts = append(parts, fmt.Sprintf("title %q", si.HTTPTitle))
+	}
+	if si.RedirectHost != "" {
+		parts = append(parts, "redirects to "+si.RedirectHost)
+	}
+	if si.Note != "" {
+		parts = append(parts, netutil.SanitizeText(si.Note, 120))
+	}
+	return strings.Join(parts, "; ")
 }
 
 // hostPoolSize bounds how many hosts are analysed (and, on the native

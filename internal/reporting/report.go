@@ -45,6 +45,13 @@ type Report struct {
 	// groma versions or scans run with --intel=false.
 	KEVChecked bool `json:"kev_checked,omitempty"`
 
+	// CoverageGaps lists every check or probe that could not complete (a
+	// known-open port that stopped answering, a credential check whose
+	// connection failed, an inspection that never got a handshake). A scan
+	// with gaps is incomplete: absence of a finding there proves nothing.
+	// Omitted when empty, so complete reports are unchanged.
+	CoverageGaps []CoverageGap `json:"coverage_gaps,omitempty"`
+
 	// ToolVersion is the groma build version, recorded in the CycloneDX
 	// SBOM. Not serialized: the JSON report schema is unchanged.
 	ToolVersion string `json:"-"`
@@ -53,6 +60,42 @@ type Report struct {
 	// the destination is an interactive terminal (never a file or a pipe),
 	// so colour codes never leak into redirected output. Not serialized.
 	Color bool `json:"-"`
+}
+
+// CoverageGap is one check or probe that could not complete.
+type CoverageGap struct {
+	Host     string `json:"host"`
+	Port     int    `json:"port,omitempty"`
+	Protocol string `json:"protocol,omitempty"`
+	Service  string `json:"service,omitempty"`
+	// Module names the check: default-credentials, service-probe,
+	// tls-inspection, ssh-inspection, smb-negotiate,
+	// snmp-device-identification or host-reachability.
+	Module string `json:"module"`
+	Reason string `json:"reason"`
+	// Attempts is how many connection attempts were made, when known.
+	Attempts int `json:"attempts,omitempty"`
+}
+
+// String renders the gap on one line, e.g.
+// "default-credentials ssh/4445 FAILED after 3 attempts (timeout)".
+func (g CoverageGap) String() string {
+	target := ""
+	switch {
+	case g.Port > 0 && g.Service != "":
+		target = fmt.Sprintf(" %s/%d", g.Service, g.Port)
+	case g.Port > 0:
+		proto := g.Protocol
+		if proto == "" {
+			proto = "tcp"
+		}
+		target = fmt.Sprintf(" %d/%s", g.Port, proto)
+	}
+	tries := ""
+	if g.Attempts > 1 {
+		tries = fmt.Sprintf(" after %d attempts", g.Attempts)
+	}
+	return fmt.Sprintf("%s%s FAILED%s (%s)", g.Module, target, tries, g.Reason)
 }
 
 // NewReport builds a Report from a scan's findings in remediation order:
@@ -107,6 +150,12 @@ func (r *Report) WriteText(w io.Writer) error {
 	fmt.Fprintf(w, "%sgroma scan%s · %d target(s) · %s · %s\n",
 		c.bold, c.reset, len(r.Targets), formatDuration(r.DurationMS), r.GeneratedAt.Format(time.RFC3339))
 	fmt.Fprintln(w, r.summaryLine(c))
+	if len(r.CoverageGaps) > 0 {
+		fmt.Fprintf(w, "  %sINCOMPLETE: %d check(s) could not complete%s\n", c.medium, len(r.CoverageGaps), c.reset)
+		for _, g := range r.CoverageGaps {
+			fmt.Fprintf(w, "  coverage: %s: %s\n", sanitizeInline(g.Host), sanitizeText(g.String()))
+		}
+	}
 
 	if len(r.Findings) == 0 {
 		fmt.Fprintln(w, "\nNo findings.")

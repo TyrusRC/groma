@@ -54,9 +54,7 @@ func CheckFTP(ctx context.Context, host string, port int, attempts []Pair) (*Hit
 }
 
 func tryFTPLogin(ctx context.Context, addr string, p Pair) (accepted, lockedOut bool, err error) {
-	dialCtx, cancel := context.WithTimeout(ctx, ftpDialTimeout)
-	defer cancel()
-	conn, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", addr)
+	conn, err := dialTCP(ctx, addr, ftpDialTimeout)
 	if err != nil {
 		return false, false, fmt.Errorf("dialing: %w", err)
 	}

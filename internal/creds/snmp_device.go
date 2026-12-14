@@ -140,9 +140,7 @@ func QuerySNMPSystem(ctx context.Context, host string, port int, communities []s
 }
 
 func querySNMPSystemOnce(ctx context.Context, addr, community string) (*SNMPSystemInfo, error) {
-	dialCtx, cancel := context.WithTimeout(ctx, snmpSystemTimeout)
-	defer cancel()
-	conn, err := (&net.Dialer{}).DialContext(dialCtx, "udp", addr)
+	conn, err := dialUDP(ctx, addr, snmpSystemTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("dialing: %w", err)
 	}

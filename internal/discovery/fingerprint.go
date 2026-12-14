@@ -23,6 +23,20 @@ type ServiceInfo struct {
 	// TLS is set when the port completed a TLS handshake during probing,
 	// so follow-up HTTP requests know to speak HTTPS.
 	TLS bool
+
+	// Web details the HTTP probe observed, for the open-port evidence only
+	// (sanitized and capped, never used for matching): the Server header,
+	// the HTML <title> and the host a redirect Location points to.
+	HTTPServer   string
+	HTTPTitle    string
+	RedirectHost string
+	// NoAuth is set when the probe's own read-only command was answered
+	// without credentials (Redis INFO server), proving the service runs
+	// commands for an unauthenticated client.
+	NoAuth bool
+	// Note is a short probe remark for the evidence, e.g. that the server
+	// refused a TLS handshake without SNI or speaks only HTTP/2.
+	Note string
 }
 
 // FingerprintBanner matches a banner string against known service patterns

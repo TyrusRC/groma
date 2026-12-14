@@ -66,9 +66,7 @@ func CheckMySQL(ctx context.Context, host string, port int, attempts []Pair) (*H
 }
 
 func tryMySQLLogin(ctx context.Context, addr, user, password string) (accepted, unsupported, throttled bool, err error) {
-	dialCtx, cancel := context.WithTimeout(ctx, mysqlDialTimeout)
-	defer cancel()
-	conn, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", addr)
+	conn, err := dialTCP(ctx, addr, mysqlDialTimeout)
 	if err != nil {
 		return false, false, false, fmt.Errorf("dialing: %w", err)
 	}

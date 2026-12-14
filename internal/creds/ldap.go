@@ -53,9 +53,7 @@ func CheckLDAP(ctx context.Context, host string, port int, attempts []Pair) (*Hi
 }
 
 func tryLDAPBind(ctx context.Context, addr, dn, password string) (bool, error) {
-	dialCtx, cancel := context.WithTimeout(ctx, ldapDialTimeout)
-	defer cancel()
-	conn, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", addr)
+	conn, err := dialTCP(ctx, addr, ldapDialTimeout)
 	if err != nil {
 		return false, fmt.Errorf("dialing: %w", err)
 	}

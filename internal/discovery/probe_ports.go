@@ -38,7 +38,8 @@ var portProbes = []portProbe{
 		identify: func(reply []byte) *ServiceInfo {
 			cpe := []string{"cpe:/a:redis:redis"}
 			if m := redisVersionRe.FindSubmatch(reply); m != nil {
-				return &ServiceInfo{Product: "Redis", Version: string(m[1]), CPEs: cpe, Service: "redis"}
+				// INFO answered: the instance runs commands without AUTH.
+				return &ServiceInfo{Product: "Redis", Version: string(m[1]), CPEs: cpe, Service: "redis", NoAuth: true}
 			}
 			if len(reply) > 0 && (reply[0] == '-' || reply[0] == '$' || reply[0] == '+') &&
 				(strings.Contains(string(reply), "NOAUTH") || strings.Contains(string(reply), "DENIED") ||

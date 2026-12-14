@@ -10,12 +10,12 @@ Network vulnerability scanner. Discovers open ports, fingerprints services, chec
 - **Accurate, not sprayed** — every open port is confirmed with a real handshake; the connect timeout adapts to the target's measured RTT, so slow hosts aren't missed and fast ones aren't slowed; a full-range sweep dials every port once (common ports first), then re-dials only the timed-out ones within the remaining time budget, so a firewall that drops unused ports neither stalls the scan nor hides open ports behind a lost SYN; duplicates are collapsed. A scan that can't finish in its budget, a hostname that doesn't resolve, or a host that never answers on any port is flagged **incomplete** with a warning rather than reported as a clean host.
 - **Gentle when it needs to be** — adaptive pacing backs off when timeouts or RSTs spike, and `--safe` limits the scan to banner reads, HTTP GETs and TLS handshakes for production systems.
 - **OS detection** — best-effort guess from the SYN-ACK TCP/IP stack (TTL, window, option order), banners and Windows/Linux port hints, reported as an informational `os-detected` finding with an honest confidence (TTL alone is low). A load balancer or NAT can make it describe the wrong device. `GROMA_SERVICES_FILE` adds operator-defined banner rules (validated; an invalid file stops the scan).
-- **Service fingerprinting** — active NULL → port-guided (Redis, memcached, PostgreSQL, RDP) → HTTP → TLS probing with nmap-style banner matching, including binary MySQL/MariaDB greetings. A TLS mail port (SMTPS/IMAPS/POP3S) is identified by its greeting, not mislabelled `https`; one identified port never stops its neighbours from being probed.
+- **Service fingerprinting** — active NULL → port-guided (Redis, memcached, PostgreSQL, RDP) → HTTP → TLS probing with nmap-style banner matching, including binary MySQL/MariaDB greetings. A TLS mail port (SMTPS/IMAPS/POP3S) is identified by its greeting, not mislabelled `https`; one identified port never stops its neighbours from being probed. Each open port's `service` is recorded on its `open_port` finding; for web ports the evidence also carries the sanitized `Server` header, page `<title>` and redirect host (never a path or query). A web server with no `Server` header is still `http`/`https`; a TLS port that refuses a handshake without SNI, answers cleartext with "speak HTTPS", or speaks only HTTP/2 (ALPN `h2`) is still identified as TLS/https.
 - **Application versions** — on ports identified as HTTP(S), a bounded app probe (at most 4 GETs per port, unauthenticated, same-origin only, 256 KiB per response) reads versions from documented public endpoints so version-range CVE checks can fire: Jenkins (`X-Jenkins`), Elasticsearch (`/`), Kibana (`/api/status`), Grafana (`/api/health`), Gitea, Prometheus, Consul, Vault, etcd, Kubernetes, Docker, SonarQube, Argo CD and Tomcat's default pages. Signatures live in `internal/discovery/data/apps.yaml` and only run when the port, product, headers or root page point at the application.
 - **SMB** — an unauthenticated SMB2/SMB1 negotiate on 445 reports the dialect, `smb-signing-not-required` and `smb1-enabled`.
 - **UDP** — protocol-specific probes for DNS, NTP, SNMP, TFTP, NetBIOS, IPMI/RMCP, OpenVPN, SSDP, SIP, mDNS and memcached ; a port is reported only on a valid, protocol-correct reply (an echo of the probe is rejected), never a blind UDP sweep.
 - **CVE matching** — built-in YAML checks plus live NVD lookup with CPE matching and on-disk caching. Fewer false positives: a CVE is never emitted without a concrete version, duplicates across sources are collapsed, and version-based matches on distro-packaged hosts are flagged *unproven* (distros backport fixes) — a credentialed audit (`--auth`) confirms against real package versions.
-- **Default credentials** — wire protocols and common HTTP services, vendor defaults only ([SecLists](https://github.com/danielmiessler/SecLists)). Each check first tries a random credential as a negative control and reports nothing if the service accepts it (catch-all web apps, honeypots, accept-anything servers); HTTP checks do not follow redirects.
+- **Default credentials** — wire protocols and common HTTP services, vendor defaults only ([SecLists](https://github.com/danielmiessler/SecLists)). Each check first tries a random credential as a negative control and reports nothing if the service accepts it (catch-all web apps, honeypots, accept-anything servers); HTTP checks do not follow redirects. A service that answers with no credential at all is reported as its own finding (`redis-no-auth`, `mongodb-no-auth`, `memcached-no-auth`, `elasticsearch-no-auth`; critical, CWE-306): for Redis that is an unauthenticated `PING` answered `+PONG` (or `INFO` answered), and the evidence is the `redis_version` line only. Only `PING`, `INFO server` and `AUTH` are ever sent to Redis.
 - **Network devices (SNMP)** — when the default-credential check finds an SNMP community, or you supply communities in `GROMA_SNMP_COMMUNITY` (comma-separated, at most 3; also tried on udp/161 when discovery saw no agent), one read-only SNMPv2c GetRequest (plus one retry) reads `sysDescr`, `sysObjectID`, `sysName` and `sysUpTime` — no SET, no walk. Signatures in `internal/devices/data/signatures.yaml` identify Cisco IOS / IOS XE / NX-OS, Junos, MikroTik, HPE ProCurve, APC, Windows, Linux and ~30 vendors by enterprise OID; the result is an informational `snmp-device-identified` finding (community masked to first character and length), and a version-bearing CPE identity feeds the check engine and NVD. Cisco train-notation versions (`15.2(4)M`) are matched by bundled checks only; NVD is skipped for them.
 - **Credentialed audit** — SSH in and match installed `dpkg`/`rpm` versions through the same CVE engine.
 - **Windows credentialed audit** — WinRM (NTLM; HTTPS by default, or NTLM-sealed HTTP) inventories the OS build and installed products and matches them through the same check engine. It runs on hosts an `--auth` profile with a `winrm` section matches, when the transport's port (5986 or 5985) is open. Verified against fixed-script parsing and an unreachable endpoint; not yet exercised against a live Windows host.
@@ -103,7 +103,25 @@ behind every choice. The rules:
 - **Pacing.** Adaptive: the rate starts from the measured round-trip time and
   connection budget, climbs while no loss is seen and halves when timeouts or
   RSTs spike or local resources run short. Each host is paced on its own
-  share. The dial timeout follows the measured RTT.
+  share. The dial timeout follows the measured RTT. The same limiter and
+  connection budget cover everything after the sweep too: service probes,
+  TLS/SSH/SMB inspection and default-credential checks (TCP and SNMP).
+- **Known-open ports that stop answering.** Some targets rate-limit or
+  tarpit a source after the sweep's burst. A connection to a port the sweep
+  found open that times out, is refused or is reset is retried twice (after
+  ~2 s and ~6 s, with jitter) and counted as loss by the rate controller;
+  after a sweep that saw timeouts, phase 2 waits 3 s before reconnecting. When
+  two known-open ports fail every attempt the host is recorded as gone dark,
+  and later checks on it are tried once.
+- **Coverage gaps.** Any check that could not complete (a credential check
+  whose connection failed, a port no service probe could reach, a TLS/SSH/SMB
+  inspection that never connected, a host that went dark) is printed as
+  `groma: coverage: <host>: default-credentials ssh/4445 FAILED after 3
+  attempts (timeout)`, listed in the text report and the JSON report's
+  `coverage_gaps` array (`host`, `port`, `module`, `reason`, ...), reported as
+  an informational `coverage-gap` finding per port, and marks the scan
+  incomplete, so `--fail-on` fails closed. Modules switched off on purpose
+  (`--safe`, `--check-default-creds=false`, ...) are not gaps.
 - **Time budget.** Per host, scaled with the sweep size and the open ports
   found, capped at 5 minutes. A host that runs out of budget is reported
   incomplete, never "clean".
@@ -400,6 +418,15 @@ check sets `service.source: package`, so it matches only a credentialed
 package inventory (`--auth`) and never a remote banner. The loader also
 rejects a check whose `cvss-score` disagrees with its `cvss-metrics` vector.
 
+The live NVD path applies the same rule from the CVE text: for a remote
+banner or probe, a CVE whose description names only a client program or a
+local tool (`ssh in OpenSSH`, `ssh-agent`, `scp`, the `MySQL Client
+product`, `pg_dump`, ...) and no server component (`sshd`, `SSH server`,
+`MySQL Server product`, ...) is suppressed (`-v` prints the count and IDs);
+it is kept for a credentialed package inventory. The keyword table is
+`internal/nvd/components.yaml`. A CVE marked `** DISPUTED **` is kept but
+capped at low and labelled disputed.
+
 ### Version ranges
 
 Prefer OSV-style `affected` ranges, one per maintained branch, over the
@@ -419,6 +446,21 @@ service:
 Version-only matches are evidence, not proof: on distro-packaged hosts
 they are reported as *unproven* (backports), and many CVEs also need a
 non-default configuration, which the check's description should say.
+
+When a banner names the exact Debian package — OpenSSH's
+`Debian-5+deb11u7` is package `openssh` `1:8.4p1-5+deb11u7` for bullseye
+(Raspbian likewise) — the match is settled against the
+[Debian Security Tracker](https://security-tracker.debian.org/tracker/data/json):
+installed older than the release's fixed version, or no fix released, is
+*confirmed*; installed at or past it (a backported fix) or "not affected"
+is dropped; an issue Debian rates unimportant or no-DSA is capped at low.
+The feed (~100 MB) is streamed once, only the needed packages are kept,
+cached 24 h under `~/.cache/groma/distro` (cache only with `--offline`),
+HTTPS only, capped at 256 MiB. Fail-open: no data leaves the finding
+*unproven*. Releases the tracker no longer covers (bullseye after its LTS
+ended) are only cleared when unstable fixed the CVE before the release
+branched. Apache/nginx `(Debian)` banners carry no package revision and
+Ubuntu is not resolved yet, so those stay *unproven*.
 
 ### Safe active probes
 
@@ -571,7 +613,8 @@ internal/
   checks/               YAML CVE check engine + observation bridges
   creds/                default-credential checkers (wire + HTTP), read-only SNMP system query
   devices/              SNMP device signatures (sysDescr / sysObjectID → vendor, product, version, CPE)
-  nvd/                  NVD API client with CPE 2.2→2.3 conversion + caching
+  nvd/                  NVD API client with CPE 2.2→2.3 conversion + caching, client-side CVE classifier
+  distro/               Debian Security Tracker verdicts for banner-identified distro packages
   audit/                SSH/WinRM credentialed audits
   authprofile/          --auth credential profile file (scopes, env-var secret references)
   plan/                 the autopilot: scan plan from context

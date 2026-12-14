@@ -53,9 +53,7 @@ func CheckMSSQL(ctx context.Context, host string, port int, attempts []Pair) (*H
 }
 
 func tryMSSQLLogin(ctx context.Context, addr, user, password string) (bool, error) {
-	dialCtx, cancel := context.WithTimeout(ctx, mssqlDialTimeout)
-	defer cancel()
-	conn, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", addr)
+	conn, err := dialTCP(ctx, addr, mssqlDialTimeout)
 	if err != nil {
 		return false, fmt.Errorf("dialing: %w", err)
 	}

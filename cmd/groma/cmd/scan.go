@@ -73,6 +73,7 @@ var (
 
 	scanNoAppProbe bool
 	scanOffline    bool
+	scanNoDistro   bool
 	scanAutoUpdate bool
 
 	scanSafe     bool
@@ -178,6 +179,7 @@ func init() {
 	f.String("nvd-api-key", "", "removed: set the NVD_API_KEY environment variable instead")
 	f.StringVar(&scanNVDCache, "nvd-cache", "", "directory to cache NVD responses (default: $HOME/.cache/groma/nvd)")
 	f.BoolVar(&scanIntel, "intel", true, "enrich CVE findings with CISA KEV and FIRST EPSS data")
+	f.BoolVar(&scanNoDistro, "no-distro-tracker", false, "do not query the Debian security tracker to settle distro-packaged version matches (also GROMA_NO_DISTRO_TRACKER=1)")
 	f.BoolVar(&scanIntelOffline, "intel-offline", false, "use only cached KEV/EPSS data (any age), never fetch")
 	f.StringVar(&scanIntelCache, "intel-cache", "", "directory to cache KEV/EPSS data (default: $HOME/.cache/groma/intel)")
 	f.BoolVar(&scanFailOnKEV, "fail-on-kev", false, "same as the --fail-on token kev")
@@ -335,6 +337,7 @@ func runScan(cmd *cobra.Command, args []string) error {
 
 	report := reporting.NewReport(setup.specs, allFindings, duration)
 	report.KEVChecked = scanIntel && intelResult.KEVComplete
+	report.CoverageGaps = scanCoverageGaps
 	report.ToolVersion = currentVersion()
 	if err := writeReport(report, setup.format); err != nil {
 		return err
@@ -348,6 +351,7 @@ func runScan(cmd *cobra.Command, args []string) error {
 	// produces a report indistinguishable from a genuinely clean host, and
 	// silently presenting "no open ports" for a scan that never finished is
 	// the one false negative a scanner must never hand the user unflagged.
+	printCoverageGaps(os.Stderr, scanCoverageGaps)
 	if incomplete {
 		fmt.Fprintln(os.Stderr, "groma: WARNING: scan did not complete — results may be partial. A host exceeded its time budget, did not resolve or answer, or the target rate-limited/dropped probes; treat an empty or small result as unverified. Re-run the same command to retry the unfinished hosts.")
 	}

@@ -166,7 +166,7 @@ func newHTTPClient() *http.Client {
 		Transport: &http.Transport{
 			TLSClientConfig:   &tls.Config{InsecureSkipVerify: true},
 			DisableKeepAlives: true,
-			DialContext:       (&net.Dialer{Timeout: httpDialTimeout}).DialContext,
+			DialContext:       dialTCPContext(httpDialTimeout),
 		},
 		// Never follow redirects: a login redirect or catch-all SPA bounce
 		// to a 200 page would otherwise look like an accepted credential.
@@ -198,6 +198,8 @@ func CheckHTTPService(svcName string) CheckFunc {
 					Service:  def.Service,
 					User:     "",
 					Password: "(none — no authentication required)",
+					NoAuth:   true,
+					Evidence: fmt.Sprintf("GET %s answered without credentials", def.NoAuthPath),
 				}, nil
 			}
 		}

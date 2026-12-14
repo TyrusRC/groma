@@ -76,9 +76,7 @@ func sshTryLogin(ctx context.Context, addr string, p Pair) (accepted, throttled 
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
 		Timeout:         5 * time.Second,
 	}
-	dialCtx, cancel := context.WithTimeout(ctx, conf.Timeout)
-	conn, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", addr)
-	cancel()
+	conn, err := dialTCP(ctx, addr, conf.Timeout)
 	if err != nil {
 		return false, false, fmt.Errorf("creds: dialing %s: %w", addr, err)
 	}

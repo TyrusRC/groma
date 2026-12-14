@@ -58,14 +58,48 @@ func acquirePacing(ctx context.Context, host string) (release func(), err error)
 // DialTCP dials addr under the pacing carried by ctx (see WithPacing) with
 // the given connect timeout. The gate slot, if any, is held until the
 // returned connection is closed.
+//
+// Under WithResilience the port is known to be open, so a dial that times
+// out, is refused or is reset is retried with backoff (see Resilience), each
+// failure is fed to the adaptive rate controller as loss, and the final
+// error is a *DialError carrying the attempt count. Every outcome is also
+// reported to the innermost DialTracker on ctx, if any.
 func DialTCP(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error) {
+	res := resilienceFrom(ctx)
+	if res == nil {
+		conn, err := dialTCPOnce(ctx, addr, timeout)
+		trackDial(ctx, err)
+		return conn, err
+	}
+	conn, err := res.dial(ctx, addr, func() (net.Conn, error) { return dialTCPOnce(ctx, addr, timeout) })
+	trackDial(ctx, err)
+	return conn, err
+}
+
+// dialTCPOnce is one paced connection attempt.
+func dialTCPOnce(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error) {
+	return dialPaced(ctx, "tcp", addr, timeout)
+}
+
+// DialUDP opens a connected UDP socket to addr under the pacing carried by
+// ctx: it waits for a rate token and holds a gate slot until the socket is
+// closed, so datagram probes (SNMP community checks, device queries) count
+// against --rate and --concurrency like TCP connections do. UDP has no
+// handshake, so there is nothing to retry.
+func DialUDP(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error) {
+	conn, err := dialPaced(ctx, "udp", addr, timeout)
+	trackDial(ctx, err)
+	return conn, err
+}
+
+func dialPaced(ctx context.Context, network, addr string, timeout time.Duration) (net.Conn, error) {
 	release, err := acquirePacing(ctx, hostKey(addr))
 	if err != nil {
 		return nil, err
 	}
 	dialCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	conn, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", addr)
+	conn, err := (&net.Dialer{}).DialContext(dialCtx, network, addr)
 	if err != nil {
 		release()
 		return nil, err

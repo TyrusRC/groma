@@ -306,6 +306,13 @@ type Hit struct {
 	Service  string
 	User     string
 	Password string
+	// NoAuth is set when the service answered without any credential at
+	// all (no authentication configured), as opposed to accepting a
+	// default pair.
+	NoAuth bool
+	// Evidence is a short, sanitized description of what answered (for a
+	// NoAuth hit), never data read from the service beyond a version.
+	Evidence string
 }
 
 // attemptDelay is the pause between individual login attempts — gentle
