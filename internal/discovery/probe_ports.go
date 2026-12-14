@@ -1,6 +1,7 @@
 package discovery
 
 import (
+	"bytes"
 	"context"
 	"regexp"
 	"strings"
@@ -164,5 +165,10 @@ func runPortProbe(ctx context.Context, addr string, pp portProbe, wait time.Dura
 	// recorded as the port's banner (a Redis INFO reply's first line is a
 	// RESP length prefix such as "$475"). The identification carries what
 	// it proved.
+	// An echo or reflecting service returns what it was sent; that proves
+	// nothing about the protocol (an echoed "AMQP" header is not a broker).
+	if bytes.Equal(buf[:n], pp.payload) || (len(pp.payload) >= 4 && bytes.HasPrefix(buf[:n], pp.payload)) {
+		return nil
+	}
 	return pp.identify(buf[:n])
 }

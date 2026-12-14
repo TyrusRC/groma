@@ -186,6 +186,12 @@ func (t *DebianTracker) Verdicts(ctx context.Context, obs checks.Observation, cv
 func debianVerdict(pkg *debianPackage, obs checks.Observation, cve string) Verdict {
 	release, installed := obs.DistroRelease, obs.DistroVersion
 	v := Verdict{Release: release}
+	// A backport build (~bpoNN) carries an upstream the release's own
+	// package never had, so that release's verdicts say nothing about it.
+	if strings.Contains(installed, "~bpo") {
+		v.Reason = fmt.Sprintf("installed %s is a backport build, so the %s tracker verdicts do not apply; left unconfirmed", installed, release)
+		return v
+	}
 	if !pkg.Found {
 		v.Reason = fmt.Sprintf("Debian security tracker has no source package %q; left unconfirmed", pkg.Package)
 		return v

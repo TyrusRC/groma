@@ -101,7 +101,11 @@ var safeHTTPMethods = map[string]bool{"GET": true, "HEAD": true, "OPTIONS": true
 // services (Redis, memcached, SQL, shells) or run code. It is a guardrail
 // against an obviously destructive check, not a proof of safety — that is
 // what review and info.safe are for.
-var unsafePayload = regexp.MustCompile(`(?i)\b(flushall|flushdb|shutdown|config\s+set|config\s+rewrite|slaveof|replicaof|module\s+load|debug|eval|evalsha|script\s+load|function\s+load|flush_all|del|set|delete|incr|decr|append|prepend|cas|touch|drop|truncate|insert|update|alter|rm\s+-|mkfs|reboot|kill)\b`)
+var unsafePayload = regexp.MustCompile(`(?i)\b(flushall|flushdb|shutdown|config\s+set|config\s+rewrite|slaveof|replicaof|module\s+load|debug|eval|evalsha|script\s+load|function\s+load|flush_all|del|set|delete|incr|decr|append|prepend|cas|touch|drop|truncate|insert|update|alter|rm\s+-|mkfs|reboot|kill|hset|hdel|sadd|srem|lpush|rpush|lpop|rpop|setex|psetex|setnx|mset|expire|pexpire|rename|save|bgsave|bgrewriteaof|migrate|acl\s+setuser|config\s+resetstat|crst|srst|restore|swapdb|replace|add)\b`)
+
+// httpRequestLines matches every request line of a payload, so a second
+// pipelined request (POST/DELETE after a GET) cannot hide behind the first.
+var httpRequestLines = regexp.MustCompile(`(?m)^([A-Za-z]+) \S+ HTTP/1\.[01]\r?$`)
 
 // probeTemplateToken matches a {{...}} placeholder in Send.
 var probeTemplateToken = regexp.MustCompile(`\{\{[^}]*\}\}`)
@@ -210,9 +214,11 @@ func (p *Probe) resolvePayload() error {
 
 // checkPayloadSafe rejects payloads that would change state on the target.
 func checkPayloadSafe(payload string) error {
-	if m := httpRequestLine.FindStringSubmatch(payload); m != nil {
-		if !safeHTTPMethods[m[1]] {
-			return fmt.Errorf("probe payload: HTTP method %s is not allowed (only GET, HEAD, OPTIONS)", m[1])
+	if httpRequestLine.MatchString(payload) {
+		for _, m := range httpRequestLines.FindAllStringSubmatch(payload, -1) {
+			if !safeHTTPMethods[m[1]] {
+				return fmt.Errorf("probe payload: HTTP method %s is not allowed (only GET, HEAD, OPTIONS)", m[1])
+			}
 		}
 		// Request headers and path are free text (a path such as
 		// /v1/agent/self must not trip the command denylist); only the

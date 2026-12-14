@@ -135,8 +135,14 @@ func (c *Client) QueryByCPE(ctx context.Context, cpeName string) ([]CVEMatch, er
 		}
 		all = append(all, matches...)
 		startIndex += len(matches)
-		if len(matches) == 0 || startIndex >= total || startIndex >= maxCVEsPerCPE {
+		if startIndex >= total {
 			break
+		}
+		// The result is incomplete: an empty page or the per-CPE cap hit
+		// before all of NVD's total was read. Returning (and caching) it
+		// as complete would hide CVEs, so fail the query instead.
+		if len(matches) == 0 || startIndex >= maxCVEsPerCPE {
+			return nil, fmt.Errorf("nvd: incomplete result for %s: read %d of %d CVE(s)", cpeName, startIndex, total)
 		}
 	}
 
@@ -497,6 +503,12 @@ func versionRank(version string) int {
 // no Critical band).
 func mapNVDSeverity(nvdSev, version string, score float64) core.Severity {
 	if nvdSev == "" {
+		// No metrics at all (NVD's analysis backlog) is "unrated", not
+		// harmless: medium keeps it above --fail-on and severity filters.
+		// An explicit 0.0 score under a known version is a real NONE.
+		if version == "" && score == 0 {
+			return core.SeverityMedium
+		}
 		nvdSev = cvss.SeverityFor(version, score)
 	}
 	switch strings.ToUpper(nvdSev) {

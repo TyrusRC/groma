@@ -298,3 +298,9 @@ func TestParseResponsePrefersCVSSv40(t *testing.T) {
 		t.Errorf("expected v4.0 score 9.3/CRITICAL to win over v3.1, got %+v", matches[0])
 	}
 }
+
+func TestMapNVDSeverityUnratedIsMedium(t *testing.T) {
+	if got := mapNVDSeverity("", "", 0); got != core.SeverityMedium {
+		t.Fatalf("unscored CVE = %s, want medium", got)
+	}
+}

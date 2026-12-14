@@ -30,7 +30,7 @@ func SanitizeText(s string, maxRunes int) string {
 		if r == utf8.RuneError && size <= 1 {
 			continue // invalid byte
 		}
-		if unicode.IsControl(r) || isBidiControl(r) {
+		if unicode.IsControl(r) || isBidiControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp) {
 			continue
 		}
 		b.WriteRune(r)

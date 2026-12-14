@@ -184,11 +184,9 @@ func (f *Finding) mergeFrom(other *Finding) {
 	if len(f.ExploitRefs) == 0 {
 		f.ExploitRefs = other.ExploitRefs
 	}
-	// Unconfirmed is a safety flag: if either copy is unconfirmed, the
-	// merged finding is too.
-	if other.VersionUnconfirmed {
-		f.VersionUnconfirmed = true
-	}
+	// The same CVE seen twice: a copy that was confirmed (a bundled check
+	// or the distro tracker) outweighs one that is only version-matched.
+	f.VersionUnconfirmed = f.VersionUnconfirmed && other.VersionUnconfirmed
 }
 
 // mergeCVSS fills f's CVSS fields from other. The headline is taken whole

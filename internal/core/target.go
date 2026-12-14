@@ -28,6 +28,9 @@ func NewTarget(raw string) (*Target, error) {
 		}
 		return &Target{Host: host, Ports: []int{p}}, nil
 	}
+	if strings.HasPrefix(raw, "[") && strings.HasSuffix(raw, "]") {
+		raw = raw[1 : len(raw)-1]
+	}
 	return &Target{Host: raw}, nil
 }
 
@@ -38,6 +41,9 @@ func parsePort(s string) (int, error) {
 			return 0, errors.New("invalid port: " + s)
 		}
 		n = n*10 + int(c-'0')
+		if n > 65535 { // also stops an int overflow from wrapping into range
+			return 0, errors.New("port out of range: " + s)
+		}
 	}
 	if n < 1 || n > 65535 {
 		return 0, errors.New("port out of range: " + s)
