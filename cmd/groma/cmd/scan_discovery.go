@@ -745,11 +745,11 @@ func reportSweepReliability(host string, results []discovery.PortResult, cov *ho
 	if verbose && s.Recovered > 0 {
 		fmt.Fprintf(os.Stderr, "groma: %s: sweep: re-probe found %d additional port(s) (%s)\n", host, s.Recovered, joinPorts(s.RecoveredPorts, s.Recovered))
 	}
-	if s.NotReprobed > 0 && s.TimedOut > discovery.DefaultReprobeCap && sweepFoundOpen(results) {
+	if s.NotReprobed > 0 && sweepFoundOpen(results) {
 		// Not a gap (a host that drops by default would always be
-		// incomplete), but worth saying: a port outside the re-probed set
-		// whose only SYN was lost is invisible to this scan.
-		fmt.Fprintf(os.Stderr, "groma: %s: note: %d port(s) timed out and only the %d highest-priority (well-known first) were re-probed; an open port elsewhere can be missed if its probe was lost. Re-run, raise --timeout, or pass --ports for ports you expect\n", host, s.TimedOut, discovery.DefaultReprobeCap)
+		// incomplete), but worth saying: a port whose only SYN was lost and
+		// that the time budget left unchecked is invisible to this scan.
+		fmt.Fprintf(os.Stderr, "groma: %s: note: %d port(s) timed out and %d of them were never re-probed (time budget); an open port among them can be missed. Raise --timeout or re-run\n", host, s.TimedOut, s.NotReprobed)
 	}
 	if s.Undetermined == 0 {
 		return
@@ -768,7 +768,7 @@ func sweepGapReason(s discovery.SweepSummary) string {
 	reason := fmt.Sprintf("%d port(s) timed out and %d were re-probed; %d still undetermined (%s)",
 		s.TimedOut, s.Reprobed, s.Undetermined, joinPorts(s.UndeterminedPorts, s.Undetermined))
 	if s.NotReprobed > 0 {
-		reason += fmt.Sprintf("; %d probed only once (re-probe cap of %d or time budget)", s.NotReprobed, discovery.DefaultReprobeCap)
+		reason += fmt.Sprintf("; %d probed only once (time budget)", s.NotReprobed)
 	}
 	return reason
 }
@@ -1021,10 +1021,14 @@ func annotateOpenPorts(host string, hd *hostDiscovery, svcMap map[int]*discovery
 // (a fingerprint with a CPE or version, or a Server header) rather than
 // inferred from the port number or the protocol.
 func productObserved(si *discovery.ServiceInfo) bool {
-	if si.Product == "" || si.Product == si.Service {
+	if si.Product == "" {
 		return false
 	}
-	return len(si.CPEs) > 0 || si.Version != "" || si.HTTPServer != ""
+	hasEvidence := len(si.CPEs) > 0 || si.Version != "" || si.HTTPServer != ""
+	// A product that merely repeats the service label (the generic "tls" or
+	// "ssh" fallback) is no identification, but memcached is both the
+	// service and the product, so a CPE or version makes it one.
+	return hasEvidence && (si.Product != si.Service || len(si.CPEs) > 0 || si.Version != "")
 }
 
 // openPortEvidence renders an open port's evidence: the banner as before,
