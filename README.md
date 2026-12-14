@@ -116,12 +116,16 @@ behind every choice. The rules:
   after a sweep that saw timeouts, phase 2 waits 3 s before reconnecting. When
   two known-open ports fail every attempt the host is recorded as gone dark,
   and later checks on it are tried once.
-- **Silent ports.** Ports whose dial timed out are re-probed after the sweep
-  with twice the timeout (3.5-8 s) at a quarter of the concurrency; past 2000
-  timed-out ports on a host only the highest-priority ones (well-known
-  first) are. `-v` reports ports a re-probe found. On a host that refuses
-  most ports, ports still silent afterwards are a `port-sweep` coverage gap;
-  on a host that drops most probes by policy they are simply filtered.
+- **Silent ports.** Every port whose dial timed out is re-probed after the
+  sweep, well-known ports first, so an open port is missed only if its SYN is
+  lost twice. Up to 2000 timed-out ports the second pass is gentle (twice the
+  timeout, a quarter of the concurrency); beyond that, as on a host that drops
+  most probes, it reuses the sweep's own timeout and concurrency. `-v` reports
+  ports a re-probe found. If the time budget ends first, groma prints a
+  `note:` and the unprobed ports are a `port-sweep` coverage gap on a host
+  that refuses most ports; on a host that drops most probes by policy they are
+  simply filtered. A target that drops packets at random can still hide a
+  port: 100% cannot be promised on a lossy path.
 - **Coverage gaps.** Any check that could not complete (a credential check
   whose connection failed, a port no service probe could reach, a TLS/SSH/SMB
   inspection that never connected, a host that went dark, ports the sweep
@@ -133,7 +137,8 @@ behind every choice. The rules:
   incomplete, so `--fail-on` fails closed. Modules switched off on purpose
   (`--safe`, `--check-default-creds=false`, ...) are not gaps.
 - **Time budget.** Per host, scaled with the sweep size and the open ports
-  found, capped at 5 minutes. A host that runs out of budget is reported
+  found, capped at 5 minutes (15 minutes for a full 1-65535 sweep, which runs
+  two passes). A host that runs out of budget is reported
   incomplete, never "clean".
 - **Output.** The report format follows the `-o` extension (`.json`,
   `.sarif` or `.sarif.json`, `.csv`, `.html`, `.cdx.json`, `.cdx` or
@@ -644,7 +649,18 @@ internal/
   reporting/            text / JSON / SARIF / CSV / HTML / CycloneDX output, report diff
   sysnet/               ulimit-aware concurrency
 checks/examples/        example CVE YAML checks
+lab/                    local Docker ground-truth lab (see below)
 ```
+
+### Regression lab
+
+`lab/docker-compose.yml` starts 12 pinned, intentionally old services (Redis,
+Apache, nginx, MySQL, PostgreSQL, memcached, MongoDB, Tomcat, vsftpd) bound to
+127.0.0.1 only. `lab/expected.txt` lists the service, product and version, and
+the findings, a correct scan must report. Run
+`docker compose -f lab/docker-compose.yml up -d` and then
+`lab/check.sh ./groma`; it prints each unmet expectation and exits non-zero.
+The containers are deliberately vulnerable: never expose them.
 
 ## License
 
