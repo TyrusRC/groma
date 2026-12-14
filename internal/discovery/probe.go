@@ -283,7 +283,21 @@ func probeHTTP(ctx context.Context, addr string, r *PortResult) *ServiceInfo {
 }
 
 // probeTLS tries a TLS handshake. If it succeeds, the port serves TLS.
-func probeTLS(ctx context.Context, addr string, r *PortResult) (si *ServiceInfo) {
+func probeTLS(ctx context.Context, addr string, r *PortResult) *ServiceInfo {
+	si := probeTLSOnce(ctx, addr, r)
+	// A TLS port that completed the handshake but answered neither a
+	// greeting nor an HTTP request is usually a loaded or rate-limiting web
+	// front end that dropped this one request (the same port identified
+	// fine on other runs). Ask once more before settling for plain "tls".
+	if si != nil && si.Service == tlsPortLabel(r.Port, "tls") && si.Note == "" && (r.Banner == "" || strings.HasPrefix(r.Banner, "TLS CN:")) {
+		if again := probeTLSOnce(ctx, addr, r); again != nil && again.Service != si.Service {
+			return again
+		}
+	}
+	return si
+}
+
+func probeTLSOnce(ctx context.Context, addr string, r *PortResult) (si *ServiceInfo) {
 	conn, err := dialProbe(ctx, addr)
 	if err != nil {
 		return nil

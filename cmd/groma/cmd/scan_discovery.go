@@ -745,8 +745,11 @@ func reportSweepReliability(host string, results []discovery.PortResult, cov *ho
 	if verbose && s.Recovered > 0 {
 		fmt.Fprintf(os.Stderr, "groma: %s: sweep: re-probe found %d additional port(s) (%s)\n", host, s.Recovered, joinPorts(s.RecoveredPorts, s.Recovered))
 	}
-	if verbose && s.NotReprobed > 0 && s.TimedOut > discovery.DefaultReprobeCap {
-		fmt.Fprintf(os.Stderr, "groma: %s: sweep: %d port(s) timed out; only the %d highest-priority (well-known first) were re-probed\n", host, s.TimedOut, discovery.DefaultReprobeCap)
+	if s.NotReprobed > 0 && s.TimedOut > discovery.DefaultReprobeCap && sweepFoundOpen(results) {
+		// Not a gap (a host that drops by default would always be
+		// incomplete), but worth saying: a port outside the re-probed set
+		// whose only SYN was lost is invisible to this scan.
+		fmt.Fprintf(os.Stderr, "groma: %s: note: %d port(s) timed out and only the %d highest-priority (well-known first) were re-probed; an open port elsewhere can be missed if its probe was lost. Re-run, raise --timeout, or pass --ports for ports you expect\n", host, s.TimedOut, discovery.DefaultReprobeCap)
 	}
 	if s.Undetermined == 0 {
 		return
@@ -787,6 +790,16 @@ func joinPorts(ports []int, total int) string {
 // probes when the sweep saw timeouts on a host with open ports (a var for
 // tests).
 var postSweepSettle = 3 * time.Second
+
+// sweepFoundOpen reports whether the sweep found any open port.
+func sweepFoundOpen(results []discovery.PortResult) bool {
+	for _, r := range results {
+		if r.Open {
+			return true
+		}
+	}
+	return false
+}
 
 // sweepSawTimeouts reports a sweep that found open ports but also timed
 // out on some: the pattern of a target that rate-limits or tarpits a
