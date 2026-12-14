@@ -211,3 +211,28 @@ func TestWriteTextStripsTerminalControlCharacters(t *testing.T) {
 		t.Error("newline and tab in evidence should be kept")
 	}
 }
+
+// TestTextPutsUnauthenticatedRedisBeforeItsVersionCVEs: the proven exposure
+// tops the host's findings, ahead of the CVEs matched from the same Redis
+// version (even critical ones with an EPSS score).
+func TestTextPutsUnauthenticatedRedisBeforeItsVersionCVEs(t *testing.T) {
+	var fs core.Findings
+	for i, sev := range []core.Severity{core.SeverityHigh, core.SeverityCritical, core.SeverityMedium, core.SeverityCritical} {
+		f := core.NewFinding("CVE-2021-3267"+string(rune('0'+i)), sev)
+		f.Host, f.Port, f.Protocol, f.Title, f.EPSS = "h", 6379, "tcp", "Redis CVE "+string(rune('A'+i)), 0.5
+		fs = append(fs, f)
+	}
+	noAuth := core.NewFinding("redis-no-auth", core.SeverityCritical)
+	noAuth.Host, noAuth.Port, noAuth.Protocol, noAuth.Title = "h", 6379, "tcp", "Redis accepts commands without authentication"
+	fs = append(fs, noAuth)
+
+	var buf bytes.Buffer
+	if err := NewReport([]string{"h"}, fs, time.Second).WriteText(&buf); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	first := strings.Index(out, "[")
+	if first < 0 || !strings.HasPrefix(out[strings.Index(out[first:], "]")+first+1:], " Redis accepts commands") {
+		t.Errorf("redis-no-auth must be the host's first finding:\n%s", out)
+	}
+}

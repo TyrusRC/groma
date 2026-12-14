@@ -296,16 +296,23 @@ func distroMatches(want, have string) bool {
 // matchesUpstream evaluates the check's upstream constraint (the legacy
 // `version` block or the upstream `affected` ranges) against an upstream
 // version. A check with no version constraint at all matches any version,
-// including an unknown one.
+// including an unknown one. A version that does not start with a digit
+// ("for_Windows_9.5") is not an upstream version the ranges are written
+// in, so it never matches a bounded check.
 func (s ServiceMatch) matchesUpstream(version string) bool {
 	if len(s.Affected) > 0 {
 		ranges := s.upstreamRanges()
-		if version == "" || len(ranges) == 0 {
+		if !startsWithDigit(version) || len(ranges) == 0 {
 			return false
 		}
 		return anyRangeMatches(ranges, version, compareVersions)
 	}
 	return s.Version.matches(version)
+}
+
+// startsWithDigit reports whether version begins like an upstream version.
+func startsWithDigit(version string) bool {
+	return version != "" && isDigitByte(version[0])
 }
 
 func anyRangeMatches(ranges []AffectedRange, version string, cmp func(a, b string) int) bool {
@@ -331,11 +338,14 @@ func (r AffectedRange) contains(version string, cmp func(a, b string) int) bool 
 }
 
 func (v VersionConstraint) matches(version string) bool {
-	if version == "" {
-		// No observed version means a version-bounded check cannot be
-		// evaluated — that is "no match", never a free pass through an
-		// unverifiable constraint.
-		return !v.isSet()
+	if !v.isSet() {
+		return true
+	}
+	if !startsWithDigit(version) {
+		// No observed version (or one that is not numeric) means a
+		// version-bounded check cannot be evaluated — that is "no match",
+		// never a free pass through an unverifiable constraint.
+		return false
 	}
 	if v.Eq != "" && compareVersions(version, v.Eq) != 0 {
 		return false

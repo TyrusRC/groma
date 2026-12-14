@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -231,8 +232,10 @@ func (f *Finding) hasAltVersion(version string) bool {
 }
 
 // SortByPriority orders findings for remediation: KEV-listed (known
-// exploited) first, then by severity, then by EPSS probability, highest
-// first. Without intel data it is equivalent to SortBySeverity.
+// exploited) first, then by severity; within a severity a weakness the scan
+// observed directly (an unauthenticated Redis, a default credential) comes
+// before a CVE matched from a version string, then by EPSS probability,
+// highest first. Without intel data the CVE findings keep their order.
 func (f Findings) SortByPriority() {
 	sort.SliceStable(f, func(i, j int) bool {
 		a, b := f[i], f[j]
@@ -242,9 +245,16 @@ func (f Findings) SortByPriority() {
 		if ra, rb := a.Severity.Rank(), b.Severity.Rank(); ra != rb {
 			return ra < rb
 		}
+		if ca, cb := a.isCVE(), b.isCVE(); ca != cb {
+			return cb
+		}
 		return a.EPSS > b.EPSS
 	})
 }
+
+// isCVE reports a finding keyed by a CVE identifier: a version-matched
+// vulnerability, as opposed to a directly observed weakness.
+func (f *Finding) isCVE() bool { return strings.HasPrefix(f.Type, "CVE-") }
 
 // FilterByMinSeverity returns findings at or above minSeverity (critical is
 // the highest rank, so "at or above" means Rank() <= minSeverity.Rank()).

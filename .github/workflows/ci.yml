@@ -16,8 +16,8 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
           check-latest: true
@@ -35,14 +35,30 @@ jobs:
 
   govulncheck:
     runs-on: ubuntu-latest
-    continue-on-error: true
+    env:
+      GOVULNCHECK_VERSION: v1.10.0
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
           check-latest: true
-      - run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+      # Fails on reachable vulnerabilities in third-party modules. Findings
+      # only in the Go standard library are reported but tolerated: they are
+      # fixed by a toolchain release (setup-go uses check-latest), not by us.
+      - name: govulncheck
+        run: |
+          set -euo pipefail
+          go run "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}" ./... || true
+          go run "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}" -format json ./... > vuln.json
+          module_vulns="$(jq -r 'select(.finding != null) | .finding
+            | select(.trace[0].function != null and .trace[0].module != "stdlib")
+            | "\(.osv) \(.trace[0].module)@\(.trace[0].version // "?")"' vuln.json | sort -u)"
+          if [ -n "$module_vulns" ]; then
+            echo "Reachable vulnerabilities in dependencies:"
+            echo "$module_vulns"
+            exit 1
+          fi
 
   portability:
     name: build (${{ matrix.os }})
@@ -52,8 +68,8 @@ jobs:
       matrix:
         os: [windows-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
           check-latest: true

@@ -25,6 +25,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/TyrusRC/groma/internal/updater"
 )
 
 // Release metadata endpoints (GitHub REST API).
@@ -104,7 +106,7 @@ func ValidateURL(raw string) error {
 		return fmt.Errorf("URL: %w", err)
 	}
 	if u.Scheme != "https" || u.Host == "" {
-		return fmt.Errorf("URL %q: only https:// URLs are allowed", u.Redacted())
+		return fmt.Errorf("URL %q: only https:// URLs are allowed", redact(raw))
 	}
 	if u.User != nil {
 		return fmt.Errorf("URL: credentials in the URL are not allowed")
@@ -167,14 +169,7 @@ func fetch(ctx context.Context, client *http.Client, rawURL string, limit int64,
 	return data, nil
 }
 
-func redact(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return "<invalid URL>"
-	}
-	u.RawQuery, u.Fragment = "", ""
-	return u.Redacted()
-}
+func redact(raw string) string { return updater.RedactURL(raw) }
 
 // Latest fetches release metadata from metadataURL and returns the newest
 // usable release: drafts and unparseable tags are skipped, prereleases

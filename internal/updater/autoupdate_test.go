@@ -17,7 +17,7 @@ func TestUpdateSkipIfCurrentAvoidsReinstall(t *testing.T) {
 		"/b.tgz.sha256": []byte(digest(bundle)),
 	})
 	data := t.TempDir()
-	opts := Options{URL: srv.URL + "/b.tgz", DataDir: data, Client: srv.Client(), SkipIfCurrent: true}
+	opts := Options{URL: srv.URL + "/b.tgz", DataDir: data, Client: srv.Client(), SkipIfCurrent: true, AllowUnsigned: true}
 	ctx := context.Background()
 
 	first, err := Update(ctx, opts)
@@ -44,7 +44,7 @@ func TestSkipIfCurrentRequiresSameSigner(t *testing.T) {
 	data := t.TempDir()
 	ctx := context.Background()
 	// Installed unsigned first.
-	if _, err := Update(ctx, Options{URL: srv.URL + "/b.tgz", DataDir: data, Client: srv.Client()}); err != nil {
+	if _, err := Update(ctx, Options{URL: srv.URL + "/b.tgz", DataDir: data, Client: srv.Client(), AllowUnsigned: true}); err != nil {
 		t.Fatal(err)
 	}
 	st, err := Check(ctx, Options{URL: srv.URL + "/b.tgz", DataDir: data, Client: srv.Client(), PublicKey: pub})
@@ -79,7 +79,7 @@ func TestCheckDryRunChangesNothing(t *testing.T) {
 
 func TestNotFoundIsDistinguishable(t *testing.T) {
 	srv := server(t, map[string][]byte{})
-	_, err := Update(context.Background(), Options{URL: srv.URL + "/missing.tgz", DataDir: t.TempDir(), Client: srv.Client()})
+	_, err := Update(context.Background(), Options{URL: srv.URL + "/missing.tgz", DataDir: t.TempDir(), Client: srv.Client(), AllowUnsigned: true})
 	if !errors.Is(err, ErrNotFound) {
 		t.Fatalf("want ErrNotFound, got %v", err)
 	}

@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/subtle"
+	"debug/buildinfo"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/TyrusRC/groma/internal/updater"
@@ -51,6 +53,12 @@ type ApplyOptions struct {
 	Client     *http.Client
 	GOOS       string // "" = runtime.GOOS (tests exercise the Windows path)
 	GOARCH     string // "" = runtime.GOARCH
+	// Current is the running version; nil for a development build. A
+	// signed binary whose embedded version is older is refused unless
+	// AllowDowngrade, so an old signed binary cannot be replayed under a
+	// newer release tag.
+	Current        *Version
+	AllowDowngrade bool
 }
 
 // ApplyResult describes an installed binary.
@@ -132,12 +140,62 @@ func Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, error) {
 	if !looksExecutable(binary, goos) {
 		return nil, fmt.Errorf("%s is not a %s executable: refusing to install", name, goos)
 	}
+	if err := checkEmbeddedVersion(binary, opts); err != nil {
+		return nil, err
+	}
 
 	backup, err := replaceExecutable(exe, binary, goos)
 	if err != nil {
 		return nil, err
 	}
 	return &ApplyResult{Path: exe, Backup: backup, Asset: name, SHA256: gotDigest}, nil
+}
+
+// versionLDFlag is the -X target the release build sets (see release.yml).
+const versionLDFlag = "github.com/TyrusRC/groma/cmd/groma/cmd.version="
+
+// embeddedVersion reads the version the binary was built with from its Go
+// build info (the -ldflags -X value, else a tagged module version). The
+// build info is part of the signed bytes, so the version is signed too.
+func embeddedVersion(binary []byte) (Version, bool) {
+	bi, err := buildinfo.Read(bytes.NewReader(binary))
+	if err != nil {
+		return Version{}, false
+	}
+	for _, s := range bi.Settings {
+		if s.Key != "-ldflags" {
+			continue
+		}
+		_, rest, found := strings.Cut(s.Value, versionLDFlag)
+		if !found {
+			continue
+		}
+		raw, _, _ := strings.Cut(rest, " ")
+		if v, err := ParseVersion(strings.Trim(raw, `"'`)); err == nil {
+			return v, true
+		}
+	}
+	if v, err := ParseVersion(bi.Main.Version); err == nil {
+		return v, true
+	}
+	return Version{}, false
+}
+
+// checkEmbeddedVersion refuses a binary whose signed, embedded version
+// disagrees with the release tag or is older than the running version.
+// A binary without readable build info is left to the tag-based check.
+func checkEmbeddedVersion(binary []byte, opts ApplyOptions) error {
+	v, ok := embeddedVersion(binary)
+	if !ok {
+		return nil
+	}
+	if Compare(v, opts.Release.Version) != 0 && opts.Release.Version.Raw != "" {
+		return fmt.Errorf("the signed binary declares version %s but release %s is tagged %s: refusing to install", v, opts.Release.Tag, opts.Release.Version)
+	}
+	if opts.Current != nil && Compare(v, *opts.Current) < 0 && !opts.AllowDowngrade {
+		return fmt.Errorf("the signed binary is version %s, older than the running %s: refusing to downgrade (pass --force to allow)", v, opts.Current)
+	}
+	return nil
 }
 
 func resolveExecutable(path string) (string, error) {

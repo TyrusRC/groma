@@ -30,7 +30,7 @@ func newSYNDemux() *synDemux {
 // register claims (remote, srcPort) for handle; false if it is taken by a
 // concurrent scan of the same host.
 func (d *synDemux) register(remote netip.Addr, srcPort uint16, handle func(synReply)) bool {
-	k := synKey{remote, srcPort}
+	k := synKey{remote.Unmap(), srcPort}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if _, taken := d.scans[k]; taken {
@@ -44,7 +44,7 @@ func (d *synDemux) register(remote netip.Addr, srcPort uint16, handle func(synRe
 // running and will not be called again.
 func (d *synDemux) unregister(remote netip.Addr, srcPort uint16) {
 	d.mu.Lock()
-	delete(d.scans, synKey{remote, srcPort})
+	delete(d.scans, synKey{remote.Unmap(), srcPort})
 	d.mu.Unlock()
 }
 
@@ -57,7 +57,7 @@ func (d *synDemux) dispatch(pkt []byte) {
 	}
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	if handle := d.scans[synKey{r.srcIP, r.dstPort}]; handle != nil {
+	if handle := d.scans[synKey{r.srcIP.Unmap(), r.dstPort}]; handle != nil {
 		handle(r)
 	}
 }

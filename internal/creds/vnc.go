@@ -18,7 +18,8 @@ const vncDialTimeout = 5 * time.Second
 // password (using VNC's bit-reversed key convention). The User field is
 // ignored — VNC has no username concept in the RFB protocol.
 func CheckVNC(ctx context.Context, host string, port int, attempts []Pair) (*Hit, error) {
-	attempts = normalizePairs(attempts)
+	// VNC has a single password: the per-account cap is a cap per server.
+	attempts = capPerAccount(normalizePairs(attempts), maxAttemptsPerAccount)
 	addr := net.JoinHostPort(host, fmt.Sprintf("%d", port))
 
 	// First probe: check for no-auth or get auth type.
@@ -38,13 +39,17 @@ func CheckVNC(ctx context.Context, host string, port int, attempts []Pair) (*Hit
 	}
 
 	// Negative control: a random password must be rejected.
+	var guard lockoutGuard
 	if len(attempts) > 0 {
-		accepted, err := tryVNCAuth(ctx, addr, randomToken())
+		accepted, throttled, err := tryVNCAuth(ctx, addr, randomToken())
 		if err != nil {
 			return nil, fmt.Errorf("creds: vnc %s: %w", addr, err)
 		}
 		if accepted {
 			return nil, nil
+		}
+		if err := guard.record(throttled); err != nil {
+			return nil, fmt.Errorf("creds: vnc %s: %w", addr, err)
 		}
 	}
 
@@ -52,12 +57,15 @@ func CheckVNC(ctx context.Context, host string, port int, attempts []Pair) (*Hit
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		ok, err := tryVNCAuth(ctx, addr, p.Password)
+		ok, throttled, err := tryVNCAuth(ctx, addr, p.Password)
 		if err != nil {
 			return nil, fmt.Errorf("creds: vnc %s: %w", addr, err)
 		}
 		if ok {
 			return &Hit{Service: "vnc", User: "", Password: p.Password}, nil
+		}
+		if err := guard.record(throttled); err != nil {
+			return nil, fmt.Errorf("creds: vnc %s: %w", addr, err)
 		}
 		if i < len(attempts)-1 {
 			if err := sleepBetweenAttempts(ctx); err != nil {
@@ -66,6 +74,24 @@ func CheckVNC(ctx context.Context, host string, port int, attempts []Pair) (*Hit
 		}
 	}
 	return nil, nil
+}
+
+// vncReadReason reads an RFB 3.8 failure reason (4-byte length + text),
+// capped; an unreadable reason is empty.
+func vncReadReason(conn net.Conn) string {
+	var n [4]byte
+	if _, err := mongoReadFull(conn, n[:]); err != nil {
+		return ""
+	}
+	size := binary.BigEndian.Uint32(n[:])
+	if size > 1024 {
+		return ""
+	}
+	buf := make([]byte, size)
+	if _, err := mongoReadFull(conn, buf); err != nil {
+		return ""
+	}
+	return string(buf)
 }
 
 func vncProbeAuth(ctx context.Context, addr string) (byte, error) {
@@ -94,6 +120,11 @@ func vncProbeAuth(ctx context.Context, addr string) (byte, error) {
 	}
 	count := int(countBuf[0])
 	if count == 0 {
+		// RealVNC & co. refuse with a reason ("Too many security failures")
+		// once their brute-force blacklist is on.
+		if looksLikeLockout(vncReadReason(conn)) {
+			return 0, ErrLockoutSuspected
+		}
 		return 0, fmt.Errorf("server offered zero security types (connection refused)")
 	}
 	types := make([]byte, count)
@@ -115,10 +146,12 @@ func vncProbeAuth(ctx context.Context, addr string) (byte, error) {
 	return types[0], nil // unsupported
 }
 
-func tryVNCAuth(ctx context.Context, addr, password string) (bool, error) {
+// tryVNCAuth sends one VNC Authentication. throttled is set when the server
+// refuses the handshake or the password with a lockout-like reason.
+func tryVNCAuth(ctx context.Context, addr, password string) (accepted, throttled bool, err error) {
 	conn, err := dialTCP(ctx, addr, vncDialTimeout)
 	if err != nil {
-		return false, fmt.Errorf("dialing: %w", err)
+		return false, false, fmt.Errorf("dialing: %w", err)
 	}
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(vncDialTimeout))
@@ -126,45 +159,51 @@ func tryVNCAuth(ctx context.Context, addr, password string) (bool, error) {
 	// Handshake: read version, send version.
 	var ver [12]byte
 	if _, err := mongoReadFull(conn, ver[:]); err != nil {
-		return false, err
+		return false, false, err
 	}
 	if _, err := conn.Write([]byte("RFB 003.008\n")); err != nil {
-		return false, err
+		return false, false, err
 	}
 
 	// Read security types.
 	var countBuf [1]byte
 	if _, err := mongoReadFull(conn, countBuf[:]); err != nil {
-		return false, err
+		return false, false, err
+	}
+	if countBuf[0] == 0 {
+		return false, looksLikeLockout(vncReadReason(conn)), nil
 	}
 	types := make([]byte, int(countBuf[0]))
 	if _, err := mongoReadFull(conn, types); err != nil {
-		return false, err
+		return false, false, err
 	}
 
 	// Select VNC Authentication (type 2).
 	if _, err := conn.Write([]byte{2}); err != nil {
-		return false, err
+		return false, false, err
 	}
 
 	// Read 16-byte challenge.
 	var challenge [16]byte
 	if _, err := mongoReadFull(conn, challenge[:]); err != nil {
-		return false, err
+		return false, false, err
 	}
 
 	// DES-encrypt challenge with the VNC key.
 	response := vncEncryptChallenge(challenge[:], password)
 	if _, err := conn.Write(response); err != nil {
-		return false, err
+		return false, false, err
 	}
 
 	// Read 4-byte security result: 0 = OK.
 	var result [4]byte
 	if _, err := mongoReadFull(conn, result[:]); err != nil {
-		return false, err
+		return false, false, err
 	}
-	return binary.BigEndian.Uint32(result[:]) == 0, nil
+	if binary.BigEndian.Uint32(result[:]) == 0 {
+		return true, false, nil
+	}
+	return false, looksLikeLockout(vncReadReason(conn)), nil
 }
 
 // vncEncryptChallenge encrypts the 16-byte challenge using VNC's DES

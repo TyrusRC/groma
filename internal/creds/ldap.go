@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strings"
 	"time"
 )
 
@@ -18,15 +19,19 @@ const ldapDialTimeout = 5 * time.Second
 // never tried and never counted as default credentials. A random,
 // non-empty bind is sent first as a negative control.
 func CheckLDAP(ctx context.Context, host string, port int, attempts []Pair) (*Hit, error) {
-	attempts = normalizePairs(attempts)
+	attempts = capPerAccount(normalizePairs(attempts), maxAttemptsPerAccount)
 	addr := net.JoinHostPort(host, fmt.Sprintf("%d", port))
+	var guard lockoutGuard
 	if len(attempts) > 0 {
-		accepted, err := tryLDAPBind(ctx, addr, "cn=groma-"+randomToken()+",dc=example,dc=com", randomToken())
+		accepted, throttled, err := tryLDAPBind(ctx, addr, "cn="+negativeControlUser()+",dc=example,dc=com", randomToken())
 		if err != nil {
 			return nil, fmt.Errorf("creds: ldap %s: %w", addr, err)
 		}
 		if accepted {
 			return nil, nil
+		}
+		if err := guard.record(throttled); err != nil {
+			return nil, fmt.Errorf("creds: ldap %s: %w", addr, err)
 		}
 	}
 	for i, p := range attempts {
@@ -36,12 +41,16 @@ func CheckLDAP(ctx context.Context, host string, port int, attempts []Pair) (*Hi
 		if p.Password == "" {
 			continue
 		}
-		ok, err := tryLDAPBind(ctx, addr, p.User, p.Password)
+		ok, throttled, err := tryLDAPBind(ctx, addr, p.User, p.Password)
 		if err != nil {
 			return nil, fmt.Errorf("creds: ldap %s: %w", addr, err)
 		}
 		if ok {
 			return &Hit{Service: "ldap", User: p.User, Password: p.Password}, nil
+		}
+		// Active Directory says "data 775" for a locked account: stop at once.
+		if throttled {
+			return nil, fmt.Errorf("creds: ldap %s: %w", addr, ErrLockoutSuspected)
 		}
 		if i < len(attempts)-1 {
 			if err := sleepBetweenAttempts(ctx); err != nil {
@@ -52,26 +61,33 @@ func CheckLDAP(ctx context.Context, host string, port int, attempts []Pair) (*Hi
 	return nil, nil
 }
 
-func tryLDAPBind(ctx context.Context, addr, dn, password string) (bool, error) {
+// tryLDAPBind sends one simple bind. throttled is set when a refused bind's
+// diagnostic reads like an account lockout: Active Directory's "data 775"
+// (account locked out) or a lockout/throttle message.
+func tryLDAPBind(ctx context.Context, addr, dn, password string) (accepted, throttled bool, err error) {
 	conn, err := dialTCP(ctx, addr, ldapDialTimeout)
 	if err != nil {
-		return false, fmt.Errorf("dialing: %w", err)
+		return false, false, fmt.Errorf("dialing: %w", err)
 	}
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(ldapDialTimeout))
 
 	pkt := ldapBuildBindRequest(1, dn, password)
 	if _, err := conn.Write(pkt); err != nil {
-		return false, fmt.Errorf("sending bind request: %w", err)
+		return false, false, fmt.Errorf("sending bind request: %w", err)
 	}
 
 	buf := make([]byte, 1024)
 	n, err := conn.Read(buf)
 	if err != nil {
-		return false, fmt.Errorf("reading bind response: %w", err)
+		return false, false, fmt.Errorf("reading bind response: %w", err)
 	}
-
-	return ldapParseBindResult(buf[:n]) == 0, nil
+	code := ldapParseBindResult(buf[:n])
+	if code == 0 {
+		return true, false, nil
+	}
+	raw := string(buf[:n])
+	return false, strings.Contains(raw, "data 775") || looksLikeLockout(raw), nil
 }
 
 // ldapBuildBindRequest builds an LDAPv3 SimpleBind request:

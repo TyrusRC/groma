@@ -24,7 +24,7 @@ func CheckMySQL(ctx context.Context, host string, port int, attempts []Pair) (*H
 	// Negative control: a server that accepts a random password proves nothing.
 	var guard lockoutGuard
 	if len(attempts) > 0 {
-		accepted, unsupported, throttled, err := tryMySQLLogin(ctx, addr, attempts[0].User, randomToken())
+		accepted, unsupported, throttled, err := tryMySQLLogin(ctx, addr, negativeControlUser(), randomToken())
 		if err != nil {
 			return nil, fmt.Errorf("creds: mysql %s: %w", addr, err)
 		}

@@ -50,7 +50,7 @@ func TestLatestForFallsBackToLegacyKey(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got, err := s.LatestFor(targets, false)
+	got, err := s.LatestFor(targets, "", false)
 	if err != nil || got == nil || got.ID != legacy.ID {
 		t.Fatalf("LatestFor = %v, %v; want legacy entry", got, err)
 	}
@@ -60,7 +60,7 @@ func TestLatestForFallsBackToLegacyKey(t *testing.T) {
 	if err := s.Save(fresh, 0); err != nil {
 		t.Fatal(err)
 	}
-	got, _ = s.LatestFor(targets, false)
+	got, _ = s.LatestFor(targets, "", false)
 	if got == nil || got.ID != fresh.ID {
 		t.Fatalf("LatestFor = %v, want the new-key entry", got)
 	}
@@ -176,5 +176,27 @@ func TestLockUnreadableOwnerUsesLegacyAge(t *testing.T) {
 	writeLock(t, s, "garbage", 2*time.Minute)
 	if !lockIsStale(lockPath(s)) {
 		t.Error("old ownerless lock must be stale")
+	}
+}
+
+func TestLatestForSkipsScansWithOtherOptions(t *testing.T) {
+	s := openTemp(t)
+	targets := []string{"10.0.0.0/24"}
+	same := NewEntry(report(targets, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)), "digest-a", false)
+	other := NewEntry(report(targets, time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)), "digest-b", false)
+	for _, e := range []*Entry{same, other} {
+		if err := s.Save(e, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.LatestFor(targets, "digest-a", false)
+	if err != nil || got == nil || got.ID != same.ID {
+		t.Fatalf("LatestFor(digest-a) = %v, %v; want the scan run with the same options", got, err)
+	}
+	if got, _ := s.LatestFor(targets, "digest-c", false); got != nil {
+		t.Fatalf("LatestFor(unknown digest) = %v, want nil", got.ID)
+	}
+	if got, _ := s.LatestFor(targets, "", false); got == nil || got.ID != other.ID {
+		t.Fatalf("LatestFor without a digest must return the newest scan")
 	}
 }

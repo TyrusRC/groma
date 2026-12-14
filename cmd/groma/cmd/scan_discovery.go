@@ -5,8 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/netip"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -81,11 +81,30 @@ type scanBudget struct {
 var newResilience = discovery.NewResilience
 
 func newScanBudget() scanBudget {
-	return scanBudget{
-		limiter:    scanRateLimiter(),
-		gate:       make(chan struct{}, max(1, scanConcurrencyLimit())),
-		resilience: newResilience(),
+	return newScanBudgetFrom(scanBudget{})
+}
+
+// newScanBudgetFrom builds the scan's budget around the pacing the
+// pre-discovery steps (--ping, the RTT sample) already used: the same
+// concurrency gate and, under a fixed --rate, the same limiter, so those
+// steps count against the scan-wide totals too. Zero fields are created.
+func newScanBudgetFrom(pre scanBudget) scanBudget {
+	b := scanBudget{limiter: pre.limiter, gate: pre.gate, resilience: newResilience()}
+	if b.limiter == nil || scanRate <= 0 {
+		b.limiter = scanRateLimiter()
 	}
+	if b.gate == nil {
+		b.gate = make(chan struct{}, max(1, scanConcurrencyLimit()))
+	}
+	return b
+}
+
+// preScanBudget is the pacing of the steps that run before the plan is
+// final (--ping and the RTT sample): the scan-wide gate (--concurrency) and
+// the fixed --rate limiter, if any. The adaptive controller, when the plan
+// picks one, is built from the final plan afterwards.
+func preScanBudget() scanBudget {
+	return scanBudget{limiter: discovery.NewRateLimiter(scanRate), gate: make(chan struct{}, max(1, scanConcurrencyLimit()))}
 }
 
 // scanConcurrencyLimit is the global in-flight connection budget:
@@ -130,6 +149,45 @@ type hostDiscovery struct {
 	// coverage collects the checks and probes on this host that could not
 	// complete; any entry makes the scan incomplete.
 	coverage hostCoverage
+	// pin is the address the host's name resolved to once, for the whole
+	// scan of it (zero for a host restored from a checkpoint). Every phase,
+	// analysis included, dials it; the name stays the report label.
+	pin discovery.Pin
+	// counts tallies the swept ports that are not open; once the sweep has
+	// been read, portResults keeps only the open ports (see compact).
+	counts portCounts
+	// silent records that nothing at all answered the sweep.
+	silent bool
+}
+
+// portCounts is what a host's sweep found besides its open ports. Only the
+// counts are kept: holding a PortResult for each of 65535 closed ports of
+// every host until the scan ends costs memory and checkpoint space for no
+// later use.
+type portCounts struct {
+	Closed    int `json:"closed"`
+	Filtered  int `json:"filtered"`
+	Unchecked int `json:"unchecked"`
+}
+
+// compact keeps only the open ports in hd.portResults and tallies the
+// rest. Call it once every reader of the full sweep has run.
+func (hd *hostDiscovery) compact() {
+	hd.silent = hd.silent || allSilent(hd.portResults)
+	open := make([]discovery.PortResult, 0, 8)
+	for _, r := range hd.portResults {
+		switch {
+		case r.Open:
+			open = append(open, r)
+		case !r.Checked:
+			hd.counts.Unchecked++
+		case r.Filtered:
+			hd.counts.Filtered++
+		default:
+			hd.counts.Closed++
+		}
+	}
+	hd.portResults = slices.Clip(open)
 }
 
 // scanTargets runs the whole pipeline over every host and returns all
@@ -148,24 +206,32 @@ type hostDiscovery struct {
 // or ports left unreached); the caller fails a CI gate closed on it rather
 // than reporting a truncated scan as clean.
 func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check) (core.Findings, bool) {
-	// One budget for the whole scan: --rate is a total for host discovery,
-	// port discovery AND the post-discovery probes, not a per-phase or
-	// per-host allowance.
-	budget := newScanBudget()
 	scanInventories = nil
 	scanCoverageGaps = nil
+	// Each target name is resolved once for the whole scan: liveness, the
+	// sweep, the probes and the analysis all reach the same address.
+	ctx = discovery.WithPinCache(ctx, discovery.NewPinCache())
+	// The steps before the final plan share the scan-wide gate and fixed
+	// --rate limiter; the budget below keeps both, so --rate and
+	// --concurrency are totals for host discovery, port discovery AND the
+	// post-discovery probes, not per-phase or per-host allowances.
+	pre := preScanBudget()
 
 	if scanPing {
-		// Rate only: FilterAlive bounds its own concurrency.
-		live := discovery.FilterAlive(discovery.WithPacing(ctx, budget.limiter, nil), hosts, 1*time.Second, hostPoolSize(len(hosts)))
-		if verbose || len(live) != len(hosts) {
-			fmt.Fprintf(os.Stderr, "groma: host discovery: %d/%d host(s) responded\n", len(live), len(hosts))
+		live := discovery.FilterAlive(discovery.WithPacing(ctx, pre.limiter, pre.gate), hosts, 1*time.Second, hostPoolSize(len(hosts)))
+		dead := pingDeadHosts(hosts, live)
+		reportPingDead(len(hosts), dead)
+		autopilotAdd(plan.StageCounts{Skipped: len(dead)})
+		if len(live) == 0 && len(hosts) > 0 {
+			// Nothing was scanned: an empty report would read as a clean
+			// network, so the scan is incomplete and says why per host.
+			for _, h := range dead {
+				scanCoverageGaps = append(scanCoverageGaps, reporting.CoverageGap{Host: h, Module: pingGapModule, Reason: "no answer to the --ping liveness probe (TCP " + joinPorts(discovery.AlivePorts(), len(discovery.AlivePorts())) + "); not scanned"})
+			}
+			sortCoverageGaps(scanCoverageGaps)
+			return nil, true
 		}
-		autopilotAdd(plan.StageCounts{Skipped: len(hosts) - len(live)})
 		hosts = live
-		if len(hosts) == 0 {
-			return nil, false
-		}
 	}
 
 	var (
@@ -200,13 +266,21 @@ func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check)
 		}
 	}
 	activeCreds.countUnmatched(hosts)
+	// The RTT sample (and with it the final plan) waits until the hosts
+	// --ping found dead and the hosts the checkpoint restores are out.
+	finalizeAutopilot(ctx, toScan, pre)
+	budget := newScanBudgetFrom(pre)
 	if len(toScan) > 0 {
 		discovered, incomplete = discoverPlanned(ctx, toScan, budget)
 	} else {
 		discovered = map[string]*hostDiscovery{}
 	}
 	for h, rec := range resumed {
-		discovered[h] = &hostDiscovery{observations: rec.Observations, portResults: rec.PortResults, inventory: rec.Inventory}
+		hd := &hostDiscovery{observations: rec.Observations, portResults: rec.PortResults, inventory: rec.Inventory}
+		if rec.PortCounts != nil {
+			hd.counts = *rec.PortCounts
+		}
+		discovered[h] = hd
 	}
 
 	// Phase 2: analysis, bounded across hosts. Results land in a slice
@@ -229,7 +303,8 @@ func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check)
 		go func(i int, host string, hd *hostDiscovery) {
 			defer wg.Done()
 			defer func() { <-pool }()
-			perHost[i] = analyzeHost(budget.paced(ctx), host, hd, checkList)
+			// Analysis dials the address discovery pinned, not a fresh lookup.
+			perHost[i] = analyzeHost(budget.paced(discovery.WithPin(ctx, hd.pin)), host, hd, checkList)
 			if g, dark := darkHostGap(host, budget.resilience); dark {
 				hd.coverage.add(g)
 			}
@@ -297,64 +372,34 @@ func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check)
 	return all.Dedup(), incomplete
 }
 
-// nativeDialTimeout shortens the default dial timeout to fit a measured RTT.
-// With no measurement (rtt <= 0) the default is kept: a host that did not
-// answer the probe may just be slow, so there is no evidence to cut it.
-func nativeDialTimeout(def, rtt time.Duration) time.Duration {
-	if rtt <= 0 {
-		return def
-	}
-	if t := time.Duration(connectTimeoutForRTT(rtt)) * time.Millisecond; t < def {
-		return t
-	}
-	return def
-}
-
-// connectTimeoutForRTT maps a measured RTT to a connect timeout in
-// milliseconds: 3x the RTT for handshake headroom, floored at 1s so a
-// fast host still tolerates a hiccup and capped at 4s so one slow host
-// cannot blow the time budget. A zero RTT (nothing answered the probe)
-// yields a conservative 1.5s.
-func connectTimeoutForRTT(rtt time.Duration) int {
-	if rtt <= 0 {
-		return 1500
-	}
-	ms := int(rtt/time.Millisecond) * 3
-	if ms < 1000 {
-		ms = 1000
-	}
-	if ms > 4000 {
-		ms = 4000
-	}
-	return ms
-}
-
 // sampleRTT returns the fastest TCP connect-or-refuse time to a common
 // port across a sample of the hosts, or 0 if none answer within the cap.
 // The fastest success approximates the base RTT; the connect timeout is
-// then scaled off it.
-func sampleRTT(ctx context.Context, hosts []string, limiter *discovery.RateLimiter) time.Duration {
+// then scaled off it. Its dials take the rate limiter and concurrency gate
+// carried by ctx (see discovery.WithPacing) and reach each host at the
+// address its pin cache resolved (see discovery.PinHost).
+func sampleRTT(ctx context.Context, hosts []string) time.Duration {
 	probePorts := []int{443, 80, 22, 8080, 3389, 25}
 	sample := hosts
-	if len(sample) > 4 {
-		sample = sample[:4]
+	if len(sample) > rttSampleHosts {
+		sample = sample[:rttSampleHosts]
 	}
-	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, rttSampleCap)
 	defer cancel()
 
 	best := make(chan time.Duration, 1)
 	var wg sync.WaitGroup
 	for _, h := range sample {
+		hctx, _, err := discovery.PinHost(ctx, h)
+		if err != nil {
+			continue
+		}
 		for _, p := range probePorts {
 			wg.Add(1)
 			go func(h string, p int) {
 				defer wg.Done()
-				if limiter.Wait(ctx) != nil {
-					return
-				}
 				start := time.Now()
-				var d net.Dialer
-				conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(h, strconv.Itoa(p)))
+				conn, err := discovery.DialTCP(hctx, net.JoinHostPort(h, strconv.Itoa(p)), rttSampleCap)
 				if err == nil {
 					conn.Close()
 				} else if !errors.Is(err, syscall.ECONNREFUSED) {
@@ -372,6 +417,57 @@ func sampleRTT(ctx context.Context, hosts []string, limiter *discovery.RateLimit
 		return d
 	}
 	return 0
+}
+
+// RTT sample bounds: hosts sampled, and the whole sample's time cap.
+const (
+	rttSampleHosts = 4
+	rttSampleCap   = 4 * time.Second
+)
+
+// pingGapModule is the coverage-gap module of a host --ping found dead
+// when no host answered at all.
+const pingGapModule = "host-discovery"
+
+// pingDeadHosts returns the hosts not in live, in order.
+func pingDeadHosts(hosts, live []string) []string {
+	up := make(map[string]bool, len(live))
+	for _, h := range live {
+		up[h] = true
+	}
+	var dead []string
+	for _, h := range hosts {
+		if !up[h] {
+			dead = append(dead, h)
+		}
+	}
+	return dead
+}
+
+// reportPingDead prints how many hosts --ping skipped (always, when any
+// were), listing them under -v; when every host is silent it is a warning.
+func reportPingDead(total int, dead []string) {
+	switch {
+	case len(dead) == 0:
+		if verbose {
+			fmt.Fprintf(os.Stderr, "groma: host discovery: %d/%d host(s) responded\n", total, total)
+		}
+		return
+	case len(dead) == total:
+		fmt.Fprintf(os.Stderr, "groma: WARNING: host discovery: none of %d host(s) answered the --ping liveness probe; nothing was scanned and the scan is incomplete (drop --ping to scan them anyway)\n", total)
+	default:
+		fmt.Fprintf(os.Stderr, "groma: host discovery: %d/%d host(s) responded; %d silent to the --ping probe were skipped (not scanned)\n", total-len(dead), total, len(dead))
+	}
+	if !verbose {
+		return
+	}
+	for i, h := range dead {
+		if i == maxSilentListed {
+			fmt.Fprintf(os.Stderr, "groma:   ... and %d more\n", len(dead)-maxSilentListed)
+			break
+		}
+		fmt.Fprintf(os.Stderr, "groma:   no ping answer: %s\n", h)
+	}
 }
 
 // discoverNative scans every host with the native TCP-connect scanner,
@@ -438,18 +534,18 @@ func newNativeDiscoverer(ctx context.Context, hosts []string, budget scanBudget)
 		base.Concurrency = scanConcurrency
 	}
 	// Size the dial timeout to the measured RTT (nmap's approach: fast host,
-	// short timeout; slow host, long one). A fixed timeout either drops a
-	// slow host's handshakes or, on a drop-heavy host, spends the whole
-	// budget waiting out filtered ports. It only ever shortens the default,
-	// and only on evidence: if nothing answers the probe, the default stands.
-	// The autopilot already sampled the RTT once for the plan; reuse it.
+	// short timeout; slow host, long one). On a WAN path it spans the
+	// kernel's SYN retransmits, so one lost SYN no longer loses an open port;
+	// if nothing answers the probe, the default stands. The autopilot
+	// already sampled the RTT once for the plan; reuse it.
 	rtt, ok := autopilotRTT()
 	if !ok {
-		rtt = sampleRTT(ctx, hosts, budget.limiter)
+		rtt = rttSampler(discovery.WithPacing(ctx, budget.limiter, budget.gate), hosts)
 	}
-	base.DialTimeout = nativeDialTimeout(base.DialTimeout, rtt)
+	base.RTT = rtt
+	base.DialTimeout = discovery.DialTimeoutForRTT(rtt)
 	if verbose {
-		fmt.Fprintf(os.Stderr, "groma: dial timeout %v, concurrency %d\n", base.DialTimeout, base.Concurrency)
+		fmt.Fprintf(os.Stderr, "groma: dial timeout %v (re-probe %v), concurrency %d\n", base.DialTimeout, discovery.ReprobeTimeout(base.DialTimeout), base.Concurrency)
 	}
 	return &nativeDiscoverer{ports: ports, base: base, budget: budget}, nil
 }
@@ -460,7 +556,9 @@ func (d *nativeDiscoverer) scanner() *discovery.Scanner {
 	return &discovery.Scanner{
 		DialTimeout: d.base.DialTimeout,
 		BannerWait:  d.base.BannerWait,
+		Concurrency: d.base.Concurrency,
 		Retries:     d.base.Retries,
+		RTT:         d.base.RTT,
 		Gate:        d.budget.gate,
 		Limiter:     d.budget.limiter,
 	}
@@ -470,7 +568,14 @@ func (d *nativeDiscoverer) scanner() *discovery.Scanner {
 // available, connect otherwise. A target the SYN scanner cannot handle (IPv6,
 // no A record) falls back to connect for that host only; a missing raw-socket
 // privilege switches the rest of the scan to connect, with one warning.
+//
+// The host is dialed at its pinned address (see discovery.PinHost); a name
+// that does not resolve is an error and no port is probed.
 func (d *nativeDiscoverer) sweep(ctx context.Context, host string, ports []int) ([]discovery.PortResult, error) {
+	ctx, _, err := discovery.PinHost(ctx, host)
+	if err != nil {
+		return nil, fmt.Errorf("cannot resolve host: %w", err)
+	}
 	sc := d.scanner()
 	if !wantSYN() || synDisabled.Load() {
 		return sc.Scan(ctx, host, ports)
@@ -492,22 +597,32 @@ func (d *nativeDiscoverer) sweep(ctx context.Context, host string, ports []int) 
 }
 
 // discoverHost runs the whole discovery pipeline on one host within timeout:
-// resolution check, port sweep, banner fingerprints, active service probes,
-// SMB, UDP and the OS guess. It returns nil when the host name does not
-// resolve (a target error, reported here).
+// resolution, port sweep, banner fingerprints, active service probes, SMB,
+// UDP and the OS guess. It returns nil when the host name does not resolve
+// (a target error, reported here).
+//
+// The name is resolved once and pinned (see discovery.Pin): the sweep, the
+// SYN scanner's confirmation dials, every probe and the later analysis reach
+// that address, and the name is kept only as the report label, TLS server
+// name and HTTP Host. When the per-host budget runs out before the probe
+// phases finish, the host gets a probe-budget coverage gap.
 func (d *nativeDiscoverer) discoverHost(ctx context.Context, host string, timeout time.Duration) *hostDiscovery {
 	scanCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	// Resolve once up front: a name that does not resolve is a
-	// target error, not a host with 65535 closed ports.
-	if err := checkResolvable(scanCtx, host); err != nil {
+	// A name that does not resolve is a target error, not a host with 65535
+	// closed ports.
+	scanCtx, pin, err := discovery.PinHost(scanCtx, host)
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "groma: %s: cannot resolve host: %v\n", host, err)
 		return nil
 	}
+	if verbose && pin.Addr().String() != host {
+		fmt.Fprintf(os.Stderr, "groma: %s: scanning %s\n", host, pin.Addr())
+	}
 
 	results, err := d.sweep(scanCtx, host, d.ports)
-	hd := &hostDiscovery{portResults: results}
+	hd := &hostDiscovery{portResults: results, pin: pin}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "groma: %s: %v\n", host, err)
 		hd.incomplete = true
@@ -515,16 +630,17 @@ func (d *nativeDiscoverer) discoverHost(ctx context.Context, host string, timeou
 	if warnIfNoResponse(host, results) {
 		hd.incomplete = true
 	}
-	for _, r := range results {
-		if !r.Open {
-			continue
-		}
+	reportSweepReliability(host, results, &hd.coverage)
+	sawTimeouts := sweepSawTimeouts(results)
+	// Nothing past this point needs the closed and filtered ports.
+	hd.compact()
+	for _, r := range hd.portResults {
 		hd.findings = append(hd.findings, r.ToFinding(host))
 		svc := credServiceKey(bannerServiceInfo(r), r.Port)
 		hd.svcCandidates = append(hd.svcCandidates, svcCandidate{Port: r.Port, Protocol: "tcp", Service: svc})
 	}
-	hd.observations = checks.ObservationsFromBanners(host, results)
-	if sweepSawTimeouts(results) {
+	hd.observations = checks.ObservationsFromBanners(host, hd.portResults)
+	if sawTimeouts {
 		// A burst that drew timeouts may have tripped a connection-rate
 		// limit; give it a moment to drain before phase 2 reconnects.
 		_ = sleepCtx(scanCtx, postSweepSettle)
@@ -533,16 +649,137 @@ func (d *nativeDiscoverer) discoverHost(ctx context.Context, host string, timeou
 	if scanSafe {
 		probeCtx = discovery.WithoutClientFirstProbes(probeCtx)
 	}
-	svcMap := enrichWithProbes(probeCtx, host, hd)
+	pb := probeBudget{ctx: scanCtx}
+	var svcMap map[int]*discovery.ServiceInfo
+	pb.run("service probes", true, func() { svcMap = enrichWithProbes(probeCtx, host, hd) })
 	annotateOpenPorts(host, hd, svcMap)
-	if !scanSafe {
-		addSMBFindings(probeCtx, host, hd)
-	}
-	if scanUDP {
-		addUDPServices(probeCtx, host, hd)
+	pb.run("SMB negotiate", !scanSafe && hasOpenPort(hd, discovery.SMBPort), func() { addSMBFindings(probeCtx, host, hd) })
+	pb.run("UDP probes", scanUDP, func() { addUDPServices(probeCtx, host, hd) })
+	if g, ok := pb.gap(host, hd, svcMap, timeout); ok {
+		hd.coverage.add(g)
+		hd.incomplete = true
 	}
 	attachOSGuess(host, hd)
 	return hd
+}
+
+// probeBudgetModule is the coverage-gap module of a host whose per-host
+// time budget ran out before its probe phases finished.
+const probeBudgetModule = "probe-budget"
+
+// probeBudget runs a host's probe phases under its time budget and records
+// which ones the budget cut short or skipped.
+type probeBudget struct {
+	ctx      context.Context
+	cutShort string   // the phase running when the budget ran out
+	skipped  []string // phases never started
+}
+
+// run runs fn as phase name when enabled and the budget is not spent.
+func (b *probeBudget) run(name string, enabled bool, fn func()) {
+	if !enabled {
+		return
+	}
+	if b.ctx.Err() != nil {
+		b.skipped = append(b.skipped, name)
+		return
+	}
+	fn()
+	if b.ctx.Err() != nil && b.cutShort == "" {
+		b.cutShort = name
+	}
+}
+
+// gap returns the probe-budget coverage gap when the budget ran out: how
+// many open TCP ports no probe identified and which phases did not run.
+func (b *probeBudget) gap(host string, hd *hostDiscovery, svcMap map[int]*discovery.ServiceInfo, budget time.Duration) (reporting.CoverageGap, bool) {
+	if b.ctx.Err() == nil {
+		return reporting.CoverageGap{}, false
+	}
+	identified := make(map[int]bool, len(hd.observations))
+	for _, o := range hd.observations {
+		identified[o.Port] = true
+	}
+	unprobed := 0
+	for _, r := range hd.portResults {
+		if r.Open && !identified[r.Port] && svcMap[r.Port] == nil {
+			unprobed++
+		}
+	}
+	reason := fmt.Sprintf("per-host time budget (%s) ran out", budget)
+	if b.cutShort != "" {
+		reason += " during " + b.cutShort
+	}
+	reason += fmt.Sprintf(": %d open port(s) without a service identification", unprobed)
+	if len(b.skipped) > 0 {
+		reason += "; skipped: " + strings.Join(b.skipped, ", ")
+	}
+	if appProbeEnabled() && (b.cutShort == "service probes" || slices.Contains(b.skipped, "service probes")) {
+		reason += "; application version probes may not have run"
+	}
+	return reporting.CoverageGap{Host: host, Protocol: "tcp", Module: probeBudgetModule, Reason: reason}, true
+}
+
+// hasOpenPort reports whether port is among hd's open TCP ports.
+func hasOpenPort(hd *hostDiscovery, port int) bool {
+	for _, r := range hd.portResults {
+		if r.Open && r.Port == port {
+			return true
+		}
+	}
+	return false
+}
+
+// sweepGapModule is the coverage-gap module of a port sweep that left
+// ports undetermined.
+const sweepGapModule = "port-sweep"
+
+// reportSweepReliability logs what the sweep's re-probes found (-v) and
+// records a coverage gap when ports stayed silent on a host that otherwise
+// answers: those may be open services whose every probe was dropped, so the
+// report cannot vouch for them. A host that drops most probes by policy is
+// not a gap (its silent ports are filtered, as nmap reports them).
+func reportSweepReliability(host string, results []discovery.PortResult, cov *hostCoverage) {
+	s := discovery.SummarizeSweep(results)
+	if verbose && s.Recovered > 0 {
+		fmt.Fprintf(os.Stderr, "groma: %s: sweep: re-probe found %d additional port(s) (%s)\n", host, s.Recovered, joinPorts(s.RecoveredPorts, s.Recovered))
+	}
+	if verbose && s.NotReprobed > 0 && s.TimedOut > discovery.DefaultReprobeCap {
+		fmt.Fprintf(os.Stderr, "groma: %s: sweep: %d port(s) timed out; only the %d highest-priority (well-known first) were re-probed\n", host, s.TimedOut, discovery.DefaultReprobeCap)
+	}
+	if s.Undetermined == 0 {
+		return
+	}
+	if s.DropsByDefault() {
+		if verbose {
+			fmt.Fprintf(os.Stderr, "groma: %s: sweep: %d of %d port(s) filtered (the host drops most probes; reported as filtered, not as a coverage gap)\n", host, s.Undetermined, s.Checked)
+		}
+		return
+	}
+	cov.add(reporting.CoverageGap{Host: host, Protocol: "tcp", Module: sweepGapModule, Reason: sweepGapReason(s)})
+}
+
+// sweepGapReason renders a sweep's undetermined ports for its coverage gap.
+func sweepGapReason(s discovery.SweepSummary) string {
+	reason := fmt.Sprintf("%d port(s) timed out and %d were re-probed; %d still undetermined (%s)",
+		s.TimedOut, s.Reprobed, s.Undetermined, joinPorts(s.UndeterminedPorts, s.Undetermined))
+	if s.NotReprobed > 0 {
+		reason += fmt.Sprintf("; %d probed only once (re-probe cap of %d or time budget)", s.NotReprobed, discovery.DefaultReprobeCap)
+	}
+	return reason
+}
+
+// joinPorts lists ports, noting how many more of total were left out.
+func joinPorts(ports []int, total int) string {
+	parts := make([]string, len(ports))
+	for i, p := range ports {
+		parts[i] = strconv.Itoa(p)
+	}
+	out := strings.Join(parts, ", ")
+	if more := total - len(ports); more > 0 {
+		out += fmt.Sprintf(" and %d more", more)
+	}
+	return out
 }
 
 // postSweepSettle is the pause between a host's port sweep and its phase-2
@@ -597,16 +834,6 @@ var synDisabled atomic.Bool
 func wantSYN() bool {
 	st := strings.ToLower(scanScanType)
 	return st == "syn" || st == "s"
-}
-
-// checkResolvable returns an error if host is a name that does not resolve.
-// IP literals always pass.
-func checkResolvable(ctx context.Context, host string) error {
-	if _, err := netip.ParseAddr(host); err == nil {
-		return nil
-	}
-	_, err := net.DefaultResolver.LookupHost(ctx, host)
-	return err
 }
 
 // warnIfNoResponse prints a warning and returns true when every probed port

@@ -5,8 +5,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/TyrusRC/groma/internal/discovery"
 )
 
 // planTestEnv isolates a `groma plan` run: temp data dir, no raw sockets,
@@ -20,7 +18,7 @@ func planTestEnv(t *testing.T) {
 	oldRaw, oldRTT := rawSocketsAvailable, rttSampler
 	t.Cleanup(func() { rawSocketsAvailable, rttSampler = oldRaw, oldRTT })
 	rawSocketsAvailable = func() bool { return false }
-	rttSampler = func(context.Context, []string, *discovery.RateLimiter) time.Duration {
+	rttSampler = func(context.Context, []string) time.Duration {
 		t.Error("groma plan must not sample the RTT (no traffic to targets)")
 		return 0
 	}

@@ -159,3 +159,24 @@ func TestScanSYNConcurrentHostsShareOneEngine(t *testing.T) {
 		t.Errorf("engine must close with its last user: refs %d", synEngineRefs)
 	}
 }
+
+func TestSYNSettleFollowsRTT(t *testing.T) {
+	cases := []struct {
+		rtt   time.Duration
+		retry bool
+		want  time.Duration
+	}{
+		{0, false, 1500 * time.Millisecond},
+		{0, true, 3 * time.Second},
+		{20 * time.Millisecond, false, 1500 * time.Millisecond},
+		{500 * time.Millisecond, false, 2250 * time.Millisecond},
+		{500 * time.Millisecond, true, 4500 * time.Millisecond},
+		{3 * time.Second, false, 6 * time.Second},
+		{3 * time.Second, true, 8 * time.Second},
+	}
+	for _, c := range cases {
+		if got := synSettleFor(c.rtt, c.retry); got != c.want {
+			t.Errorf("synSettleFor(%v, retry=%v) = %v, want %v", c.rtt, c.retry, got, c.want)
+		}
+	}
+}

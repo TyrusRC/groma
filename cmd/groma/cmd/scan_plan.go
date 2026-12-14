@@ -29,7 +29,11 @@ import (
 
 // autopilot is the plan of the running scan plus what the scan did with it.
 type autopilot struct {
-	plan       plan.Plan
+	plan plan.Plan
+	// in is what the plan was computed from; finalizeAutopilot recomputes
+	// it with the measured RTT.
+	in         plan.Inputs
+	finalized  bool
 	rtt        time.Duration
 	rttSampled bool
 
@@ -66,16 +70,40 @@ func ciEnvironment(getenv func(string) string) bool {
 }
 
 // prepareAutopilot computes the scan plan for hosts, applies it (the auto
-// scan type), makes it the active plan and prints the plan line to stderr
-// (with the reasons under -v). Call it once per scan, after target
-// expansion and before scanning. It samples the RTT once, which the
-// discovery phase then reuses.
+// scan type) and makes it the active plan. Call it once per scan, after
+// target expansion and before scanning. It sends nothing: the RTT sample
+// the plan's pacing and budgets need waits for finalizeAutopilot, which
+// scanTargets calls once the hosts --ping found dead and those a checkpoint
+// restores are out, and which prints the plan line. The scan type does not
+// depend on the RTT, so the checkpoint signature is final here.
 func prepareAutopilot(ctx context.Context, cmd *cobra.Command, hosts []string) plan.Plan {
-	rtt := rttSampler(ctx, hosts, discovery.NewRateLimiter(scanRate))
-	in := planInputs(cmd, hosts, rawSocketsAvailable(), rtt, interactiveTerminal(), ciEnvironment(os.Getenv))
+	in := planInputs(cmd, hosts, rawSocketsAvailable(), 0, interactiveTerminal(), ciEnvironment(os.Getenv))
 	p := plan.Compute(in)
 	applyPlan(p)
-	activeAutopilot = &autopilot{plan: p, rtt: rtt, rttSampled: true}
+	activeAutopilot = &autopilot{plan: p, in: in}
+	return p
+}
+
+// finalizeAutopilot samples the RTT over hosts (the hosts left to scan)
+// under the pre-scan pacing, recomputes the active plan with it and prints
+// the plan line (with the reasons under -v). A no-op when the scan is not
+// planned or the plan is already final.
+func finalizeAutopilot(ctx context.Context, hosts []string, pre scanBudget) {
+	ap := activeAutopilot
+	if ap == nil || ap.finalized {
+		return
+	}
+	var rtt time.Duration
+	if len(hosts) > 0 {
+		rtt = rttSampler(discovery.WithPacing(ctx, pre.limiter, pre.gate), hosts)
+	}
+	in := ap.in
+	in.RTT = rtt
+	p := plan.Compute(in)
+	applyPlan(p)
+	ap.mu.Lock()
+	ap.plan, ap.in, ap.rtt, ap.rttSampled, ap.finalized = p, in, rtt, len(hosts) > 0, true
+	ap.mu.Unlock()
 
 	fmt.Fprintf(os.Stderr, "groma: %s\n", p.Explain())
 	if verbose {
@@ -83,7 +111,6 @@ func prepareAutopilot(ctx context.Context, cmd *cobra.Command, hosts []string) p
 			fmt.Fprintf(os.Stderr, "groma: plan: %s\n", n)
 		}
 	}
-	return p
 }
 
 // planInputs gathers the plan's inputs. A flag counts as an operator
@@ -282,6 +309,10 @@ func discoverPlanned(ctx context.Context, hosts []string, budget scanBudget) (ma
 	// among them), which --safe rules out.
 	if !scanSafe {
 		eng.udp = func(ctx context.Context, host string) int {
+			ctx, _, err := discovery.PinHost(ctx, host)
+			if err != nil {
+				return 0
+			}
 			return len(discovery.ProbeUDP(budget.paced(ctx), host, 2*time.Second, nil))
 		}
 	}
@@ -301,7 +332,7 @@ func directCounts(hosts []string, out map[string]*hostDiscovery) plan.StageCount
 			continue
 		}
 		c.DeepScanned++
-		if allSilent(hd.portResults) {
+		if hd.silent {
 			c.StillSilent++
 		}
 		if hd.incomplete {
@@ -436,6 +467,7 @@ func runStaged(ctx context.Context, hosts []string, p plan.Plan, stealthPorts []
 			// unreachable or fully firewalled. Not full-range scanned, so it
 			// is flagged like any host that never answered.
 			hd = &hostDiscovery{portResults: silentResults, incomplete: true, stillSilent: true}
+			hd.compact()
 		}
 
 		mu.Lock()

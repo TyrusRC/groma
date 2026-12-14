@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -302,6 +303,17 @@ func TestLegacyFlagsKeepHistoricalBehaviour(t *testing.T) {
 	if _, err := resolveCredentials(scanCmd, hosts, nil, pwEnv, io.Discard); err == nil {
 		t.Error("password + insecure host key must be refused")
 	}
+	// ...and so is a password alongside a key: the password would still be
+	// offered to whoever answers.
+	pwKeyEnv := envMap(map[string]string{"GROMA_SSH_USER": "admin", "GROMA_SSH_PASSWORD": testSecret, "GROMA_SSH_KEY": "/k"})
+	if _, err := resolveCredentials(scanCmd, hosts, nil, pwKeyEnv, io.Discard); err == nil {
+		t.Error("password + key + insecure host key must be refused (legacy)")
+	}
+	scanSSHAudit, scanCredScope = false, ""
+	if _, err := resolveCredentials(scanCmd, []string{"10.0.0.5"}, nil, pwKeyEnv, io.Discard); err == nil {
+		t.Error("password + key + insecure host key must be refused (environment)")
+	}
+	scanSSHAudit = true
 
 	// Legacy WinRM keeps the either-port rule.
 	scanSSHInsecureHostKey, scanSSHAudit, scanWinRM = false, false, true
@@ -337,5 +349,50 @@ func TestCredentialFingerprintIsInTheResumeSignature(t *testing.T) {
 	}
 	if scanSignature() == withAuth {
 		t.Error("an auth file edit must change the signature")
+	}
+}
+
+// A credentialed audit or compliance pass that fails is a coverage gap (the
+// gate fails closed on it), never just a warning.
+func TestCredentialedAuditFailuresAreCoverageGaps(t *testing.T) {
+	resetScanState(t)
+	stubAudits(t)
+	t.Setenv("GROMA_TEST_SSH_PASS", testSecret)
+	t.Setenv("GROMA_TEST_WIN_PASS", testSecret)
+	scanAuthPath = writeAuthFile(t, authDoc)
+	plan, err := resolveCredentials(scanCmd, []string{"10.0.0.5", "10.0.1.9"}, &compliance.Policy{}, os.Getenv, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeCreds = plan
+	fail := errors.New("authentication failed")
+	auditSSH = func(context.Context, string, audit.Credentials, audit.Options) ([]checks.Observation, error) {
+		return nil, fail
+	}
+	auditWinRM = func(context.Context, string, audit.WinCredentials, audit.WinOptions) ([]checks.Observation, error) {
+		return nil, fail
+	}
+	runCompliance = func(context.Context, string, *compliance.Policy, audit.Credentials, audit.Options) (core.Findings, error) {
+		return nil, fail
+	}
+	var cov hostCoverage
+	ctx := withCoverage(context.Background(), &cov)
+	runCredentialedAudits(ctx, "10.0.0.5", openPorts(22), activeCreds.forHost("10.0.0.5"), nil)
+	runCredentialedAudits(ctx, "10.0.1.9", openPorts(5986), activeCreds.forHost("10.0.1.9"), nil)
+	var modules []string
+	for _, g := range cov.list() {
+		modules = append(modules, g.Module)
+	}
+	if got := strings.Join(modules, ","); got != "ssh-audit,compliance,winrm-audit" {
+		t.Errorf("coverage gaps: %q, want ssh-audit,compliance,winrm-audit", got)
+	}
+}
+
+func TestComplianceGapCountsUnscoredChecks(t *testing.T) {
+	if complianceGap(0, 0) != nil {
+		t.Error("every check scored: no gap")
+	}
+	if g := complianceGap(2, 1); g == nil || !strings.Contains(g.Error(), "2 check(s) errored and 1 unsupported") {
+		t.Errorf("gap = %v", g)
 	}
 }

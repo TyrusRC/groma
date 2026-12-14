@@ -161,8 +161,8 @@ func resolveCredentials(cmd *cobra.Command, hosts []string, policy *compliance.P
 	var ssh *authprofile.SSH
 	if sshUser != "" {
 		ssh = envSSH(changed, getenv)
-		if ssh.InsecureHostKey && getenv("GROMA_SSH_PASSWORD") != "" && ssh.KeyFile == "" {
-			return nil, fmt.Errorf("refusing SSH password authentication with --ssh-insecure-host-key: a man-in-the-middle would capture the password; use key authentication (GROMA_SSH_KEY) or verify host keys")
+		if ssh.InsecureHostKey && getenv("GROMA_SSH_PASSWORD") != "" {
+			return nil, fmt.Errorf("refusing SSH password authentication with --ssh-insecure-host-key: a man-in-the-middle would capture the password; unset GROMA_SSH_PASSWORD and use key authentication (GROMA_SSH_KEY) or verify host keys")
 		}
 	}
 	if policy != nil && ssh == nil {
@@ -266,8 +266,8 @@ func envWinRM(getenv func(string) string) *authprofile.WinRM {
 func validateCredentialPolicy(hostCount int, hasScope bool, getenv func(string) string, notes io.Writer) error {
 	sshUsed := scanSSHAudit || scanCompliancePath != ""
 	if sshUsed && scanSSHInsecureHostKey {
-		if getenv("GROMA_SSH_PASSWORD") != "" && getenv("GROMA_SSH_KEY") == "" {
-			return fmt.Errorf("refusing SSH password authentication with --ssh-insecure-host-key: a man-in-the-middle would capture the password; use key authentication (GROMA_SSH_KEY) or verify host keys")
+		if getenv("GROMA_SSH_PASSWORD") != "" {
+			return fmt.Errorf("refusing SSH password authentication with --ssh-insecure-host-key: a man-in-the-middle would capture the password; unset GROMA_SSH_PASSWORD and use key authentication (GROMA_SSH_KEY) or verify host keys")
 		}
 		fmt.Fprintln(notes, "groma: WARNING: SSH host key verification is disabled (--ssh-insecure-host-key); the session is open to man-in-the-middle")
 	}
@@ -328,6 +328,7 @@ func runCredentialedAudits(ctx context.Context, host string, hd *hostDiscovery, 
 				if err != nil {
 					c.count(func(s *credentialStats) { s.sshFailed++ })
 					fmt.Fprintf(os.Stderr, "groma: %s: credentialed audit skipped: %v\n", host, err)
+					recordFailure(ctx, host, port, "tcp", "ssh", "ssh-audit", err)
 				} else {
 					c.count(func(s *credentialStats) { s.sshAudited++ })
 					hd.inventory = append(hd.inventory, obs...)
@@ -339,6 +340,7 @@ func runCredentialedAudits(ctx context.Context, host string, hd *hostDiscovery, 
 				if err != nil {
 					c.count(func(s *credentialStats) { s.complianceFailed++ })
 					fmt.Fprintf(os.Stderr, "groma: %s: compliance check skipped: %v\n", host, err)
+					recordFailure(ctx, host, port, "tcp", "ssh", "compliance", err)
 				} else {
 					c.count(func(s *credentialStats) { s.complianceRun++ })
 					out = append(out, fs...)
@@ -357,6 +359,7 @@ func runCredentialedAudits(ctx context.Context, host string, hd *hostDiscovery, 
 			if err != nil {
 				c.count(func(s *credentialStats) { s.winrmFailed++ })
 				fmt.Fprintf(os.Stderr, "groma: %s: WinRM audit skipped: %v\n", host, err)
+				recordFailure(ctx, host, prof.WinRM.Port, "tcp", "winrm", "winrm-audit", err)
 			} else {
 				c.count(func(s *credentialStats) { s.winrmAudited++ })
 				hd.inventory = append(hd.inventory, obs...)
@@ -489,5 +492,20 @@ func runCompliancePolicy(ctx context.Context, host string, policy *compliance.Po
 			fmt.Fprintf(os.Stderr, "groma: %s: compliance check %q errored: %v\n", host, r.Item.Description, r.Err)
 		}
 	}
+	if gap := complianceGap(len(errored), len(unsupported)); gap != nil {
+		// An unscored check is unverified, not passed: one line always, the
+		// per-check detail under -v, and a coverage gap so the gate fails closed.
+		fmt.Fprintf(os.Stderr, "groma: %s: %v (-v lists them)\n", host, gap)
+		recordFailure(ctx, host, opts.Port, "tcp", "ssh", "compliance", gap)
+	}
 	return findings, nil
+}
+
+// complianceGap describes the compliance checks that could not be scored,
+// or nil when every check produced a result.
+func complianceGap(errored, unsupported int) error {
+	if errored == 0 && unsupported == 0 {
+		return nil
+	}
+	return fmt.Errorf("compliance: %d check(s) errored and %d unsupported, not scored", errored, unsupported)
 }

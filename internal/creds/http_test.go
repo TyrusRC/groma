@@ -285,7 +285,9 @@ func TestHTTPFormCredentialsAreEncoded(t *testing.T) {
 func TestHTTPThrottleStopsAttempts(t *testing.T) {
 	var logins int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		logins++
+		if r.URL.Path != "/" { // "/" is the http-vs-https scheme probe, not a login attempt
+			logins++
+		}
 		w.WriteHeader(http.StatusTooManyRequests)
 	}))
 	defer srv.Close()

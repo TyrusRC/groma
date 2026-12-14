@@ -259,3 +259,18 @@ func TestDedupMergesCVSSFields(t *testing.T) {
 		t.Error("merged alternatives must not alias the duplicate's slice")
 	}
 }
+
+func TestSortByPriorityPutsObservedWeaknessBeforeVersionCVEs(t *testing.T) {
+	findings := Findings{
+		{Type: "CVE-2025-49844", Severity: SeverityCritical, EPSS: 0.4},
+		{Type: "redis-no-auth", Severity: SeverityCritical},
+		{Type: "CVE-2022-0543", Severity: SeverityCritical, KEV: true},
+	}
+	findings.SortByPriority()
+	want := []string{"CVE-2022-0543", "redis-no-auth", "CVE-2025-49844"}
+	for i, w := range want {
+		if findings[i].Type != w {
+			t.Fatalf("position %d = %s, want order %v (KEV still first)", i, findings[i].Type, want)
+		}
+	}
+}

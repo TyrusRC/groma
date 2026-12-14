@@ -150,3 +150,19 @@ func TestFingerprintRawMySQL555LogKeepsVersion(t *testing.T) {
 		t.Errorf("got %+v", si)
 	}
 }
+
+// TestClientFirstReplyIsNotABanner: Redis never greets, so the first line of
+// its INFO reply (a RESP length prefix such as "$475") must not be recorded
+// as the port's banner; the identification carries the product and version.
+func TestClientFirstReplyIsNotABanner(t *testing.T) {
+	info := "# Server\r\nredis_version:5.0.7\r\nos:Linux\r\n"
+	addr, _ := serve(t, []byte("$475\r\n"+info))
+	r := &PortResult{Port: 6379, Open: true, Checked: true}
+	si := probeByPort(context.Background(), addr, r)
+	if si == nil || si.Version != "5.0.7" || !si.NoAuth {
+		t.Fatalf("redis not identified: %+v", si)
+	}
+	if r.Banner != "" {
+		t.Errorf("a client-first reply became the banner: %q", r.Banner)
+	}
+}

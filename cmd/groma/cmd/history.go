@@ -247,6 +247,7 @@ func runHistoryDiff(cmd *cobra.Command, args []string) error {
 		if base.Incomplete && !historyAllowIncomplete {
 			fmt.Fprintf(cmd.ErrOrStderr(), "groma: WARNING: baseline %s is an incomplete scan; unscanned findings will read as resolved\n", base.ID)
 		}
+		warnIncomparable(cmd.ErrOrStderr(), base, next)
 	} else {
 		if base, next, err = latestPair(store, historyAllowIncomplete); err != nil {
 			return err
@@ -274,6 +275,18 @@ func runHistoryDiff(cmd *cobra.Command, args []string) error {
 		return &gateError{Threshold: threshold, Count: count}
 	}
 	return nil
+}
+
+// warnIncomparable flags two explicitly chosen scans that did not cover the
+// same targets or ran with different options: their diff mixes real change
+// with differences in what was scanned.
+func warnIncomparable(w io.Writer, base, next *history.Entry) {
+	if history.TargetKey(base.Targets) != history.TargetKey(next.Targets) {
+		fmt.Fprintf(w, "groma: WARNING: %s and %s scanned different targets; findings outside the overlap will read as new or resolved\n", base.ID, next.ID)
+	}
+	if base.OptionsDigest != next.OptionsDigest {
+		fmt.Fprintf(w, "groma: WARNING: %s and %s ran with different scan options; differences may reflect the options, not the targets\n", base.ID, next.ID)
+	}
 }
 
 // latestPair returns the newest scan and its baseline within one target set.
@@ -404,7 +417,7 @@ func recordAndNotify(ctx context.Context, rep *reporting.Report, incomplete bool
 	if store != nil {
 		entry = history.NewEntry(rep, hashBytes([]byte(scanSignature())), incomplete)
 		var err error
-		if baseline, err = store.LatestFor(entry.Targets, scanAllowIncompleteBaseline); err != nil {
+		if baseline, err = store.LatestFor(entry.Targets, entry.OptionsDigest, scanAllowIncompleteBaseline); err != nil {
 			warn("reading scan history: %v", err)
 		}
 		if err := store.Save(entry, scanHistoryKeep); err != nil {

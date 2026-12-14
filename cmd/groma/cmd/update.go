@@ -26,11 +26,23 @@ import (
 	"github.com/TyrusRC/groma/internal/updater"
 )
 
+// defaultUpdatePubKey is the release ed25519 public key (hex or base64),
+// embedded at build time by the release pipeline:
+//
+//	-ldflags "-X github.com/TyrusRC/groma/cmd/groma/cmd.defaultUpdatePubKey=<hex>"
+//
+// It verifies both release binaries and check bundles. Empty in source:
+// a build without it refuses unsigned bundles unless a key is supplied
+// (--pubkey, GROMA_CHECKS_PUBKEY / GROMA_UPDATE_PUBKEY).
+var defaultUpdatePubKey = ""
+
 var (
-	updateChecksURL      string
-	updateChecksSHA256   string
-	updateChecksPubKey   string
-	updateChecksRollback bool
+	updateChecksURL           string
+	updateChecksSHA256        string
+	updateChecksPubKey        string
+	updateChecksRollback      bool
+	updateChecksAllowUnsigned bool
+	updateChecksForce         bool
 
 	// updateChecksClient is overridden in tests; nil uses the updater's default.
 	updateChecksClient *http.Client
@@ -40,11 +52,14 @@ var updateChecksCmd = &cobra.Command{
 	Use:   "update-checks",
 	Short: "Download, verify and install the latest check bundle (see also: groma update)",
 	Long: `update-checks downloads a check bundle (.tar.gz or .zip) over HTTPS,
-verifies its SHA-256 (--sha256, or the sibling <url>.sha256 file) and, if a
-public key is configured, its ed25519 signature (<url>.sig), validates every
+verifies its SHA-256 (--sha256, or the sibling <url>.sha256 file) and its
+ed25519 signature (<url>.sig) against the release key (embedded in release
+builds, or --pubkey / GROMA_CHECKS_PUBKEY), validates every
 YAML check with the strict loader, and installs it atomically into
 $XDG_DATA_HOME/groma/checks (default ~/.local/share/groma/checks). The
-previous set is kept; --rollback restores it.
+previous set is kept; --rollback restores it. Without any signing key the
+update is refused (fail-closed). A bundle older than the installed one is
+refused unless --force.
 
 The scan loads the bundled checks, then this directory (same ID overrides),
 then --checks. ` + "`groma update`" + ` does the same and also refreshes the
@@ -63,6 +78,9 @@ func init() {
 	f.StringVar(&updateChecksSHA256, "sha256", "", "expected SHA-256 of the bundle (default: read <url>.sha256)")
 	f.StringVar(&updateChecksPubKey, "pubkey", "", "ed25519 public key (hex/base64); requires a valid <url>.sig")
 	f.BoolVar(&updateChecksRollback, "rollback", false, "restore the previously installed check set")
+	f.BoolVar(&updateChecksForce, "force", false, "allow installing a bundle older than the installed one")
+	f.BoolVar(&updateChecksAllowUnsigned, "allow-unsigned", false, "install or roll back to a check bundle without signature verification (unsafe)")
+	_ = f.MarkHidden("allow-unsigned")
 	rootCmd.AddCommand(updateChecksCmd)
 }
 
@@ -72,23 +90,28 @@ func runUpdateChecks(cmd *cobra.Command, _ []string) error {
 		return err
 	}
 	out := cmd.OutOrStdout()
-	if updateChecksRollback {
-		return rollbackChecks(out, dataDir)
-	}
-
 	pub, err := checksPublicKey(updateChecksPubKey)
 	if err != nil {
 		return err
+	}
+	if updateChecksRollback {
+		if updateChecksURL != "" || updateChecksSHA256 != "" || updateChecksForce {
+			return fmt.Errorf("--rollback restores the previous check set and takes no --url, --sha256 or --force")
+		}
+		return rollbackChecks(out, dataDir, pub, updateChecksAllowUnsigned)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	res, err := updater.Update(ctx, updater.Options{
-		URL:       updater.ResolveURL(updateChecksURL),
-		SHA256:    updateChecksSHA256,
-		PublicKey: pub,
-		DataDir:   dataDir,
-		Client:    updateChecksClient,
+		URL:            updater.ResolveURL(updateChecksURL),
+		SHA256:         updateChecksSHA256,
+		PublicKey:      pub,
+		AllowUnsigned:  updateChecksAllowUnsigned,
+		IsOlder:        bundleIsOlder,
+		AllowDowngrade: updateChecksForce,
+		DataDir:        dataDir,
+		Client:         updateChecksClient,
 	})
 	if err != nil {
 		return fmt.Errorf("update-checks: %w", err)
@@ -99,8 +122,8 @@ func runUpdateChecks(cmd *cobra.Command, _ []string) error {
 	return nil
 }
 
-func rollbackChecks(out io.Writer, dataDir string) error {
-	m, err := updater.Rollback(dataDir)
+func rollbackChecks(out io.Writer, dataDir string, pub ed25519.PublicKey, allowUnsigned bool) error {
+	m, err := updater.Rollback(dataDir, pub, allowUnsigned)
 	if err != nil {
 		return fmt.Errorf("rollback: %w", err)
 	}
@@ -113,21 +136,40 @@ func rollbackChecks(out io.Writer, dataDir string) error {
 }
 
 // checksPublicKey resolves the check-bundle signing key: flag, then
-// GROMA_CHECKS_PUBKEY.
+// GROMA_CHECKS_PUBKEY, then the key embedded at build time.
 func checksPublicKey(flagValue string) (ed25519.PublicKey, error) {
-	if flagValue == "" {
-		flagValue = os.Getenv(updater.EnvPubKey)
-	}
-	return updater.ParsePublicKey(flagValue)
+	return resolvePublicKey(flagValue, updater.EnvPubKey)
 }
 
 // binaryPublicKey resolves the release-binary signing key: flag, then
-// GROMA_UPDATE_PUBKEY.
+// GROMA_UPDATE_PUBKEY, then the key embedded at build time.
 func binaryPublicKey(flagValue string) (ed25519.PublicKey, error) {
-	if flagValue == "" {
-		flagValue = os.Getenv(selfupdate.EnvPubKey)
+	return resolvePublicKey(flagValue, selfupdate.EnvPubKey)
+}
+
+func resolvePublicKey(flagValue, env string) (ed25519.PublicKey, error) {
+	switch {
+	case flagValue != "":
+		return updater.ParsePublicKey(flagValue)
+	case os.Getenv(env) != "":
+		return updater.ParsePublicKey(os.Getenv(env))
 	}
-	return updater.ParsePublicKey(flagValue)
+	key, err := updater.ParsePublicKey(defaultUpdatePubKey)
+	if err != nil {
+		return nil, fmt.Errorf("embedded release key: %w", err)
+	}
+	return key, nil
+}
+
+// bundleIsOlder compares check-bundle versions (the signed VERSION file).
+// Versions that are not semver (e.g. a digest prefix) are not comparable.
+func bundleIsOlder(candidate, installed string) (older, comparable bool) {
+	c, err1 := selfupdate.ParseVersion(candidate)
+	i, err2 := selfupdate.ParseVersion(installed)
+	if err1 != nil || err2 != nil {
+		return false, false
+	}
+	return selfupdate.Compare(c, i) < 0, true
 }
 
 func signedLabel(pub ed25519.PublicKey) string {
@@ -160,6 +202,7 @@ var (
 	updateURL        string
 	updateSHA256     string
 	updatePubKey     string
+	updateAllowUnsig bool
 
 	// Test hooks.
 	updateClient     *http.Client         // nil = default clients
@@ -181,15 +224,15 @@ var updateCmd = &cobra.Command{
 	Long: `update refreshes everything groma can update, and prints one status line
 per item:
 
-  checks   the check bundle (as update-checks: HTTPS, SHA-256, ed25519
-           signature when a key is configured, strict validation, atomic
-           install, previous set kept for --rollback)
+  checks   the check bundle (as update-checks: HTTPS, SHA-256, mandatory
+           ed25519 signature, strict validation, no downgrade without
+           --force, atomic install, previous set kept for --rollback)
   intel    the CISA KEV catalog and cached FIRST EPSS scores (fail-open:
            a failure is a warning and the old cache is kept)
   nvd      the NVD cache is left alone (it is per-CVE and refreshed by scans)
   groma    the latest release is compared with this binary; --self installs
-           it, which REQUIRES an ed25519 signing key (--pubkey or
-           GROMA_UPDATE_PUBKEY). A SHA-256 published next to the binary comes
+           it, which REQUIRES an ed25519 signing key (embedded in release
+           builds, or --pubkey / GROMA_UPDATE_PUBKEY). A SHA-256 published next to the binary comes
            from the same origin, so it is not proof of authenticity; without
            a key, update with: ` + selfupdate.GoInstallHint + `
 
@@ -215,13 +258,15 @@ func init() {
 	f.BoolVar(&updateDryRun, "check", false, "dry run: report what would change, change nothing")
 	f.BoolVar(&updateSelf, "self", false, "also replace this groma binary with the latest signed release (needs --pubkey or GROMA_UPDATE_PUBKEY)")
 	f.BoolVar(&updateRollback, "rollback", false, "restore the previously installed check set")
-	f.BoolVar(&updateForce, "force", false, "with --self: allow a downgrade, a reinstall, or replacing a development build")
+	f.BoolVar(&updateForce, "force", false, "allow a check-bundle downgrade; with --self also a binary downgrade, a reinstall, or replacing a development build")
 	f.BoolVar(&updatePre, "pre", false, "consider prerelease versions")
 	f.BoolVar(&updateYes, "yes", false, "with --self: do not ask for confirmation")
 	f.StringVar(&updateURL, "url", "", "check bundle URL (https only; default $GROMA_CHECKS_URL or the latest release bundle)")
 	f.StringVar(&updateSHA256, "sha256", "", "expected SHA-256 of the check bundle (default: read <url>.sha256)")
 	f.StringVar(&updatePubKey, "pubkey", "", "ed25519 public key (hex/base64) for the check bundle and the release binary; makes signatures mandatory")
+	f.BoolVar(&updateAllowUnsig, "allow-unsigned", false, "install or roll back to a check bundle without signature verification (unsafe)")
 	_ = f.MarkHidden("pre")
+	_ = f.MarkHidden("allow-unsigned")
 	rootCmd.AddCommand(updateCmd)
 }
 
@@ -250,13 +295,12 @@ func runUpdate(cmd *cobra.Command, _ []string) error {
 		return err
 	}
 	out := cmd.OutOrStdout()
-	if updateRollback {
-		return rollbackChecks(out, dataDir)
-	}
-
 	checksKey, err := checksPublicKey(updatePubKey)
 	if err != nil {
 		return err
+	}
+	if updateRollback {
+		return rollbackChecks(out, dataDir, checksKey, updateAllowUnsig)
 	}
 	var binKey ed25519.PublicKey
 	if updateSelf {
@@ -264,7 +308,8 @@ func runUpdate(cmd *cobra.Command, _ []string) error {
 		if err != nil {
 			return err
 		}
-		if len(binKey) == 0 {
+		// A dry run changes nothing, so it does not need the key.
+		if len(binKey) == 0 && !updateDryRun {
 			return selfupdate.ErrNoPublicKey
 		}
 	}
@@ -307,14 +352,20 @@ func validateUpdateFlags() error {
 	if updateSelf && (updateChecksOnly || updateIntelOnly) {
 		return fmt.Errorf("--self cannot be combined with --checks-only or --intel-only")
 	}
-	if updateRollback && (updateSelf || updateDryRun || updateIntelOnly || updateURL != "" || updateSHA256 != "") {
+	if updateRollback && (updateSelf || updateDryRun || updateIntelOnly || updateForce || updateYes || updateURL != "" || updateSHA256 != "") {
 		return fmt.Errorf("--rollback restores the previous check set and takes no other update flag")
 	}
 	if updateIntelOnly && (updateURL != "" || updateSHA256 != "") {
 		return fmt.Errorf("--url/--sha256 apply to the check bundle; drop --intel-only")
 	}
-	if (updateForce || updateYes) && !updateSelf {
-		return fmt.Errorf("--force and --yes only apply to --self")
+	if updateYes && !updateSelf {
+		return fmt.Errorf("--yes only applies to --self")
+	}
+	if updateForce && updateIntelOnly {
+		return fmt.Errorf("--force applies to the check bundle and --self; drop --intel-only")
+	}
+	if updateAllowUnsig && updateIntelOnly {
+		return fmt.Errorf("--allow-unsigned applies to the check bundle; drop --intel-only")
 	}
 	return nil
 }
@@ -336,12 +387,15 @@ func bundleURLExplicit() bool {
 func updateChecksItem(ctx context.Context, dataDir string, pub ed25519.PublicKey) updateItem {
 	item := updateItem{Name: "checks"}
 	opts := updater.Options{
-		URL:           updater.ResolveURL(updateURL),
-		SHA256:        updateSHA256,
-		PublicKey:     pub,
-		DataDir:       dataDir,
-		Client:        updateClient,
-		SkipIfCurrent: true,
+		URL:            updater.ResolveURL(updateURL),
+		SHA256:         updateSHA256,
+		PublicKey:      pub,
+		AllowUnsigned:  updateAllowUnsig,
+		IsOlder:        bundleIsOlder,
+		AllowDowngrade: updateForce,
+		DataDir:        dataDir,
+		Client:         updateClient,
+		SkipIfCurrent:  true,
 	}
 	notPublished := func(err error) bool {
 		if errors.Is(err, updater.ErrNotFound) && !bundleURLExplicit() {
@@ -543,16 +597,25 @@ func updateBinaryItem(ctx context.Context, cmd *cobra.Command, pub ed25519.Publi
 	}
 	if updateDryRun {
 		item.State, item.Detail = stateAvailable, fmt.Sprintf("would replace %s with %s (%s)", current, latest, selfupdate.AssetName(runtime.GOOS, runtime.GOARCH))
+		if len(pub) == 0 {
+			item.Detail += "; a signing key is required to install (--pubkey or " + selfupdate.EnvPubKey + ")"
+		}
 		return item
 	}
 	if !confirmSelfUpdate(cmd, current, latest) {
 		return fail("not confirmed (pass --yes to update non-interactively)")
 	}
+	var curPtr *selfupdate.Version
+	if curErr == nil {
+		curPtr = &cur
+	}
 	res, err := selfupdate.Apply(ctx, selfupdate.ApplyOptions{
-		Release:    rel,
-		PublicKey:  pub,
-		Executable: updateExecutable,
-		Client:     updateClient,
+		Release:        rel,
+		PublicKey:      pub,
+		Executable:     updateExecutable,
+		Client:         updateClient,
+		Current:        curPtr,
+		AllowDowngrade: updateForce,
 	})
 	if err != nil {
 		return fail(err.Error())
@@ -754,9 +817,16 @@ func autoUpdateChecks(ctx context.Context, dataDir string, client *http.Client) 
 		fmt.Fprintf(autoLog(), "groma: auto-update: skipped, %s is invalid: %v\n", updater.EnvPubKey, err)
 		return "skipped: invalid " + updater.EnvPubKey, false
 	}
+	if len(pub) == 0 {
+		// Fail closed: auto-update never installs an unsigned bundle. Counted
+		// as done for the interval so the notice appears once per interval.
+		fmt.Fprintf(autoLog(), "groma: auto-update: skipped, no check-bundle signing key (this build embeds none; set %s) and unsigned bundles are refused\n", updater.EnvPubKey)
+		return "skipped: no signing key, unsigned bundles are refused", true
+	}
 	res, err := updater.Update(ctx, updater.Options{
 		URL:           updater.ResolveURL(""),
 		PublicKey:     pub,
+		IsOlder:       bundleIsOlder,
 		DataDir:       dataDir,
 		Client:        client,
 		SkipIfCurrent: true,

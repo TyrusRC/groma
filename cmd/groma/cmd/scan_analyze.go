@@ -150,12 +150,7 @@ func noAuthFinding(host string, port int, proto, service, evidence string) *core
 // algorithm it offered) — never version-inferred — so none carries
 // false-positive risk.
 func checkHygiene(ctx context.Context, host string, hd *hostDiscovery) core.Findings {
-	svcByPort := make(map[int]string, len(hd.svcCandidates))
-	for _, c := range hd.svcCandidates {
-		if c.Protocol == "tcp" {
-			svcByPort[c.Port] = c.Service
-		}
-	}
+	svcByPort := reportedTCPServices(hd)
 
 	var out core.Findings
 	for _, r := range hd.portResults {
@@ -180,6 +175,28 @@ func checkHygiene(ctx context.Context, host string, hd *hostDiscovery) core.Find
 		}
 	}
 	return out
+}
+
+// reportedTCPServices is the service name each open TCP port is reported
+// under. The open_port finding's service (what the banner and probes
+// identified, set by annotateOpenPorts) is the one source of truth, so a
+// port's TLS, SSH and other findings name it exactly as its open_port
+// finding does; the credential checker's key (which may be a port-number
+// guess such as minio on 9000) is only the fallback for a port the probes
+// could not name.
+func reportedTCPServices(hd *hostDiscovery) map[int]string {
+	svc := make(map[int]string, len(hd.svcCandidates))
+	for _, c := range hd.svcCandidates {
+		if c.Protocol == "tcp" {
+			svc[c.Port] = c.Service
+		}
+	}
+	for _, f := range hd.findings {
+		if f.Type == "open_port" && f.Protocol == "tcp" && f.Service != "" {
+			svc[f.Port] = f.Service
+		}
+	}
+	return svc
 }
 
 // looksSSH decides whether a port is worth an SSH-transport probe: the

@@ -109,7 +109,7 @@ func TestUpdateInstallsVerifiedBundleAndRollsBack(t *testing.T) {
 	data := t.TempDir()
 	ctx := context.Background()
 
-	res, err := Update(ctx, Options{URL: srv.URL + "/v1.tar.gz", DataDir: data, Client: srv.Client()})
+	res, err := Update(ctx, Options{URL: srv.URL + "/v1.tar.gz", DataDir: data, Client: srv.Client(), AllowUnsigned: true})
 	if err != nil {
 		t.Fatalf("update with sidecar checksum: %v", err)
 	}
@@ -120,7 +120,7 @@ func TestUpdateInstallsVerifiedBundleAndRollsBack(t *testing.T) {
 		t.Error("non-YAML files must not be installed")
 	}
 
-	if _, err := Update(ctx, Options{URL: srv.URL + "/v2.tar.gz", SHA256: digest(v2), DataDir: data, Client: srv.Client()}); err != nil {
+	if _, err := Update(ctx, Options{URL: srv.URL + "/v2.tar.gz", SHA256: digest(v2), DataDir: data, Client: srv.Client(), AllowUnsigned: true}); err != nil {
 		t.Fatalf("update with explicit digest: %v", err)
 	}
 	set, err := checks.LoadCheckSet(checks.LoadOptions{UserDir: filepath.Join(data, "checks")})
@@ -131,14 +131,14 @@ func TestUpdateInstallsVerifiedBundleAndRollsBack(t *testing.T) {
 		t.Errorf("after v2: user=%d version=%q", set.User, set.UserVersion)
 	}
 
-	m, err := Rollback(data)
+	m, err := Rollback(data, nil, true)
 	if err != nil {
 		t.Fatalf("rollback: %v", err)
 	}
 	if m == nil || m.Version != "2026.12.1" {
 		t.Errorf("rollback must restore v1, got %+v", m)
 	}
-	m, err = Rollback(data)
+	m, err = Rollback(data, nil, true)
 	if err != nil || m == nil || m.Version != "2026.12.2" {
 		t.Errorf("a second rollback must undo the first, got %+v, %v", m, err)
 	}
@@ -162,6 +162,7 @@ func TestUpdateRefusesBadBundles(t *testing.T) {
 		data := t.TempDir()
 		opts.DataDir = data
 		opts.Client = srv.Client()
+		opts.AllowUnsigned = true // exercise the other guards, not the key requirement
 		if _, err := Update(context.Background(), opts); err == nil {
 			t.Errorf("%s: expected an error", name)
 		}
@@ -180,10 +181,10 @@ func TestUpdateKeepsCurrentSetWhenNewBundleFails(t *testing.T) {
 	invalid := tarGz(t, []entry{{name: "a.yaml", body: "id: [\n"}})
 	srv := server(t, map[string][]byte{"/good.tgz": good, "/invalid.tgz": invalid})
 	data := t.TempDir()
-	if _, err := Update(context.Background(), Options{URL: srv.URL + "/good.tgz", SHA256: digest(good), DataDir: data, Client: srv.Client()}); err != nil {
+	if _, err := Update(context.Background(), Options{URL: srv.URL + "/good.tgz", SHA256: digest(good), DataDir: data, Client: srv.Client(), AllowUnsigned: true}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Update(context.Background(), Options{URL: srv.URL + "/invalid.tgz", SHA256: digest(invalid), DataDir: data, Client: srv.Client()}); err == nil {
+	if _, err := Update(context.Background(), Options{URL: srv.URL + "/invalid.tgz", SHA256: digest(invalid), DataDir: data, Client: srv.Client(), AllowUnsigned: true}); err == nil {
 		t.Fatal("an invalid bundle must be refused")
 	}
 	if _, err := os.Stat(filepath.Join(data, "checks", "a.yaml")); err != nil {
@@ -267,14 +268,14 @@ func TestRedirectToHTTPRefused(t *testing.T) {
 		http.Redirect(w, r, "http://127.0.0.1:1/x.tgz", http.StatusFound)
 	}))
 	defer srv.Close()
-	_, err := Update(context.Background(), Options{URL: srv.URL + "/x.tgz", SHA256: strings.Repeat("a", 64), DataDir: t.TempDir(), Client: srv.Client()})
+	_, err := Update(context.Background(), Options{URL: srv.URL + "/x.tgz", SHA256: strings.Repeat("a", 64), DataDir: t.TempDir(), Client: srv.Client(), AllowUnsigned: true})
 	if err == nil || !strings.Contains(err.Error(), "non-https") {
 		t.Errorf("expected a refused non-https redirect, got %v", err)
 	}
 }
 
 func TestRollbackWithoutPrevious(t *testing.T) {
-	if _, err := Rollback(t.TempDir()); err == nil {
+	if _, err := Rollback(t.TempDir(), nil, true); err == nil {
 		t.Error("rollback with no previous set must fail")
 	}
 }

@@ -11,30 +11,9 @@ import (
 	"github.com/TyrusRC/groma/internal/discovery"
 	"reflect"
 	"testing"
-	"time"
 
 	"github.com/spf13/cobra"
 )
-
-func TestConnectTimeoutForRTT(t *testing.T) {
-	cases := []struct {
-		name string
-		rtt  time.Duration
-		want int
-	}{
-		{"no answer -> conservative", 0, 1500},
-		{"localhost-fast -> floor", 300 * time.Microsecond, 1000},
-		{"low rtt still floored", 100 * time.Millisecond, 1000},
-		{"mid rtt scales 3x", 1 * time.Second, 3000},
-		{"slow rtt capped", 2 * time.Second, 4000},
-		{"very slow still capped", 10 * time.Second, 4000},
-	}
-	for _, c := range cases {
-		if got := connectTimeoutForRTT(c.rtt); got != c.want {
-			t.Errorf("%s: connectTimeoutForRTT(%v)=%d, want %d", c.name, c.rtt, got, c.want)
-		}
-	}
-}
 
 func TestParsePortSpecSingleAndList(t *testing.T) {
 	got, err := parsePortSpec("80,443,8080")
@@ -105,25 +84,6 @@ func TestNativePortListFastModeUsesScannerDefault(t *testing.T) {
 	}
 	if ports != nil {
 		t.Errorf("expected nil (let discovery.Scanner use its own DefaultPorts), got %v", ports)
-	}
-}
-
-func TestNativeDialTimeoutOnlyShortensOnEvidence(t *testing.T) {
-	def := 3 * time.Second
-	cases := []struct {
-		name string
-		rtt  time.Duration
-		want time.Duration
-	}{
-		{"no measurement keeps default", 0, def},
-		{"fast host is shortened to the 1s floor", 20 * time.Millisecond, time.Second},
-		{"mid latency gets 3x RTT", 600 * time.Millisecond, 1800 * time.Millisecond},
-		{"slow host never exceeds default", 2 * time.Second, def},
-	}
-	for _, c := range cases {
-		if got := nativeDialTimeout(def, c.rtt); got != c.want {
-			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
-		}
 	}
 }
 
@@ -209,6 +169,10 @@ func TestValidateCredentialPolicyRefusesPasswordWithInsecureHostKey(t *testing.T
 		t.Error("password auth with host key checking off must be refused")
 	}
 	env["GROMA_SSH_KEY"] = "/some/key"
+	if err := validateCredentialPolicy(1, true, getenv, io.Discard); err == nil {
+		t.Error("a password set alongside a key would still be offered: must be refused")
+	}
+	delete(env, "GROMA_SSH_PASSWORD")
 	if err := validateCredentialPolicy(1, true, getenv, io.Discard); err != nil {
 		t.Errorf("key auth is allowed: %v", err)
 	}

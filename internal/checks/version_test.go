@@ -129,3 +129,42 @@ func TestDistroFromBanner(t *testing.T) {
 		}
 	}
 }
+
+func TestCompareVersionsMilestoneSnapshotAndBetaArePreReleases(t *testing.T) {
+	ascending := [][]string{
+		{"9.0.0.M1", "9.0.0.M26", "9.0.0", "9.0.1"},
+		{"11.0.0-M1", "11.0.0-M27", "11.0.0", "11.0.1"},
+		{"1.0-alpha1", "1.0-b1", "1.0-b2", "1.0-M1", "1.0-rc1", "1.0-SNAPSHOT", "1.0"},
+		{"2.0b4", "2.0rc2", "2.0.0", "2.0.1"},
+		// A bare letter is still a post-release patch level.
+		{"1.1.1", "1.1.1b", "1.1.1m", "1.1.2"},
+	}
+	for _, list := range ascending {
+		for i := range list {
+			for j := range list {
+				if got, want := compareVersions(list[i], list[j]), sign(i-j); got != want {
+					t.Errorf("compareVersions(%q, %q) = %d, want %d", list[i], list[j], got, want)
+				}
+			}
+		}
+	}
+}
+
+func TestNonNumericVersionNeverMatchesARange(t *testing.T) {
+	ranged := ServiceMatch{Product: "OpenSSH", Affected: []AffectedRange{{Fixed: "9.8p1"}}}
+	legacy := ServiceMatch{Product: "OpenSSH", Version: VersionConstraint{Lt: "9.8p1"}}
+	for _, v := range []string{"for_Windows_9.5", "Windows", "v", "-1.0"} {
+		if ranged.matchesUpstream(v) {
+			t.Errorf("affected range matched non-numeric version %q", v)
+		}
+		if legacy.matchesUpstream(v) {
+			t.Errorf("version constraint matched non-numeric version %q", v)
+		}
+	}
+	if !ranged.matchesUpstream("9.5p1") || !legacy.matchesUpstream("9.5p1") {
+		t.Error("a numeric version in range must still match")
+	}
+	if !(VersionConstraint{}).matches("for_Windows_9.5") {
+		t.Error("a check with no version constraint matches any version")
+	}
+}

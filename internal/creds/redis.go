@@ -62,7 +62,7 @@ func CheckRedis(ctx context.Context, host string, port int, attempts []Pair) (*H
 	// Negative control: a server that accepts a random AUTH proves nothing.
 	var guard lockoutGuard
 	if len(attempts) > 0 {
-		accepted, throttled, err := tryRedisAuth(ctx, addr, Pair{User: attempts[0].User, Password: randomToken()})
+		accepted, throttled, err := tryRedisAuth(ctx, addr, Pair{User: redisControlUser(attempts[0].User), Password: randomToken()})
 		if err != nil {
 			return nil, fmt.Errorf("creds: redis %s: %w", addr, err)
 		}
@@ -223,4 +223,14 @@ func redisSignalsThrottle(line string) bool {
 	}
 	lower := strings.ToLower(line)
 	return looksLikeLockout(lower) || strings.Contains(lower, "max number of clients") || strings.Contains(lower, "max auth")
+}
+
+// redisControlUser is the negative control's user: none for a legacy
+// password-only AUTH (no account to lock), otherwise a random ACL user, never
+// a real one.
+func redisControlUser(firstUser string) string {
+	if firstUser == "" {
+		return ""
+	}
+	return negativeControlUser()
 }

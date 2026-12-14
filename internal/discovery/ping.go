@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -21,12 +22,19 @@ import (
 // tradeoff, surfaced rather than hidden.
 var alivePorts = []int{80, 443, 22, 445, 3389, 8080, 21, 25, 3306, 53}
 
+// AlivePorts returns the TCP ports the liveness probe knocks on.
+func AlivePorts() []int { return slices.Clone(alivePorts) }
+
 // IsAlive reports whether host answers on any common TCP port within
 // timeout. A completed connection OR a refusal both mean "up" — something
 // is there to respond. Only when every probe times out with no answer is
 // the host treated as down. gate, when non-nil, bounds the probe
-// connections against the shared global budget.
+// connections against the shared global budget; when nil, the gate carried
+// by ctx (see WithPacing) does.
 func IsAlive(ctx context.Context, host string, timeout time.Duration, gate chan struct{}) bool {
+	if gate == nil {
+		gate = pacingFrom(ctx).gate
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel() // cancel the other probes as soon as one says "up"
 
@@ -49,7 +57,7 @@ func IsAlive(ctx context.Context, host string, timeout time.Duration, gate chan 
 				}
 			}
 			d := net.Dialer{Timeout: timeout}
-			conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+			conn, err := d.DialContext(ctx, "tcp", pinnedAddr(ctx, net.JoinHostPort(host, strconv.Itoa(port))))
 			if err == nil {
 				conn.Close()
 				select {
@@ -87,11 +95,21 @@ func IsAlive(ctx context.Context, host string, timeout time.Duration, gate chan 
 // FilterAlive returns the subset of hosts that answer a host-discovery
 // probe, running the probes concurrently under a shared budget. Hosts
 // keep their original order.
+//
+// The probes take the scan's rate limiter AND concurrency gate from ctx
+// (see WithPacing), so --rate and --concurrency bound host discovery like
+// every other phase; without a gate on ctx a default-sized one is used.
+// Each host is resolved once through the context's pin cache (see
+// WithPinCache) and probed at that address; a name that does not resolve
+// is kept, so the discovery phase reports it as a target error.
 func FilterAlive(ctx context.Context, hosts []string, timeout time.Duration, hostWorkers int) []string {
 	if hostWorkers < 1 {
 		hostWorkers = 1
 	}
-	gate := make(chan struct{}, max(1, defaultConcurrency))
+	gate := pacingFrom(ctx).gate
+	if gate == nil {
+		gate = make(chan struct{}, max(1, defaultConcurrency))
+	}
 	results := make([]bool, len(hosts))
 	pool := make(chan struct{}, hostWorkers)
 	var wg sync.WaitGroup
@@ -101,7 +119,12 @@ func FilterAlive(ctx context.Context, hosts []string, timeout time.Duration, hos
 		go func(i int, host string) {
 			defer wg.Done()
 			defer func() { <-pool }()
-			results[i] = IsAlive(ctx, host, timeout, gate)
+			hctx, _, err := PinHost(ctx, host)
+			if err != nil {
+				results[i] = ctx.Err() == nil
+				return
+			}
+			results[i] = IsAlive(hctx, host, timeout, gate)
 		}(i, host)
 	}
 	wg.Wait()

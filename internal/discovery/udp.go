@@ -92,7 +92,7 @@ func ProbeUDP(ctx context.Context, host string, timeout time.Duration, gate chan
 
 func probeOneUDP(ctx context.Context, host string, p udpProbe, timeout time.Duration) bool {
 	d := net.Dialer{Timeout: timeout}
-	conn, err := d.DialContext(ctx, "udp", net.JoinHostPort(host, strconv.Itoa(p.port)))
+	conn, err := d.DialContext(ctx, "udp", pinnedAddr(ctx, net.JoinHostPort(host, strconv.Itoa(p.port))))
 	if err != nil {
 		return false
 	}

@@ -99,7 +99,7 @@ func dialPaced(ctx context.Context, network, addr string, timeout time.Duration)
 	}
 	dialCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	conn, err := (&net.Dialer{}).DialContext(dialCtx, network, addr)
+	conn, err := (&net.Dialer{}).DialContext(dialCtx, network, pinnedAddr(ctx, addr))
 	if err != nil {
 		release()
 		return nil, err

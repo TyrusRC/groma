@@ -151,7 +151,7 @@ func TestCheckpointTornLastLineDoesNotCorruptNextRecord(t *testing.T) {
 	cp.close()
 
 	raw, _ := os.ReadFile(path)
-	if !strings.HasSuffix(string(raw), "\n") || !strings.Contains(string(raw), "\n{\"signature\":\"v3|") {
+	if !strings.HasSuffix(string(raw), "\n") || !strings.Contains(string(raw), "\n{\"signature\":\"v4|") {
 		t.Fatalf("new record must start on its own line: %q", raw)
 	}
 	again, err := openCheckpoint(path)

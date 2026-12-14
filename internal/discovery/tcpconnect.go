@@ -45,7 +45,13 @@ type PortResult struct {
 	// exhausted file descriptors or local ports. Status is unknown.
 	Err    error  `json:"-"`
 	Banner string // first printable line a service sent unprompted, if any
-	Raw    []byte // the first bytes it sent, for binary greetings (MySQL) // first line a service sent unprompted, if any (trimmed)
+	Raw    []byte // the first bytes it sent, for binary greetings (MySQL)
+	// Attempts is how many probes the sweep sent to the port (pass 1 plus
+	// any re-probes that got an answer or timed out).
+	Attempts int `json:"-"`
+	// Recovered is set when a re-probe found the port open after an earlier
+	// probe timed out: the first pass alone would have missed it.
+	Recovered bool `json:"-"`
 	// Stack is the SYN+ACK's IP/TCP features, for OS fingerprinting. Only
 	// the raw-socket SYN scanner sees the SYN+ACK; nil from a connect scan.
 	Stack *TCPStack `json:"-"`
@@ -111,8 +117,81 @@ type Scanner struct {
 	// is also told every probe outcome and paces each host by its own share.
 	Limiter *RateLimiter
 
-	// dialFunc replaces the TCP dial in tests.
+	// RTT is the measured round-trip time to the targets (0 = unknown). The
+	// SYN scanner sizes its reply wait from it; the connect scanner's
+	// equivalent is DialTimeout (see DialTimeoutForRTT).
+	RTT time.Duration
+
+	// ReprobeCap bounds how many timed-out ports one host's re-probe pass
+	// re-dials (0 = DefaultReprobeCap); the highest-priority ports go first.
+	ReprobeCap int
+
+	// dialFunc replaces the TCP dial in tests. Its ctx carries the dial's
+	// deadline (the pass's connect timeout).
 	dialFunc func(ctx context.Context, addr string) (net.Conn, error)
+}
+
+// Connect-timeout policy. A connect() whose SYN is lost is retransmitted by
+// the kernel after 1 s and again 2 s later (Linux: initial RTO 1 s, doubling),
+// so a timeout under ~1 s + RTT gives a port exactly one SYN, and one lost
+// packet becomes a silently missed open port.
+const (
+	// DefaultDialTimeout is used when the RTT is unknown.
+	DefaultDialTimeout = 3 * time.Second
+	minDialTimeout     = time.Second
+	maxDialTimeout     = 6 * time.Second
+	// synRetransmitWindow covers three SYNs (sent at 0 s, 1 s and 3 s) plus
+	// time for the last one's answer.
+	synRetransmitWindow = 3500 * time.Millisecond
+	// wanRTT is the RTT above which a path is treated as a lossy WAN: the
+	// timeout then spans the whole retransmit window.
+	wanRTT               = 100 * time.Millisecond
+	rttTimeoutMultiplier = 4
+	rttTimeoutMargin     = 250 * time.Millisecond
+	maxReprobeTimeout    = 8 * time.Second
+	// DefaultReprobeCap is how many timed-out ports a host's re-probe pass
+	// re-dials at most; past it, only the highest-priority ones are.
+	DefaultReprobeCap = 2000
+	// reprobeConcurrencyDivisor: the re-probe runs at a quarter of the
+	// sweep's concurrency, so a target that dropped SYNs under the burst
+	// sees a gentler second look.
+	reprobeConcurrencyDivisor = 4
+)
+
+// DialTimeoutForRTT derives the sweep's connect timeout from a measured RTT:
+// 4xRTT plus a margin, at least 1 s, and on a WAN path (RTT over 100 ms) at
+// least the 3.5 s SYN retransmit window, capped at 6 s so one very slow host
+// cannot consume the whole budget. An unknown RTT (<= 0) gives the 3 s
+// default.
+func DialTimeoutForRTT(rtt time.Duration) time.Duration {
+	if rtt <= 0 {
+		return DefaultDialTimeout
+	}
+	floor := minDialTimeout
+	if rtt > wanRTT {
+		floor = synRetransmitWindow
+	}
+	return clampDuration(rttTimeoutMultiplier*rtt+rttTimeoutMargin, floor, maxDialTimeout)
+}
+
+// ReprobeTimeout is the connect timeout of the re-probe pass: twice the
+// sweep's, at least the SYN retransmit window and at most 8 s. A zero dial
+// timeout (no limit) stays zero.
+func ReprobeTimeout(dial time.Duration) time.Duration {
+	if dial <= 0 {
+		return 0
+	}
+	return clampDuration(2*dial, synRetransmitWindow, maxReprobeTimeout)
+}
+
+func clampDuration(d, lo, hi time.Duration) time.Duration {
+	if d < lo {
+		return lo
+	}
+	if d > hi {
+		return hi
+	}
+	return d
 }
 
 // NewScanner returns a Scanner with sane defaults — concurrency is
@@ -132,12 +211,12 @@ type Scanner struct {
 // is capped at 1000 deliberately for that reason.
 func NewScanner() *Scanner {
 	return &Scanner{
-		// 3s is the ceiling: a high-latency or SYN-rate-limited host often
-		// does not complete the handshake inside 2s. The CLI shortens it from
-		// a measured RTT when it has evidence the host is fast. Retries is 2:
-		// the first retry re-dials every timed-out port, the second only the
+		// 3s when the RTT is unknown: a high-latency or SYN-rate-limited host
+		// often does not complete the handshake inside 2s. The CLI derives it
+		// from a measured RTT (DialTimeoutForRTT). Retries is 2: the first
+		// retry patiently re-probes the timed-out ports, the second only the
 		// well-known ones (see Scan), all inside the time budget.
-		DialTimeout: 3 * time.Second,
+		DialTimeout: DefaultDialTimeout,
 		BannerWait:  1500 * time.Millisecond,
 		Concurrency: sysnet.RecommendedConcurrency(defaultConcurrency, maxConcurrency),
 		Retries:     2,
@@ -156,11 +235,15 @@ const retryReserveFraction = 4 // reserve 1/4
 // It runs in up to 1+Retries passes. Pass 1 dials every port exactly once,
 // common ports first, so a full 1-65535 sweep of a host that silently drops
 // unused ports costs one DialTimeout per batch instead of (1+Retries)x.
-// Later passes re-dial only the ports that timed out (a dropped SYN is
-// indistinguishable from a filtered port), again common ports first, and
-// stop at a deadline that leaves part of the budget for post-scan work. A
-// retry that does not get to run keeps its pass-1 outcome (confirmed
-// filtered); it never turns a result into "unknown".
+// The re-probe pass then re-dials the ports that timed out (a dropped SYN is
+// indistinguishable from a filtered port) with a longer timeout
+// (ReprobeTimeout) at a quarter of the concurrency; past ReprobeCap timed-out
+// ports only the highest-priority ones are re-probed. Further rounds re-dial
+// only the well-known ports still silent. Retries stop at a deadline that
+// leaves part of the budget for post-scan work. A retry that does not get to
+// run keeps its pass-1 outcome (filtered); it never turns a result into
+// "unknown". Attempts and Recovered record what the re-probes did (see
+// SummarizeSweep).
 //
 // A non-nil error means ctx ended before pass 1 dialed every port, or a
 // dial failed for a reason that says nothing about the port (DNS failure,
@@ -184,25 +267,34 @@ func (s *Scanner) Scan(ctx context.Context, host string, ports []int) ([]PortRes
 	defer cancelRetry()
 
 	order := priorityOrder(ports)
-	s.runPass(ctx, host, order, results, sem, false)
+	s.runPass(ctx, host, order, results, sem, nil, s.DialTimeout, false)
 
+	reprobeSem := make(chan struct{}, s.reprobeConcurrency(sem))
+	reprobeTimeout := ReprobeTimeout(s.DialTimeout)
 	for round := 0; round < s.Retries; round++ {
-		var pending []int
+		var pending, pressured []int
 		for _, i := range order {
-			// The first retry covers every timed-out port; further rounds
-			// only the well-known ports, where a missed service matters
-			// most, so a host that filters most of 1-65535 is not hammered.
+			switch {
+			// The first retry covers the timed-out ports (up to the cap);
+			// further rounds only the well-known ports, where a missed
+			// service matters most, so a host that filters most of 1-65535
+			// is not hammered.
+			case results[i].Filtered && (round == 0 || isCommonPort(results[i].Port)):
+				pending = append(pending, i)
 			// A port lost to our own resource exhaustion (EMFILE, no local
 			// port) was never asked at all: retry it in every round.
-			if (results[i].Filtered && (round == 0 || isCommonPort(results[i].Port))) ||
-				(!results[i].Checked && IsLocalPressure(results[i].Err)) {
-				pending = append(pending, i)
+			case !results[i].Checked && IsLocalPressure(results[i].Err):
+				pressured = append(pressured, i)
 			}
 		}
+		if limit := s.reprobeCap(); len(pending) > limit {
+			pending = pending[:limit] // order is priority order
+		}
+		pending = append(pending, pressured...)
 		if len(pending) == 0 || retryCtx.Err() != nil {
 			break
 		}
-		s.runPass(retryCtx, host, pending, results, sem, true)
+		s.runPass(retryCtx, host, pending, results, sem, reprobeSem, reprobeTimeout, true)
 	}
 
 	unchecked := 0
@@ -226,6 +318,23 @@ func (s *Scanner) Scan(ctx context.Context, host string, ports []int) ([]PortRes
 	return results, nil
 }
 
+func (s *Scanner) reprobeCap() int {
+	if s.ReprobeCap > 0 {
+		return s.ReprobeCap
+	}
+	return DefaultReprobeCap
+}
+
+// reprobeConcurrency is the re-probe pass's per-host in-flight limit: a
+// quarter of the sweep's (Concurrency, or the shared gate's size).
+func (s *Scanner) reprobeConcurrency(gate chan struct{}) int {
+	base := s.Concurrency
+	if base <= 0 {
+		base = cap(gate)
+	}
+	return max(1, base/reprobeConcurrencyDivisor)
+}
+
 // retryContext bounds the retry passes: when ctx has a deadline, retries stop
 // 1/retryReserveFraction of the total budget before it so later phases keep
 // some time. Without a deadline retries are unbounded.
@@ -239,10 +348,11 @@ func (s *Scanner) retryContext(ctx context.Context) (context.Context, context.Ca
 }
 
 // runPass dials the ports at the given indices once each, in order, under
-// the shared concurrency gate and rate limiter. With keepOnUnreached, a
-// result that did not complete (ctx ended) leaves the previous outcome in
-// place instead of overwriting it with "unknown".
-func (s *Scanner) runPass(ctx context.Context, host string, indices []int, results []PortResult, sem chan struct{}, keepOnUnreached bool) {
+// the shared concurrency gate and rate limiter (and, when non-nil, the extra
+// per-pass limit), each dial bounded by timeout (0 = none). In a retry pass
+// (retry), a result that did not complete (ctx ended) leaves the previous
+// outcome in place instead of overwriting it with "unknown".
+func (s *Scanner) runPass(ctx context.Context, host string, indices []int, results []PortResult, gate, limit chan struct{}, timeout time.Duration, retry bool) {
 	var wg sync.WaitGroup
 	for _, i := range indices {
 		// Pace new connections before taking a concurrency slot. On ctx end
@@ -250,29 +360,57 @@ func (s *Scanner) runPass(ctx context.Context, host string, indices []int, resul
 		if err := s.Limiter.WaitHost(ctx, host); err != nil {
 			break
 		}
-		select {
-		case sem <- struct{}{}:
-		case <-ctx.Done():
-			wg.Wait()
-			return
+		if !acquire(ctx, limit) {
+			break
+		}
+		if !acquire(ctx, gate) {
+			release(limit)
+			break
 		}
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			defer func() { <-sem }()
-			r := s.scanOnce(ctx, host, results[i].Port)
+			defer release(limit)
+			defer release(gate)
+			prev := results[i]
+			r := s.scanOnce(ctx, host, prev.Port, timeout)
 			// Feed the adaptive controller (a no-op on a fixed limiter). In a
-			// retry pass an answer is proven loss on the first attempt.
-			if o, ok := outcomeOf(r, keepOnUnreached); ok {
+			// retry pass an answer after a timeout is proven loss.
+			if o, ok := outcomeOf(r, retry && prev.Filtered); ok {
 				s.Limiter.Observe(host, o)
 			}
-			if keepOnUnreached && !r.Checked {
+			if retry && !r.Checked {
 				return
 			}
+			r.Attempts = prev.Attempts
+			if r.Checked {
+				r.Attempts++
+			}
+			r.Recovered = retry && prev.Filtered && r.Open
 			results[i] = r
 		}(i)
 	}
 	wg.Wait()
+}
+
+// acquire takes a slot of sem (a nil sem is unlimited); false when ctx ended
+// first.
+func acquire(ctx context.Context, sem chan struct{}) bool {
+	if sem == nil {
+		return true
+	}
+	select {
+	case sem <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func release(sem chan struct{}) {
+	if sem != nil {
+		<-sem
+	}
 }
 
 var commonPorts = func() map[int]bool {
@@ -286,41 +424,55 @@ var commonPorts = func() map[int]bool {
 func isCommonPort(p int) bool { return commonPorts[p] }
 
 // priorityOrder returns indices into ports with well-known service ports
-// first (in DefaultPorts order), then the rest in the order given, so a scan
-// cut short by its budget has covered the ports most likely to matter.
+// first (in DefaultPorts order), then the other system ports (below 1024),
+// then the rest, each tier in the order given, so a scan or re-probe cut
+// short by its budget or cap has covered the ports most likely to matter.
 func priorityOrder(ports []int) []int {
 	rank := make(map[int]int, len(DefaultPorts))
 	for r, p := range DefaultPorts {
 		rank[p] = r
 	}
-	var common, rest []int
+	var common, system, rest []int
 	for i, p := range ports {
-		if _, ok := rank[p]; ok {
+		switch _, ok := rank[p]; {
+		case ok:
 			common = append(common, i)
-		} else {
+		case p < systemPortLimit:
+			system = append(system, i)
+		default:
 			rest = append(rest, i)
 		}
 	}
 	sort.SliceStable(common, func(a, b int) bool { return rank[ports[common[a]]] < rank[ports[common[b]]] })
-	return append(common, rest...)
+	return append(append(common, system...), rest...)
 }
 
-func (s *Scanner) dial(ctx context.Context, addr string) (net.Conn, error) {
+// systemPortLimit: ports below it are the IANA system (well-known) ports.
+const systemPortLimit = 1024
+
+// dial connects to addr within timeout (0 = only ctx bounds it).
+func (s *Scanner) dial(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error) {
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	addr = pinnedAddr(ctx, addr)
 	if s.dialFunc != nil {
 		return s.dialFunc(ctx, addr)
 	}
-	d := net.Dialer{Timeout: s.DialTimeout}
+	d := net.Dialer{Timeout: timeout}
 	return d.DialContext(ctx, "tcp", addr)
 }
 
-// scanOnce makes a single dial attempt at one port.
-func (s *Scanner) scanOnce(ctx context.Context, host string, port int) PortResult {
+// scanOnce makes a single dial attempt at one port within timeout.
+func (s *Scanner) scanOnce(ctx context.Context, host string, port int, timeout time.Duration) PortResult {
 	if ctx.Err() != nil {
 		// Context ended before the attempt — the port was never actually
 		// reached, so its status is unknown, not closed.
 		return PortResult{Port: port}
 	}
-	conn, err := s.dial(ctx, net.JoinHostPort(host, fmt.Sprintf("%d", port)))
+	conn, err := s.dial(ctx, net.JoinHostPort(host, fmt.Sprintf("%d", port)), timeout)
 	if err == nil {
 		r := PortResult{Port: port, Open: true, Checked: true}
 		_ = conn.SetReadDeadline(time.Now().Add(s.BannerWait))

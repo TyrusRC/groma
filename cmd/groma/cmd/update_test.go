@@ -44,7 +44,7 @@ func testBundle(t *testing.T) []byte {
 func resetUpdateFlags(t *testing.T) {
 	t.Cleanup(func() {
 		updateChecksURL, updateChecksSHA256, updateChecksPubKey = "", "", ""
-		updateChecksRollback = false
+		updateChecksRollback, updateChecksAllowUnsigned, updateChecksForce = false, false, false
 		updateChecksClient = nil
 	})
 }
@@ -61,6 +61,7 @@ func TestUpdateChecksCommandInstallsIntoXDGDataHome(t *testing.T) {
 	sum := sha256.Sum256(bundle)
 	updateChecksSHA256 = hex.EncodeToString(sum[:])
 	updateChecksClient = srv.Client()
+	updateChecksAllowUnsigned = true
 
 	var out bytes.Buffer
 	updateChecksCmd.SetOut(&out)
@@ -95,8 +96,9 @@ func TestUpdateChecksCommandRegistered(t *testing.T) {
 
 func resetGromaUpdateFlags(t *testing.T) {
 	t.Helper()
-	oldVersion := version
+	oldVersion, oldKey := version, defaultUpdatePubKey
 	t.Cleanup(func() {
+		updateAllowUnsig, defaultUpdatePubKey = false, oldKey
 		updateChecksOnly, updateIntelOnly, updateDryRun, updateSelf = false, false, false, false
 		updateRollback, updateForce, updatePre, updateYes = false, false, false, false
 		updateURL, updateSHA256, updatePubKey = "", "", ""
@@ -148,6 +150,14 @@ func (rs *releaseServer) publishBundle(bundle []byte) {
 	rs.files["/checks.tgz.sha256"] = []byte(hex.EncodeToString(sum[:]))
 }
 
+// signBundle publishes <bundle>.sig and returns the hex public key.
+func (rs *releaseServer) signBundle(t *testing.T) string {
+	t.Helper()
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	rs.files["/checks.tgz.sig"] = ed25519.Sign(priv, rs.files["/checks.tgz"])
+	return hex.EncodeToString(pub)
+}
+
 func (rs *releaseServer) publishRelease(t *testing.T, tag string, binary []byte, priv ed25519.PrivateKey) {
 	t.Helper()
 	name := selfupdate.AssetName(runtime.GOOS, runtime.GOARCH)
@@ -178,6 +188,7 @@ func TestUpdateCommandReportsEveryItem(t *testing.T) {
 	resetGromaUpdateFlags(t)
 	rs := newReleaseServer(t)
 	rs.publishBundle(testBundle(t))
+	t.Setenv("GROMA_CHECKS_PUBKEY", rs.signBundle(t))
 	rs.publishRelease(t, "v1.4.0", []byte("unused"), nil)
 	t.Setenv("GROMA_CHECKS_URL", rs.srv.URL+"/checks.tgz")
 	t.Setenv("GROMA_UPDATE_URL", rs.srv.URL+"/release")
@@ -236,6 +247,7 @@ func TestUpdateFailureExitsNonZeroAndDefault404IsSkipped(t *testing.T) {
 	}
 
 	// Corrupted bundle (digest mismatch): a failure.
+	updateAllowUnsig = true
 	rs.publishBundle(testBundle(t))
 	rs.files["/checks.tgz"] = append([]byte{}, rs.files["/checks.tgz"]...)
 	rs.files["/checks.tgz"][len(rs.files["/checks.tgz"])-1] ^= 0xff
@@ -251,9 +263,9 @@ func TestUpdateFlagValidation(t *testing.T) {
 		t.Error("--checks-only with --intel-only must be refused")
 	}
 	updateChecksOnly, updateIntelOnly = false, false
-	updateForce = true
+	updateYes = true
 	if err := runUpdate(updateCmd, nil); err == nil {
-		t.Error("--force without --self must be refused")
+		t.Error("--yes without --self must be refused")
 	}
 }
 
@@ -276,6 +288,8 @@ func TestUpdateSelfInstallsSignedReleaseAndRefusesDowngrade(t *testing.T) {
 	}
 	newBinary := []byte(magic + " groma 1.3.0")
 	rs.publishBundle(testBundle(t))
+	rs.files["/checks.tgz.sig"] = ed25519.Sign(priv, rs.files["/checks.tgz"])
+	t.Setenv("GROMA_CHECKS_PUBKEY", hex.EncodeToString(pub))
 	rs.publishRelease(t, "v1.3.0", newBinary, priv)
 	t.Setenv("GROMA_CHECKS_URL", rs.srv.URL+"/checks.tgz")
 	t.Setenv("GROMA_UPDATE_URL", rs.srv.URL+"/release")
@@ -368,6 +382,7 @@ func TestAutoUpdateInstallsThenWaitsForInterval(t *testing.T) {
 	resetGromaUpdateFlags(t)
 	rs := newReleaseServer(t)
 	rs.publishBundle(testBundle(t))
+	t.Setenv("GROMA_CHECKS_PUBKEY", rs.signBundle(t))
 	t.Setenv("GROMA_CHECKS_URL", rs.srv.URL+"/checks.tgz")
 	autoUpdateClient = rs.srv.Client()
 	var log bytes.Buffer
@@ -407,6 +422,7 @@ func TestAutoUpdateFailOpenAndBackoff(t *testing.T) {
 	resetGromaUpdateFlags(t)
 	rs := newReleaseServer(t)
 	rs.publishBundle(testBundle(t))
+	t.Setenv("GROMA_CHECKS_PUBKEY", rs.signBundle(t))
 	rs.files["/checks.tgz.sha256"] = []byte(strings.Repeat("0", 64)) // digest mismatch
 	t.Setenv("GROMA_CHECKS_URL", rs.srv.URL+"/checks.tgz")
 	autoUpdateClient = rs.srv.Client()
@@ -461,6 +477,8 @@ func TestAutoUpdate404IsSilentAndVersionNoticeOncePerDay(t *testing.T) {
 	resetGromaUpdateFlags(t)
 	rs := newReleaseServer(t)
 	rs.publishRelease(t, "v2.0.0", []byte("x"), nil)
+	pub, _, _ := ed25519.GenerateKey(nil)
+	t.Setenv("GROMA_CHECKS_PUBKEY", hex.EncodeToString(pub))
 	t.Setenv("GROMA_CHECKS_URL", rs.srv.URL+"/checks.tgz") // not published
 	t.Setenv("GROMA_UPDATE_URL", rs.srv.URL+"/release")
 	autoUpdateClient = rs.srv.Client()
@@ -500,5 +518,142 @@ func TestScanFlagsForUpdates(t *testing.T) {
 	applyOfflineMode()
 	if scanNVD || !scanIntelOffline {
 		t.Error("--offline must turn NVD off and intel to cache-only")
+	}
+}
+
+// --- signing is mandatory (fail-closed) --------------------------------------
+
+func TestUpdateRefusesUnsignedBundleWithoutKey(t *testing.T) {
+	resetGromaUpdateFlags(t)
+	rs := newReleaseServer(t)
+	rs.publishBundle(testBundle(t))
+	t.Setenv("GROMA_CHECKS_URL", rs.srv.URL+"/checks.tgz")
+	updateClient = rs.srv.Client()
+	updateChecksOnly = true
+
+	out, err := runUpdateCapture(t)
+	if err == nil || !strings.Contains(out, "unsigned") {
+		t.Fatalf("no key must refuse the bundle: %v\n%s", err, out)
+	}
+	dataDir, _ := checks.DataDir()
+	if _, err := os.Stat(filepath.Join(dataDir, "checks")); err == nil {
+		t.Fatal("nothing may be installed without a signature")
+	}
+	updateAllowUnsig = true
+	if out, err := runUpdateCapture(t); err != nil {
+		t.Fatalf("--allow-unsigned is the explicit opt-out: %v\n%s", err, out)
+	}
+}
+
+func TestAutoUpdateRefusesUnsignedWithClearMessage(t *testing.T) {
+	resetGromaUpdateFlags(t)
+	rs := newReleaseServer(t)
+	rs.publishBundle(testBundle(t))
+	t.Setenv("GROMA_CHECKS_URL", rs.srv.URL+"/checks.tgz")
+	autoUpdateClient = rs.srv.Client()
+	var log bytes.Buffer
+	autoUpdateLog = &log
+	dataDir, _ := checks.DataDir()
+
+	o := autoUpdate(context.Background(), dataDir)
+	if !strings.Contains(o.Checks, "no signing key") || !strings.Contains(log.String(), "unsigned bundles are refused") {
+		t.Fatalf("outcome %+v, log %q", o, log.String())
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "checks")); err == nil {
+		t.Fatal("auto-update must never install an unsigned bundle")
+	}
+}
+
+func TestEmbeddedDefaultKeyIsUsedAndOverridable(t *testing.T) {
+	resetGromaUpdateFlags(t)
+	pub, _, _ := ed25519.GenerateKey(nil)
+	other, _, _ := ed25519.GenerateKey(nil)
+	defaultUpdatePubKey = hex.EncodeToString(pub)
+	for name, resolve := range map[string]func(string) (ed25519.PublicKey, error){"checks": checksPublicKey, "binary": binaryPublicKey} {
+		if k, err := resolve(""); err != nil || !k.Equal(pub) {
+			t.Errorf("%s: embedded key not used: %v", name, err)
+		}
+		if k, err := resolve(hex.EncodeToString(other)); err != nil || !k.Equal(other) {
+			t.Errorf("%s: --pubkey must override: %v", name, err)
+		}
+	}
+	defaultUpdatePubKey = "garbage"
+	if _, err := checksPublicKey(""); err == nil {
+		t.Error("a malformed embedded key must be an error, not unsigned")
+	}
+}
+
+func TestUpdateSelfDryRunNeedsNoKey(t *testing.T) {
+	resetGromaUpdateFlags(t)
+	rs := newReleaseServer(t)
+	rs.publishRelease(t, "v1.4.0", []byte("x"), nil)
+	t.Setenv("GROMA_UPDATE_URL", rs.srv.URL+"/release")
+	t.Setenv("GROMA_CHECKS_URL", rs.srv.URL+"/checks.tgz")
+	updateClient = rs.srv.Client()
+	updateSelf, updateDryRun = true, true
+	version = "1.2.0"
+
+	out, err := runUpdateCapture(t)
+	if errors.Is(err, selfupdate.ErrNoPublicKey) {
+		t.Fatalf("--self --check is a dry run and must not demand a key: %v", err)
+	}
+	if !strings.Contains(out, "would replace 1.2.0 with 1.4.0") || !strings.Contains(out, "signing key is required") {
+		t.Fatalf("dry run report:\n%s", out)
+	}
+}
+
+func TestUpdateChecksRollbackRejectsURLAndHonoursKey(t *testing.T) {
+	resetUpdateFlags(t)
+	resetGromaUpdateFlags(t)
+	updateChecksRollback = true
+	updateChecksURL = "https://example.invalid/b.tgz"
+	if err := runUpdateChecks(updateChecksCmd, nil); err == nil || !strings.Contains(err.Error(), "--url") {
+		t.Fatalf("--rollback --url must be refused: %v", err)
+	}
+	updateChecksURL = ""
+
+	// Two unsigned installs, then a rollback with a key: the previous set
+	// was never verified against it, so it is refused.
+	rs := newReleaseServer(t)
+	rs.publishBundle(testBundle(t))
+	updateChecksClient = rs.srv.Client()
+	updateChecksRollback, updateChecksAllowUnsigned = false, true
+	updateChecksURL = rs.srv.URL + "/checks.tgz"
+	for i := 0; i < 2; i++ {
+		if err := runUpdateChecks(updateChecksCmd, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	updateChecksURL, updateChecksAllowUnsigned, updateChecksRollback = "", false, true
+	pub, _, _ := ed25519.GenerateKey(nil)
+	updateChecksPubKey = hex.EncodeToString(pub)
+	if err := runUpdateChecks(updateChecksCmd, nil); err == nil || !strings.Contains(err.Error(), "not verified") {
+		t.Fatalf("rollback must honour --pubkey: %v", err)
+	}
+
+	// groma update --rollback honours --pubkey and accepts --checks-only.
+	updatePubKey, updateRollback, updateChecksOnly = hex.EncodeToString(pub), true, true
+	if err := runUpdate(updateCmd, nil); err == nil || !strings.Contains(err.Error(), "not verified") {
+		t.Fatalf("update --rollback must honour --pubkey: %v", err)
+	}
+	updatePubKey = ""
+	if err := runUpdate(updateCmd, nil); !errors.Is(err, updater.ErrUnsigned) {
+		t.Fatalf("rollback without any key must fail closed: %v", err)
+	}
+	updateAllowUnsig = true
+	if err := runUpdate(updateCmd, nil); err != nil {
+		t.Fatalf("--allow-unsigned rollback: %v", err)
+	}
+}
+
+func TestBundleIsOlder(t *testing.T) {
+	if older, ok := bundleIsOlder("1.2.0", "1.3.0"); !ok || !older {
+		t.Error("1.2.0 < 1.3.0")
+	}
+	if older, ok := bundleIsOlder("1.3.0", "1.3.0"); !ok || older {
+		t.Error("equal is not older")
+	}
+	if _, ok := bundleIsOlder("sha256-abcdef012345", "1.3.0"); ok {
+		t.Error("a digest-prefix version is not comparable")
 	}
 }

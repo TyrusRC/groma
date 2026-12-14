@@ -107,6 +107,14 @@ func TestCheckAddr(t *testing.T) {
 		{"::1", true, false},
 		{"93.184.216.34", false, false},
 		{"10.1.2.3", false, false},
+		// IPv6 transition forms that embed a forbidden IPv4 destination.
+		{"64:ff9b::a9fe:a9fe", true, true},   // NAT64 -> 169.254.169.254
+		{"64:ff9b::7f00:1", true, true},      // NAT64 -> 127.0.0.1
+		{"2002:a9fe:a9fe::1", true, true},    // 6to4 -> 169.254.169.254
+		{"2002:6464:64c8::", false, true},    // 6to4 -> 100.100.100.200
+		{"::169.254.169.254", true, true},    // IPv4-compatible
+		{"64:ff9b::5db8:d822", false, false}, // NAT64 -> public 93.184.216.34
+		{"2002:5db8:d822::1", false, false},  // 6to4 -> public
 	}
 	for _, c := range cases {
 		err := checkAddr(netip.MustParseAddr(c.ip), c.loopback)
@@ -276,5 +284,20 @@ func TestSendTimeoutHonoursContext(t *testing.T) {
 	start := time.Now()
 	if err := Send(ctx, Options{URL: srv.URL}, Summary{}); err == nil || time.Since(start) > 5*time.Second {
 		t.Errorf("err=%v elapsed=%v", err, time.Since(start))
+	}
+}
+
+func TestSeverityEscalationTriggersNewHigh(t *testing.T) {
+	mk := func(sev core.Severity) *core.Finding {
+		f := core.NewFinding("weak_tls", sev)
+		f.Host, f.Port, f.Protocol = "10.0.0.1", 443, "tcp"
+		return f
+	}
+	prev := &reporting.Report{Tool: "groma", Findings: core.Findings{mk(core.SeverityMedium)}}
+	next := &reporting.Report{Tool: "groma", Findings: core.Findings{mk(core.SeverityCritical)}}
+	d := reporting.Compare(prev, next)
+	s := BuildSummary("id", []string{"10.0.0.1"}, false, next.Findings, d)
+	if ok, err := ShouldNotify(OnNewHigh, s); err != nil || !ok {
+		t.Fatalf("medium->critical escalation must fire new-high (summary %+v)", s)
 	}
 }

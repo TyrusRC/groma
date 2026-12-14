@@ -182,18 +182,21 @@ func CheckHTTPService(svcName string) CheckFunc {
 		if !ok {
 			return nil, nil
 		}
-		scheme := "http"
-		if port == 443 || port == 8443 || port == 9443 {
-			scheme = "https"
-		}
-		base := fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(host, fmt.Sprintf("%d", port)))
 		client := newHTTPClient()
+		base, err := resolveHTTPBase(ctx, client, host, port)
+		if err != nil {
+			return nil, fmt.Errorf("creds: %s %s: %w", def.Service, net.JoinHostPort(host, fmt.Sprintf("%d", port)), err)
+		}
 
 		// Phase 1: no-auth detection. Without a body marker a catch-all
 		// server (SPA, reverse proxy) answers 200 everywhere, so an
 		// unknown path must NOT also look like "no auth".
 		if def.NoAuthPath != "" {
-			if noAuth, _ := httpCheckNoAuth(ctx, client, base, def); noAuth && (def.NoAuthBody != "" || !httpIsCatchAll(ctx, client, base)) {
+			noAuth, err := httpCheckNoAuth(ctx, client, base, def)
+			if err != nil {
+				return nil, fmt.Errorf("creds: %s %s: %w", def.Service, base, err)
+			}
+			if noAuth && (def.NoAuthBody != "" || !httpIsCatchAll(ctx, client, base)) {
 				return &Hit{
 					Service:  def.Service,
 					User:     "",
@@ -242,6 +245,61 @@ func CheckHTTPService(svcName string) CheckFunc {
 		}
 		return nil, nil
 	}
+}
+
+// tlsFirstPorts are ports whose HTTP API conventionally speaks TLS
+// (HTTPS, Kubernetes API, Docker over TLS and the usual alternates).
+var tlsFirstPorts = map[int]bool{443: true, 2376: true, 6443: true, 8443: true, 9443: true}
+
+// resolveHTTPBase picks the scheme the port actually speaks: the
+// conventional one first, then the other when the first cannot be reached
+// over HTTP or answers that it wants TLS ("plain HTTP request was sent to
+// HTTPS port"). An error means neither scheme answered.
+func resolveHTTPBase(ctx context.Context, client *http.Client, host string, port int) (string, error) {
+	hostPort := net.JoinHostPort(host, fmt.Sprintf("%d", port))
+	order := []string{"http", "https"}
+	if tlsFirstPorts[port] {
+		order = []string{"https", "http"}
+	}
+	var firstErr error
+	for _, scheme := range order {
+		base := scheme + "://" + hostPort
+		wantsTLS, err := httpProbeScheme(ctx, client, base)
+		if err == nil && !(scheme == "http" && wantsTLS) {
+			return base, nil
+		}
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+	}
+	if firstErr == nil {
+		// Plain HTTP answered "use HTTPS" and HTTPS answered too: unreachable,
+		// since a successful HTTPS probe returns above.
+		return order[0] + "://" + hostPort, nil
+	}
+	return "", firstErr
+}
+
+// httpProbeScheme sends one GET / and reports whether the reply is the
+// "you spoke HTTP to a TLS port" 400 that Go, nginx and others send.
+func httpProbeScheme(ctx context.Context, client *http.Client, base string) (wantsTLS bool, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/", nil)
+	if err != nil {
+		return false, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		return false, nil
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	return strings.Contains(strings.ToLower(string(body)), "https"), nil
 }
 
 // httpIsCatchAll reports whether the server answers 200 for a path that
@@ -340,7 +398,9 @@ func httpTryAuth(ctx context.Context, client *http.Client, base string, def http
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return false, false, nil
+		// A connection failure is not a rejected login: the check did not
+		// complete, and the caller records a coverage gap.
+		return false, false, err
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))

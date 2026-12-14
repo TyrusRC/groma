@@ -15,7 +15,7 @@ import (
 // "2.0.0-rc1" is [2, 0, 0, 0+"rc1"]. Components compare by number first,
 // then by suffix class:
 //
-//	pre-release (dev < alpha < beta < pre/preview < rc)  <  none  <  any other suffix
+//	pre-release (dev < alpha < beta, bN < pre/preview, MN < rc < snapshot)  <  none  <  any other suffix
 //
 // so 2.0rc1 < 2.0 < 2.0p1 < 2.0p2 < 2.1, and 1.3.5 < 1.3.5a < 1.3.5e. A
 // missing component equals "0" with no suffix, so 2.4 == 2.4.0. Comparison
@@ -43,6 +43,9 @@ func compareVersions(a, b string) int {
 type versionComponent struct {
 	num    string   // leading decimal digits with leading zeros stripped ("" = 0)
 	suffix []string // remaining alternating letter/digit runs, lowercased
+	// pre marks a pre-release suffix; preRank orders it among pre-releases.
+	pre     bool
+	preRank int
 }
 
 var zeroComponent = versionComponent{}
@@ -55,42 +58,73 @@ const (
 )
 
 // preReleaseRank orders the pre-release words; every one sorts below the
-// bare release. Single letters ("a", "b") are deliberately NOT here: in
-// the products this format targets (ProFTPD 1.3.5b, OpenSSL 1.1.1a) a
-// single letter is a post-release patch level, not alpha/beta.
+// bare release (Maven order: a SNAPSHOT is the build just before the
+// release). A bare single letter ("a", "b", "m") is deliberately NOT here:
+// in the products this format targets (ProFTPD 1.3.5b, OpenSSL 1.1.1m) a
+// single letter is a post-release patch level, not alpha/beta. Only a
+// letter followed by a number is a pre-release: see letterPreReleaseRank.
 var preReleaseRank = map[string]int{
-	"dev":     0,
-	"alpha":   1,
-	"beta":    2,
-	"pre":     3,
-	"preview": 3,
-	"rc":      4,
+	"dev":      0,
+	"alpha":    1,
+	"beta":     2,
+	"pre":      3,
+	"preview":  3,
+	"rc":       4,
+	"snapshot": 5,
+}
+
+// letterPreReleaseRank are the single letters that mean a pre-release
+// when a number follows them: a milestone ("9.0.0.M1", "11.0.0-M1", Tomcat)
+// or a beta ("2.0b1"). Cisco train notation ("15.2(4)M1") reuses the
+// letter M for a post-release rebuild, so it is exempt (see parseUpstream).
+var letterPreReleaseRank = map[string]int{
+	"b": 2,
+	"m": 3,
 }
 
 func parseUpstream(v string) []versionComponent {
 	v = strings.ToLower(strings.TrimSpace(v))
+	trainNotation := strings.ContainsAny(v, "()")
 	var out []versionComponent
 	for _, piece := range strings.FieldsFunc(v, func(r rune) bool { return !isAlnum(r) }) {
 		i := 0
 		for i < len(piece) && isDigitByte(piece[i]) {
 			i++
 		}
-		out = append(out, versionComponent{
+		c := versionComponent{
 			num:    stripLeadingZeros(piece[:i]),
 			suffix: splitAlnumRuns(piece[i:]),
-		})
+		}
+		c.pre, c.preRank = preRelease(c.suffix, trainNotation)
+		out = append(out, c)
 	}
 	return out
 }
 
+// preRelease reports whether suffix starts with a pre-release marker and
+// its rank among pre-releases.
+func preRelease(suffix []string, trainNotation bool) (bool, int) {
+	if len(suffix) == 0 {
+		return false, 0
+	}
+	if rank, ok := preReleaseRank[suffix[0]]; ok {
+		return true, rank
+	}
+	if rank, ok := letterPreReleaseRank[suffix[0]]; ok && !trainNotation && len(suffix) > 1 && isDigitByte(suffix[1][0]) {
+		return true, rank
+	}
+	return false, 0
+}
+
 func (c versionComponent) class() int {
-	if len(c.suffix) == 0 {
+	switch {
+	case len(c.suffix) == 0:
 		return classRelease
-	}
-	if _, ok := preReleaseRank[c.suffix[0]]; ok {
+	case c.pre:
 		return classPre
+	default:
+		return classPost
 	}
-	return classPost
 }
 
 func compareComponent(x, y versionComponent) int {
@@ -105,7 +139,7 @@ func compareComponent(x, y versionComponent) int {
 	case classRelease:
 		return 0
 	case classPre:
-		if c := sign(preReleaseRank[x.suffix[0]] - preReleaseRank[y.suffix[0]]); c != 0 {
+		if c := sign(x.preRank - y.preRank); c != 0 {
 			return c
 		}
 		return compareRuns(x.suffix[1:], y.suffix[1:])

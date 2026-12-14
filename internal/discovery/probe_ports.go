@@ -120,7 +120,7 @@ const maxClientFirstReply = 2048
 func probeByPort(ctx context.Context, addr string, r *PortResult) *ServiceInfo {
 	for _, pp := range portProbes {
 		if pp.port == r.Port {
-			return runPortProbe(ctx, addr, r, pp, probeBannerWait*2)
+			return runPortProbe(ctx, addr, pp, probeBannerWait*2)
 		}
 	}
 	return nil
@@ -138,14 +138,14 @@ func probeClientFirstAnyPort(ctx context.Context, addr string, r *PortResult) *S
 		if ctx.Err() != nil {
 			return nil
 		}
-		if si := runPortProbe(ctx, addr, r, pp, clientFirstAnyPortWait); si != nil {
+		if si := runPortProbe(ctx, addr, pp, clientFirstAnyPortWait); si != nil {
 			return si
 		}
 	}
 	return nil
 }
 
-func runPortProbe(ctx context.Context, addr string, r *PortResult, pp portProbe, wait time.Duration) *ServiceInfo {
+func runPortProbe(ctx context.Context, addr string, pp portProbe, wait time.Duration) *ServiceInfo {
 	conn, err := dialProbe(ctx, addr)
 	if err != nil {
 		return nil
@@ -160,9 +160,9 @@ func runPortProbe(ctx context.Context, addr string, r *PortResult, pp portProbe,
 	if n == 0 {
 		return nil
 	}
-	si := pp.identify(buf[:n])
-	if si != nil && r.Banner == "" {
-		r.Banner = trimBanner(firstLine(buf[:n]))
-	}
-	return si
+	// The reply answers our payload; it is not a greeting, so it is never
+	// recorded as the port's banner (a Redis INFO reply's first line is a
+	// RESP length prefix such as "$475"). The identification carries what
+	// it proved.
+	return pp.identify(buf[:n])
 }

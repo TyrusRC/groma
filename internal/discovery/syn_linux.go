@@ -20,9 +20,25 @@ import (
 // back to the connect scanner.
 var ErrSYNUnavailable = errors.New("SYN scan unavailable")
 
-// synSettle is how long to keep listening after the last probe for slow
-// replies.
+// synSettle is the shortest time to keep listening after a round's last
+// probe for slow replies (see synSettleFor).
 const synSettle = 1500 * time.Millisecond
+
+// synSettleFor sizes a round's reply wait from the measured RTT, like the
+// connect scanner's DialTimeoutForRTT: 4xRTT plus a margin, at least
+// synSettle, at most maxDialTimeout. A retry round waits twice as long
+// (capped at maxReprobeTimeout): its probes are the ones a slow or
+// rate-limiting path already dropped once.
+func synSettleFor(rtt time.Duration, retry bool) time.Duration {
+	d := synSettle
+	if rtt > 0 {
+		d = clampDuration(rttTimeoutMultiplier*rtt+rttTimeoutMargin, synSettle, maxDialTimeout)
+	}
+	if retry {
+		d = min(2*d, maxReprobeTimeout)
+	}
+	return d
+}
 
 // defaultSYNRate caps SYN probes per second, across every host, when no
 // --rate is set: a raw sender is otherwise limited only by the NIC, and an
@@ -126,6 +142,8 @@ func (s *Scanner) ScanSYN(ctx context.Context, host string, ports []int) ([]Port
 	}
 
 	sent := make([]bool, len(ports)) // at least one probe left the host
+	attempts := make([]int, len(ports))
+	answeredIn := make([]int, len(ports)) // round of the first answer
 	order := priorityOrder(ports)
 	var sendErr error
 	for round := 0; round <= s.Retries && sendErr == nil; round++ {
@@ -155,16 +173,24 @@ func (s *Scanner) ScanSYN(ctx context.Context, host string, ports []int) ([]Port
 				break
 			}
 			sent[i] = true
+			attempts[i]++
 		}
 		// Let replies to this round arrive before deciding what to retry.
 		select {
-		case <-time.After(synSettle):
+		case <-time.After(synSettleFor(s.RTT, round > 0)):
 		case <-ctx.Done():
 			sendErr = ctx.Err()
 		}
 		if sendErr == nil {
 			observeSYNRound(limiter, host, pending, sent, answered, results, round > 0, &mu)
 		}
+		mu.Lock()
+		for _, i := range pending {
+			if answered[i] && answeredIn[i] == 0 {
+				answeredIn[i] = round + 1
+			}
+		}
+		mu.Unlock()
 	}
 	// Stop routing replies before reading the results.
 	eng.demux.unregister(dst, srcPort)
@@ -180,6 +206,10 @@ func (s *Scanner) ScanSYN(ctx context.Context, host string, ports []int) ([]Port
 			results[i].Checked = ctx.Err() == nil && sendErr == nil && sent[i]
 			results[i].Filtered = results[i].Checked
 		}
+		// Attempts and Recovered mean what they do for the connect scan:
+		// probes sent, and an open answer only a re-probe drew out.
+		results[i].Attempts = attempts[i]
+		results[i].Recovered = results[i].Open && answeredIn[i] > 1
 	}
 
 	s.confirmOpen(ctx, host, results)
@@ -402,36 +432,53 @@ func (s *Scanner) confirmOpen(ctx context.Context, host string, results []PortRe
 			defer func() { <-sem }()
 			var r PortResult
 			for attempt := 0; attempt <= s.Retries; attempt++ {
-				r = s.scanOnce(ctx, host, results[i].Port)
+				r = s.scanOnce(ctx, host, results[i].Port, s.DialTimeout)
 				if r.Open {
 					break
 				}
 			}
 			if r.Open {
 				r.Stack = results[i].Stack // the confirming connect cannot see the SYN+ACK
+				r.Attempts, r.Recovered = results[i].Attempts, results[i].Recovered
 				results[i] = r
 				return
 			}
 			if ctx.Err() == nil {
-				results[i] = PortResult{Port: results[i].Port, Checked: true, Filtered: true}
+				results[i] = PortResult{Port: results[i].Port, Checked: true, Filtered: true, Attempts: results[i].Attempts}
 			}
 		}(i)
 	}
 	wg.Wait()
 }
 
+// resolveIPv4 returns host's IPv4 scan address: the pinned one when ctx
+// pins host (see WithPin), else a literal or a fresh lookup. An IPv4-mapped
+// IPv6 answer (/etc/hosts can give ::ffff:a.b.c.d) is unmapped: the replies
+// come from the plain IPv4 address and would never match it otherwise.
 func resolveIPv4(ctx context.Context, host string) (netip.Addr, error) {
+	if pin, ok := PinFrom(ctx); ok && sameHostName(host, pin.Name) {
+		if !pin.V4.IsValid() {
+			return netip.Addr{}, fmt.Errorf("%w: %s: %v", ErrSYNTargetUnsupported, host, errNoIPv4Pin)
+		}
+		return pin.V4, nil
+	}
 	if a, err := netip.ParseAddr(host); err == nil {
+		a = a.Unmap()
 		if !a.Is4() {
 			return netip.Addr{}, fmt.Errorf("%w: %s is not an IPv4 address", ErrSYNTargetUnsupported, host)
 		}
 		return a, nil
 	}
 	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
-	if err != nil || len(ips) == 0 {
+	if err != nil {
 		return netip.Addr{}, fmt.Errorf("%w: cannot resolve %s to IPv4", ErrSYNTargetUnsupported, host)
 	}
-	return ips[0], nil
+	for _, a := range ips {
+		if a = a.Unmap(); a.Is4() {
+			return a, nil
+		}
+	}
+	return netip.Addr{}, fmt.Errorf("%w: cannot resolve %s to IPv4", ErrSYNTargetUnsupported, host)
 }
 
 // localAddrFor returns the source address the kernel would use to reach dst

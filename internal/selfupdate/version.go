@@ -2,6 +2,7 @@ package selfupdate
 
 import (
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -39,6 +40,9 @@ func ParseVersion(s string) (Version, error) {
 	s = strings.TrimPrefix(s, "v")
 	s, _, _ = strings.Cut(s, "+")
 	core, pre, hasPre := strings.Cut(s, "-")
+	if hasPre && pseudoVersionSuffix.MatchString(pre) {
+		return Version{}, fmt.Errorf("version %q: Go pseudo-version (development build), not a release", raw)
+	}
 	parts := strings.Split(core, ".")
 	if len(parts) < 2 || len(parts) > 3 {
 		return Version{}, fmt.Errorf("version %q: want MAJOR.MINOR[.PATCH]", raw)
@@ -65,6 +69,12 @@ func ParseVersion(s string) (Version, error) {
 	}
 	return v, nil
 }
+
+// pseudoVersionSuffix matches the prerelease part of a Go module
+// pseudo-version ("v0.0.0-20240101120000-abcdef123456" and the
+// "vX.Y.Z-pre.0.<timestamp>-<rev>" forms), which `go install` of an untagged
+// commit records: such a build is a development build, never a release.
+var pseudoVersionSuffix = regexp.MustCompile(`(^|\.)[0-9]{14}-[0-9a-f]{12}$`)
 
 func parseNumeric(p string) (int, error) {
 	if p == "" || len(p) > 9 {

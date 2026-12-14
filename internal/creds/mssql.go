@@ -15,24 +15,27 @@ const mssqlDialTimeout = 5 * time.Second
 // using the TDS LOGIN7 packet (SQL authentication). Stops at the first
 // LOGINACK response. Windows/NTLM authentication is NOT implemented.
 func CheckMSSQL(ctx context.Context, host string, port int, attempts []Pair) (*Hit, error) {
-	attempts = normalizePairs(attempts)
+	attempts = capPerAccount(normalizePairs(attempts), maxAttemptsPerAccount)
 	addr := net.JoinHostPort(host, fmt.Sprintf("%d", port))
 	// Negative control: a random login must be refused, otherwise the
 	// server accepts anything and a "default" login proves nothing.
 	if len(attempts) > 0 {
-		accepted, err := tryMSSQLLogin(ctx, addr, "groma-"+randomToken(), randomToken())
+		accepted, lockedOut, err := tryMSSQLLogin(ctx, addr, negativeControlUser(), randomToken())
 		if err != nil {
 			return nil, fmt.Errorf("creds: mssql %s: %w", addr, err)
 		}
 		if accepted {
 			return nil, nil
 		}
+		if lockedOut {
+			return nil, fmt.Errorf("creds: mssql %s: %w", addr, ErrLockoutSuspected)
+		}
 	}
 	for i, p := range attempts {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		ok, err := tryMSSQLLogin(ctx, addr, p.User, p.Password)
+		ok, lockedOut, err := tryMSSQLLogin(ctx, addr, p.User, p.Password)
 		if err != nil {
 			return nil, fmt.Errorf("creds: mssql %s: %w", addr, err)
 		}
@@ -43,6 +46,11 @@ func CheckMSSQL(ctx context.Context, host string, port int, attempts []Pair) (*H
 			}
 			return &Hit{Service: "mssql", User: p.User, Password: pw}, nil
 		}
+		// A locked account (error 18486) is already locked: stop at once
+		// rather than keep failing against it.
+		if lockedOut {
+			return nil, fmt.Errorf("creds: mssql %s: %w", addr, ErrLockoutSuspected)
+		}
 		if i < len(attempts)-1 {
 			if err := sleepBetweenAttempts(ctx); err != nil {
 				return nil, err
@@ -52,34 +60,66 @@ func CheckMSSQL(ctx context.Context, host string, port int, attempts []Pair) (*H
 	return nil, nil
 }
 
-func tryMSSQLLogin(ctx context.Context, addr, user, password string) (bool, error) {
+// mssqlErrAccountLockedOut is SQL Server's "Login failed for user '%s'
+// because the account is currently locked out" error number.
+const mssqlErrAccountLockedOut = 18486
+
+func tryMSSQLLogin(ctx context.Context, addr, user, password string) (accepted, lockedOut bool, err error) {
 	conn, err := dialTCP(ctx, addr, mssqlDialTimeout)
 	if err != nil {
-		return false, fmt.Errorf("dialing: %w", err)
+		return false, false, fmt.Errorf("dialing: %w", err)
 	}
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(mssqlDialTimeout))
 
 	pkt := tdsLogin7Packet(user, password)
 	if _, err := conn.Write(pkt); err != nil {
-		return false, fmt.Errorf("sending LOGIN7: %w", err)
+		return false, false, fmt.Errorf("sending LOGIN7: %w", err)
 	}
 
 	// Read TDS response.
 	var hdr [8]byte
 	if _, err := mongoReadFull(conn, hdr[:]); err != nil {
-		return false, fmt.Errorf("reading TDS header: %w", err)
+		return false, false, fmt.Errorf("reading TDS header: %w", err)
 	}
 	length := int(binary.BigEndian.Uint16(hdr[2:4]))
 	if length < 8 || length > 65536 {
-		return false, nil
+		return false, false, nil
 	}
 	payload := make([]byte, length-8)
 	if _, err := mongoReadFull(conn, payload); err != nil {
-		return false, nil
+		return false, false, nil
 	}
+	if tdsHasErrorNumber(payload, mssqlErrAccountLockedOut) {
+		return false, true, nil
+	}
+	if tdsHasLoginAck(payload) {
+		return true, false, nil
+	}
+	return false, looksLikeLockout(tdsText(payload)), nil
+}
 
-	return tdsHasLoginAck(payload), nil
+// tdsHasErrorNumber reports whether a response carries an ERROR token
+// (0xAA, 2-byte length, 4-byte little-endian number, ...) for number.
+func tdsHasErrorNumber(payload []byte, number uint32) bool {
+	for i := 0; i+7 <= len(payload); i++ {
+		if payload[i] == 0xAA && binary.LittleEndian.Uint32(payload[i+3:i+7]) == number {
+			return true
+		}
+	}
+	return false
+}
+
+// tdsText approximates a response's UTF-16LE message text as ASCII (zero
+// bytes dropped), enough to match lockout markers such as "too many".
+func tdsText(payload []byte) string {
+	ascii := make([]byte, 0, len(payload))
+	for _, b := range payload {
+		if b != 0 {
+			ascii = append(ascii, b)
+		}
+	}
+	return string(ascii)
 }
 
 // tdsLogin7Packet builds a TDS 7.4 LOGIN7 packet for SQL authentication.

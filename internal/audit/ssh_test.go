@@ -310,3 +310,14 @@ func TestDialHonoursContextDuringHandshake(t *testing.T) {
 		t.Errorf("Dial ignored context cancellation during the handshake (took %v)", elapsed)
 	}
 }
+
+// A password must never be offered over a connection whose host key is not
+// verified: Dial drops it, so password-only credentials are refused and the dial fails before any connection is made.
+func TestDialRefusesPasswordWithoutHostKeyVerification(t *testing.T) {
+	t.Setenv("SSH_AUTH_SOCK", "")
+	_, err := Dial(context.Background(), "127.0.0.1", Credentials{User: "svc", Password: "hunter2"},
+		Options{Port: 1, InsecureSkipHostKeyVerify: true})
+	if err == nil || !strings.Contains(err.Error(), "refusing SSH password") {
+		t.Fatalf("Dial with password + insecure host key = %v, want no-credentials refusal", err)
+	}
+}

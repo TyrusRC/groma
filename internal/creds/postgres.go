@@ -29,7 +29,7 @@ func CheckPostgres(ctx context.Context, host string, port int, attempts []Pair) 
 	// real finding and is reported by the loop below.
 	var guard lockoutGuard
 	if len(attempts) > 0 {
-		accepted, trustAuth, unsupported, throttled, err := tryPostgresLogin(ctx, addr, attempts[0].User, randomToken())
+		accepted, trustAuth, unsupported, throttled, err := tryPostgresLogin(ctx, addr, negativeControlUser(), randomToken())
 		if err != nil {
 			return nil, fmt.Errorf("creds: postgres %s: %w", addr, err)
 		}

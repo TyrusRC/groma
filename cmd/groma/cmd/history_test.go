@@ -347,3 +347,20 @@ func TestRecordAndNotifyUsesLegacyKeyBaseline(t *testing.T) {
 		t.Fatalf("legacy-key scan not used as baseline: %+v", hc.bodies)
 	}
 }
+
+func TestWarnIncomparableFlagsTargetAndOptionMismatch(t *testing.T) {
+	at := time.Now()
+	a := history.NewEntry(hreport(at), "opts-a", false)
+	b := history.NewEntry(hreport(at.Add(time.Minute)), "opts-a", false)
+	var buf bytes.Buffer
+	warnIncomparable(&buf, a, b)
+	if buf.Len() != 0 {
+		t.Fatalf("same targets and options must not warn, got %q", buf.String())
+	}
+	other := reporting.NewReport([]string{"10.0.0.2"}, nil, time.Second)
+	c := history.NewEntry(other, "opts-b", false)
+	warnIncomparable(&buf, a, c)
+	if !strings.Contains(buf.String(), "different targets") || !strings.Contains(buf.String(), "different scan options") {
+		t.Fatalf("want target and option warnings, got %q", buf.String())
+	}
+}

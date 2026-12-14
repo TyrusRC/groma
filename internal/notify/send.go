@@ -205,7 +205,31 @@ func resolve(ctx context.Context, lookup func(context.Context, string) ([]netip.
 var (
 	metadataAlibaba = netip.MustParseAddr("100.100.100.200")
 	ulaPrefix       = netip.MustParsePrefix("fc00::/7") // includes fd00::/8
+	nat64Prefix     = netip.MustParsePrefix("64:ff9b::/96")
+	sixToFourPrefix = netip.MustParsePrefix("2002::/16")
+	v4CompatPrefix  = netip.MustParsePrefix("::/96")
 )
+
+// embeddedIPv4 extracts the IPv4 address carried inside an IPv6 transition
+// form — NAT64 (64:ff9b::a.b.c.d), 6to4 (2002:aabb:ccdd::) and the
+// deprecated IPv4-compatible ::a.b.c.d — which a dual-stack host or a NAT64
+// gateway can route straight to that IPv4 destination. IPv4-mapped
+// addresses are handled by Unmap.
+func embeddedIPv4(ip netip.Addr) (netip.Addr, bool) {
+	if !ip.Is6() || ip.Is4In6() {
+		return netip.Addr{}, false
+	}
+	b := ip.As16()
+	switch {
+	case nat64Prefix.Contains(ip):
+		return netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}), true
+	case sixToFourPrefix.Contains(ip):
+		return netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]}), true
+	case v4CompatPrefix.Contains(ip) && !ip.IsLoopback() && !ip.IsUnspecified():
+		return netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}), true
+	}
+	return netip.Addr{}, false
+}
 
 // checkAddr is the SSRF guard applied to every resolved address. Link-local
 // (cloud metadata at 169.254.169.254), ULA, unspecified and multicast are
@@ -213,6 +237,13 @@ var (
 // so a public name cannot be pointed at local services.
 func checkAddr(ip netip.Addr, allowLoopback bool) error {
 	ip = ip.Unmap()
+	if v4, ok := embeddedIPv4(ip); ok {
+		// Never loopback: --webhook-insecure loopback is for a URL that
+		// names localhost, not a transition address that hides it.
+		if err := checkAddr(v4, false); err != nil {
+			return fmt.Errorf("IPv6 transition address embeds %s: %w", v4, err)
+		}
+	}
 	switch {
 	case ip.IsLoopback():
 		if allowLoopback {

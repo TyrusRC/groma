@@ -5,6 +5,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -82,26 +83,45 @@ type sarifText struct {
 // "network://host:port" location — SARIF only requires a URI string,
 // not a real repository path.
 func (r *Report) WriteSARIF(w io.Writer) error {
-	ruleIndex := make(map[string]bool)
+	ids := sarifRuleIDs(r.Findings)
+	ruleIndex := make(map[string]int)
+	maxCVSS := make(map[string]float64)
 	rules := make([]sarifRule, 0)
 	results := make([]sarifResult, 0, len(r.Findings))
 
 	for _, f := range r.Findings {
-		id := ruleID(f.Type)
-		if !ruleIndex[id] {
-			ruleIndex[id] = true
+		id := ids[f.Type]
+		if _, ok := ruleIndex[id]; !ok {
+			ruleIndex[id] = len(rules)
 			rules = append(rules, newSARIFRule(id, f))
+		}
+		if f.CVSS > maxCVSS[id] {
+			maxCVSS[id] = f.CVSS
 		}
 		results = append(results, newSARIFResult(id, f))
 	}
+	// GitHub code scanning reads security-severity from the rule, not the
+	// result: use the worst CVSS seen for the rule so its alert severity
+	// reflects the most severe instance.
+	for id, score := range maxCVSS {
+		rule := &rules[ruleIndex[id]]
+		if rule.Properties == nil {
+			rule.Properties = map[string]any{}
+		}
+		rule.Properties["security-severity"] = strconv.FormatFloat(score, 'f', 1, 64)
+	}
 
+	version := r.ToolVersion
+	if version == "" {
+		version = reportVersion
+	}
 	doc := sarifLog{
 		Schema:  sarifSchema,
 		Version: "2.1.0",
 		Runs: []sarifRun{{
 			Tool: sarifTool{Driver: sarifDriver{
 				Name:           toolName,
-				Version:        reportVersion,
+				Version:        version,
 				InformationURI: informationURI,
 				Rules:          rules,
 			}},
@@ -112,6 +132,35 @@ func (r *Report) WriteSARIF(w io.Writer) error {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	return enc.Encode(doc)
+}
+
+// sarifRuleIDs maps each distinct finding type to a SARIF rule id. ruleID
+// is lossy ("open_port" and "Open Port" both slugify to "open-port"), so a
+// type whose slug is already taken by a different type gets a numeric
+// suffix: one rule id always means exactly one finding type. Types are
+// assigned in sorted order so ids are stable across runs.
+func sarifRuleIDs(findings core.Findings) map[string]string {
+	types := make([]string, 0)
+	seenType := make(map[string]bool)
+	for _, f := range findings {
+		if !seenType[f.Type] {
+			seenType[f.Type] = true
+			types = append(types, f.Type)
+		}
+	}
+	sort.Strings(types)
+	ids := make(map[string]string, len(types))
+	taken := make(map[string]bool, len(types))
+	for _, t := range types {
+		base := ruleID(t)
+		id := base
+		for n := 2; taken[id]; n++ {
+			id = base + "-" + strconv.Itoa(n)
+		}
+		taken[id] = true
+		ids[t] = id
+	}
+	return ids
 }
 
 func newSARIFRule(id string, f *core.Finding) sarifRule {

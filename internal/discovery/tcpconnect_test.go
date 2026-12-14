@@ -190,7 +190,8 @@ func TestScanRecoversOpenPortsUnderPacketLoss(t *testing.T) {
 
 	run := func(retries int) (found int) {
 		ln := &lossyNet{attempts: map[int]int{}, open: isOpen, lossPct: 30}
-		sc := &Scanner{BannerWait: time.Millisecond, Concurrency: 64, Retries: retries}
+		// Re-probe every timed-out port: this test pins exactness, not the cap.
+		sc := &Scanner{BannerWait: time.Millisecond, Concurrency: 64, Retries: retries, ReprobeCap: total}
 		sc.dialFunc = ln.dial
 		results, err := sc.Scan(context.Background(), "h", ports)
 		if err != nil {

@@ -292,7 +292,7 @@ func TestPrepareAndFinishAutopilot(t *testing.T) {
 	scanPorts, scanFast, scanPing, scanScanType, scanTimeout, scanConcurrency, scanHostConcurrency, scanRate, verbose = "", false, false, "auto", 5*time.Minute, 0, 0, 0, false
 	rawSocketsAvailable = func() bool { return false }
 	sampled := 0
-	rttSampler = func(context.Context, []string, *discovery.RateLimiter) time.Duration {
+	rttSampler = func(context.Context, []string) time.Duration {
 		sampled++
 		return 2 * time.Millisecond
 	}
@@ -302,8 +302,12 @@ func TestPrepareAndFinishAutopilot(t *testing.T) {
 		hosts[i] = fmt.Sprintf("10.0.%d.%d", i/250, i%250+1)
 	}
 	p := prepareAutopilot(context.Background(), testScanCommand(t, nil), hosts)
-	if p.Strategy != plan.Staged || scanScanType != "connect" || activeAutopilot == nil || sampled != 1 {
-		t.Fatalf("plan=%s type=%s active=%v sampled=%d", p.Strategy, scanScanType, activeAutopilot != nil, sampled)
+	if p.Strategy != plan.Staged || scanScanType != "connect" || activeAutopilot == nil || sampled != 0 {
+		t.Fatalf("plan=%s type=%s active=%v sampled=%d (prepare must send nothing)", p.Strategy, scanScanType, activeAutopilot != nil, sampled)
+	}
+	finalizeAutopilot(context.Background(), hosts, scanBudget{})
+	if sampled != 1 {
+		t.Fatalf("finalize must sample the RTT once, got %d", sampled)
 	}
 	if rtt, ok := autopilotRTT(); !ok || rtt != 2*time.Millisecond {
 		t.Fatalf("RTT not reused: %v %v", rtt, ok)
@@ -358,7 +362,7 @@ func TestUnplannedScanKeepsHistoricalBehaviour(t *testing.T) {
 func TestDirectCounts(t *testing.T) {
 	out := map[string]*hostDiscovery{
 		"a": {portResults: []discovery.PortResult{{Checked: true, Open: true}}},
-		"b": {portResults: []discovery.PortResult{{Checked: true, Filtered: true}}, incomplete: true},
+		"b": {portResults: []discovery.PortResult{{Checked: true, Filtered: true}}, incomplete: true, silent: true},
 	}
 	c := directCounts([]string{"a", "b", "c"}, out)
 	if c.Hosts != 3 || c.DeepScanned != 2 || c.StillSilent != 1 || c.Incomplete != 2 {
@@ -391,7 +395,7 @@ func TestDiscoverPlannedDirectOnLoopback(t *testing.T) {
 	scanUDP, verbose = false, false
 	scanPorts, scanScanType, scanRate, scanConcurrency = fmt.Sprintf("%d,%d", port, closedPort(t)), "auto", 0, 0
 	rawSocketsAvailable = func() bool { return false }
-	rttSampler = func(context.Context, []string, *discovery.RateLimiter) time.Duration { return time.Millisecond }
+	rttSampler = func(context.Context, []string) time.Duration { return time.Millisecond }
 
 	hosts := []string{"127.0.0.1"}
 	prepareAutopilot(context.Background(), testScanCommand(t, map[string]string{"ports": scanPorts}), hosts)

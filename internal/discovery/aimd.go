@@ -57,9 +57,7 @@ const (
 	aimdMaxRateConnect = 100000
 	aimdInterval       = 250 * time.Millisecond
 	aimdMinSamples     = 64
-	// aimdConnectWarmup covers the scanner's longest dial timeout.
-	aimdConnectWarmup = 3*time.Second + aimdInterval
-	aimdDecrease      = 0.5
+	aimdDecrease       = 0.5
 	// A window whose timeout (or reset) share rises this far above the
 	// running baseline, and past aimdSpikeFloor, is a spike: the path or a
 	// defence started dropping/resetting us, not a host that always filters.
@@ -100,7 +98,9 @@ func DefaultAIMDConfig(concurrency int, rtt time.Duration, syn bool) AIMDConfig 
 	}
 	initial := float64(concurrency) / eff.Seconds()
 	initial = clampRate(initial, aimdMinRate, maxRate)
-	warmup := aimdConnectWarmup
+	// A connect scan's first timeouts arrive one dial timeout after its
+	// first probes: keep them out of the baseline.
+	warmup := DialTimeoutForRTT(rtt) + aimdInterval
 	if syn {
 		warmup = 0 // SYN outcomes are reported per settled round
 	}

@@ -2,7 +2,9 @@ package discovery
 
 import (
 	"bytes"
+	"crypto/sha256"
 	_ "embed"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -310,4 +312,47 @@ func services() *serviceDB {
 func ServicesFileError() error {
 	services()
 	return activeDBErr
+}
+
+// RuleDataHash is a hex SHA-256 over the rule data that decides how services
+// and applications are identified: the embedded services.yaml and apps.yaml,
+// and the GROMA_SERVICES_FILE overlay's content (or a marker when it is
+// unset, unreadable or over the size limit). A resume checkpoint written
+// under other rules must not be reused.
+func RuleDataHash() string {
+	h := sha256.New()
+	for _, part := range [][]byte{builtinServicesYAML, builtinAppsYAML} {
+		fmt.Fprintf(h, "%d\x00", len(part))
+		h.Write(part)
+	}
+	switch path := os.Getenv(ServicesFileEnv); {
+	case path == "":
+		h.Write([]byte("overlay:none"))
+	default:
+		data, err := readLimited(path, maxServicesFileSize)
+		if err != nil {
+			fmt.Fprintf(h, "overlay:unreadable:%s", path)
+			break
+		}
+		fmt.Fprintf(h, "overlay:%d\x00", len(data))
+		h.Write(data)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// readLimited reads at most limit bytes of path; a larger file is an error.
+func readLimited(path string, limit int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("%s: larger than %d bytes", path, limit)
+	}
+	return data, nil
 }

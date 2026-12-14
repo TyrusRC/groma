@@ -100,6 +100,12 @@ func Dial(ctx context.Context, host string, creds Credentials, opts Options) (*s
 		return nil, fmt.Errorf("audit: host key verification: %w", err)
 	}
 
+	// Without host key verification a man-in-the-middle would receive a
+	// password in clear, so password authentication is never offered then.
+	passwordDropped := opts.InsecureSkipHostKeyVerify && creds.Password != ""
+	if passwordDropped {
+		creds.Password = ""
+	}
 	auths, closeAgent, err := authMethods(creds)
 	if err != nil {
 		return nil, fmt.Errorf("audit: %w", err)
@@ -107,6 +113,9 @@ func Dial(ctx context.Context, host string, creds Credentials, opts Options) (*s
 	// The agent is only consulted during the handshake below; holding its
 	// socket open for the life of the client leaked one fd per host.
 	defer closeAgent()
+	if len(auths) == 0 && passwordDropped {
+		return nil, fmt.Errorf("audit: refusing SSH password authentication without host key verification; use a key or verify host keys")
+	}
 	if len(auths) == 0 {
 		return nil, fmt.Errorf("audit: no credentials available (set GROMA_SSH_USER and either GROMA_SSH_PASSWORD, GROMA_SSH_KEY, or run an ssh-agent)")
 	}

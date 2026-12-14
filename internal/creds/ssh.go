@@ -32,7 +32,7 @@ func CheckSSH(ctx context.Context, host string, port int, attempts []Pair) (*Hit
 		return nil, nil
 	}
 	var guard lockoutGuard
-	accepted, throttled, err := sshTryLogin(ctx, addr, Pair{User: attempts[0].User, Password: randomToken()})
+	accepted, throttled, err := sshTryLogin(ctx, addr, Pair{User: negativeControlUser(), Password: randomToken()})
 	if err != nil {
 		return nil, err
 	}

@@ -28,6 +28,10 @@ type Change struct {
 	// NewlyKEV marks a finding that was not KEV-listed in the baseline and
 	// is now: exploitation in the wild was confirmed since the last scan.
 	NewlyKEV bool `json:"newly_kev,omitempty"`
+	// Escalated marks a finding whose severity rose since the baseline
+	// (e.g. Medium -> Critical). It is treated as new by --fail-on-new and
+	// the new-high webhook trigger: a worse risk is a new risk.
+	Escalated bool `json:"escalated,omitempty"`
 }
 
 // Diff is the difference between a baseline scan and a newer one.
@@ -39,10 +43,17 @@ type Diff struct {
 }
 
 // findingKey identifies "the same issue at the same place" across scans.
-// Banner/evidence text is deliberately excluded so a version bump of the
-// same finding does not read as one resolved plus one new.
+// It must match core's Dedup key: banner/evidence text is excluded so a
+// version bump of a network finding does not read as one resolved plus one
+// new, but local (credentialed-audit) findings have no port, so Product and
+// Version are part of the key — otherwise two installed packages sharing a
+// finding type would collapse and one would be silently dropped.
 func findingKey(f *core.Finding) string {
-	return fmt.Sprintf("%s|%d|%s|%s", f.Host, f.Port, f.Protocol, f.Type)
+	key := fmt.Sprintf("%s|%d|%s|%s", f.Host, f.Port, f.Protocol, f.Type)
+	if f.Protocol == "local" {
+		key += "|" + f.Product + "|" + f.Version
+	}
+	return key
 }
 
 // Compare diffs two reports: findings only in next are New, only in prev
@@ -67,9 +78,10 @@ func Compare(prev, next *Report) *Diff {
 			continue
 		}
 		newlyKEV := kevComparable && f.KEV && !o.KEV
+		escalated := f.Severity.Rank() < o.Severity.Rank()
 		switch {
 		case o.Severity != f.Severity || newlyKEV:
-			d.Changed = append(d.Changed, Change{Old: o, New: f, NewlyKEV: newlyKEV})
+			d.Changed = append(d.Changed, Change{Old: o, New: f, NewlyKEV: newlyKEV, Escalated: escalated})
 		default:
 			d.Unchanged++
 		}
@@ -91,12 +103,13 @@ func Compare(prev, next *Report) *Diff {
 	return d
 }
 
-// GateCandidates returns the findings --fail-on-new should consider: every
-// new finding plus every finding newly listed in CISA KEV.
+// GateCandidates returns the findings --fail-on-new and the webhook triggers
+// should consider: every new finding plus every finding newly listed in
+// CISA KEV or whose severity escalated since the baseline.
 func (d *Diff) GateCandidates() core.Findings {
 	out := append(core.Findings{}, d.New...)
 	for _, c := range d.Changed {
-		if c.NewlyKEV {
+		if c.NewlyKEV || c.Escalated {
 			out = append(out, c.New)
 		}
 	}
@@ -131,6 +144,9 @@ func (d *Diff) WriteText(w io.Writer) error {
 			kev := ""
 			if c.NewlyKEV {
 				kev = "  [now in CISA KEV]"
+			}
+			if c.Escalated {
+				kev += "  [escalated]"
 			}
 			fmt.Fprintf(w, "  %s:%d  %s -> %s  %s%s\n", sanitizeInline(c.New.Host), c.New.Port, severityLabel(c.Old.Severity), severityLabel(c.New.Severity), sanitizeInline(c.New.Title), kev)
 		}

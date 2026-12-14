@@ -78,6 +78,14 @@ var ErrNotFound = errors.New("not found (HTTP 404)")
 // ErrLocked reports that another update holds the install lock.
 var ErrLocked = errors.New("another update is in progress")
 
+// ErrUnsigned is returned when no signing key is available and unsigned
+// installs were not explicitly allowed: updates fail closed.
+var ErrUnsigned = errors.New("refusing to install an unsigned check bundle: no ed25519 signing key is available (--pubkey or " + EnvPubKey + ", or a release build with the key embedded)")
+
+// ErrDowngrade is returned when a bundle's signed VERSION is older than the
+// installed one and downgrades were not allowed.
+var ErrDowngrade = errors.New("refusing to downgrade the check bundle")
+
 // signerFileName records, inside an installed set, the hex ed25519 key its
 // signature was verified against, so SkipIfCurrent never treats a set that
 // was installed unsigned as satisfying a signing requirement.
@@ -87,10 +95,19 @@ const signerFileName = ".groma-signer"
 type Options struct {
 	URL       string            // https URL of the bundle; "" = DefaultURL
 	SHA256    string            // expected hex digest; "" = fetch <URL>.sha256
-	PublicKey ed25519.PublicKey // if set, <URL>.sig must verify
-	DataDir   string            // groma data dir; checks go to DataDir/checks
-	Client    *http.Client      // nil = a client with sane timeouts
-	Now       func() time.Time
+	PublicKey ed25519.PublicKey // <URL>.sig must verify; required unless AllowUnsigned
+	// AllowUnsigned permits an install without a signing key (an explicit
+	// operator opt-in; the default fails closed with ErrUnsigned).
+	AllowUnsigned bool
+	// IsOlder reports whether bundle version candidate precedes installed.
+	// When set and both versions parse, an older bundle is refused with
+	// ErrDowngrade unless AllowDowngrade. VERSION lives inside the archive,
+	// so with a key it is covered by the signature.
+	IsOlder        func(candidate, installed string) (older, comparable bool)
+	AllowDowngrade bool
+	DataDir        string       // groma data dir; checks go to DataDir/checks
+	Client         *http.Client // nil = a client with sane timeouts
+	Now            func() time.Time
 	// SkipIfCurrent skips the download when the published digest equals
 	// the installed set's (and, with a key, that set was verified with the
 	// same key); the Result then has Unchanged set.
@@ -136,7 +153,7 @@ func validateURL(raw string) (*url.URL, error) {
 		return nil, fmt.Errorf("bundle URL: %w", err)
 	}
 	if u.Scheme != "https" || u.Host == "" {
-		return nil, fmt.Errorf("bundle URL %q: only https:// URLs are allowed", raw)
+		return nil, fmt.Errorf("bundle URL %q: only https:// URLs are allowed", RedactURL(raw))
 	}
 	if u.User != nil {
 		return nil, fmt.Errorf("bundle URL: credentials in the URL are not allowed")
@@ -175,21 +192,21 @@ func fetch(ctx context.Context, client *http.Client, rawURL string, limit int64)
 	req.Header.Set("User-Agent", downloadUserAgent)
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("downloading %s: %w", rawURL, err)
+		return nil, fmt.Errorf("downloading %s: %w", RedactURL(rawURL), err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
-		return nil, fmt.Errorf("downloading %s: %w", rawURL, ErrNotFound)
+		return nil, fmt.Errorf("downloading %s: %w", RedactURL(rawURL), ErrNotFound)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("downloading %s: HTTP %d", rawURL, resp.StatusCode)
+		return nil, fmt.Errorf("downloading %s: HTTP %d", RedactURL(rawURL), resp.StatusCode)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
-		return nil, fmt.Errorf("downloading %s: %w", rawURL, err)
+		return nil, fmt.Errorf("downloading %s: %w", RedactURL(rawURL), err)
 	}
 	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("downloading %s: larger than %d bytes", rawURL, limit)
+		return nil, fmt.Errorf("downloading %s: larger than %d bytes", RedactURL(rawURL), limit)
 	}
 	return data, nil
 }
@@ -231,6 +248,9 @@ func Update(ctx context.Context, opts Options) (*Result, error) {
 	}
 	if _, err := validateURL(bundleURL); err != nil {
 		return nil, err
+	}
+	if len(opts.PublicKey) == 0 && !opts.AllowUnsigned {
+		return nil, ErrUnsigned
 	}
 	client := opts.Client
 	if client == nil {
@@ -280,9 +300,9 @@ func Update(ctx context.Context, opts Options) (*Result, error) {
 
 	return installArchive(opts.DataDir, archive, checks.BundleManifest{
 		SHA256:      gotDigest,
-		Source:      redact(bundleURL),
+		Source:      RedactURL(bundleURL),
 		InstalledAt: now().UTC(),
-	}, opts.PublicKey)
+	}, opts.PublicKey, downgradeGuard(opts))
 }
 
 // expectedDigest returns the pinned digest, or the one published in the
@@ -311,13 +331,17 @@ func installedMatching(dataDir, digest string, pub ed25519.PublicKey) *checks.Bu
 	if err != nil || m == nil || subtle.ConstantTimeCompare([]byte(m.SHA256), []byte(digest)) != 1 {
 		return nil
 	}
-	if len(pub) > 0 {
-		raw, err := os.ReadFile(filepath.Join(dir, signerFileName))
-		if err != nil || strings.TrimSpace(string(raw)) != hex.EncodeToString(pub) {
-			return nil
-		}
+	if len(pub) > 0 && !signedBy(dir, pub) {
+		return nil
 	}
 	return m
+}
+
+// signedBy reports whether the installed set in dir records that its
+// signature was verified against pub.
+func signedBy(dir string, pub ed25519.PublicKey) bool {
+	raw, err := os.ReadFile(filepath.Join(dir, signerFileName))
+	return err == nil && strings.TrimSpace(string(raw)) == hex.EncodeToString(pub)
 }
 
 // Status is the outcome of a dry-run Check.
@@ -372,17 +396,37 @@ func WaitUnlocked(dataDir string, timeout time.Duration) bool {
 	}
 }
 
-func redact(raw string) string {
+// RedactURL drops the query, fragment and any password from a URL before
+// it is shown or stored: a query may carry a token.
+func RedactURL(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil {
-		return ""
+		return "<invalid URL>"
 	}
-	u.RawQuery, u.Fragment = "", ""
-	return u.String()
+	u.RawQuery, u.ForceQuery, u.Fragment = "", false, ""
+	return u.Redacted()
+}
+
+// downgradeGuard returns the check installArchive applies to the new
+// bundle's version against the installed one, or nil.
+func downgradeGuard(opts Options) func(dataDir, candidate string) error {
+	if opts.IsOlder == nil || opts.AllowDowngrade {
+		return nil
+	}
+	return func(dataDir, candidate string) error {
+		m, err := checks.ReadBundleManifest(filepath.Join(dataDir, currentDirName))
+		if err != nil || m == nil {
+			return nil
+		}
+		if older, ok := opts.IsOlder(candidate, m.Version); ok && older {
+			return fmt.Errorf("%w: bundle %s is older than the installed %s (pass --force to allow)", ErrDowngrade, candidate, m.Version)
+		}
+		return nil
+	}
 }
 
 // installArchive extracts into a staging dir, validates, and swaps it in.
-func installArchive(dataDir string, archive []byte, manifest checks.BundleManifest, signer ed25519.PublicKey) (*Result, error) {
+func installArchive(dataDir string, archive []byte, manifest checks.BundleManifest, signer ed25519.PublicKey, guard func(dataDir, candidate string) error) (*Result, error) {
 	if err := os.MkdirAll(dataDir, dirPerm); err != nil {
 		return nil, err
 	}
@@ -418,6 +462,11 @@ func installArchive(dataDir string, archive []byte, manifest checks.BundleManife
 	}
 	manifest.Count = len(loaded)
 	manifest.Version = readVersion(staging, manifest.SHA256)
+	if guard != nil {
+		if err := guard(dataDir, manifest.Version); err != nil {
+			return nil, err
+		}
+	}
 	raw, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
 		return nil, err
@@ -475,7 +524,10 @@ func readVersion(dir, digest string) string {
 }
 
 // Rollback swaps the installed check set with the previous one.
-func Rollback(dataDir string) (*checks.BundleManifest, error) {
+// When pub is set, the previous set must have been verified against pub
+// at install time; a set without that proof is restored only with
+// allowUnsigned. Without pub and without allowUnsigned it fails closed.
+func Rollback(dataDir string, pub ed25519.PublicKey, allowUnsigned bool) (*checks.BundleManifest, error) {
 	unlock, err := lock(dataDir)
 	if err != nil {
 		return nil, err
@@ -486,6 +538,14 @@ func Rollback(dataDir string) (*checks.BundleManifest, error) {
 	swap := filepath.Join(dataDir, rollbackSwapName)
 	if _, err := os.Lstat(previous); err != nil {
 		return nil, fmt.Errorf("no previous check set to roll back to")
+	}
+	if !allowUnsigned {
+		if len(pub) == 0 {
+			return nil, ErrUnsigned
+		}
+		if !signedBy(previous, pub) {
+			return nil, fmt.Errorf("the previous check set was not verified with the configured signing key; refusing to roll back (pass --allow-unsigned to override)")
+		}
 	}
 	if _, err := checks.LoadChecks(previous); err != nil {
 		return nil, fmt.Errorf("previous check set no longer loads, refusing to roll back: %w", err)

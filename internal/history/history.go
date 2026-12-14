@@ -440,13 +440,21 @@ func (s *Store) ForTargets(targets []string) ([]*Entry, error) {
 }
 
 // LatestFor is Latest for a set of target specs, falling back to the legacy
-// key when nothing is stored under the normalized one.
-func (s *Store) LatestFor(targets []string, includeIncomplete bool) (*Entry, error) {
+// key when nothing is stored under the normalized one. When optionsDigest is
+// set only scans run with the same options qualify: a baseline scanned with
+// other ports or checks would read every finding outside the overlap as new
+// or resolved, firing spurious --fail-on-new gates and new-high webhooks.
+// Entries saved before options were recorded (empty digest) still qualify,
+// so upgrading does not orphan the existing baseline.
+func (s *Store) LatestFor(targets []string, optionsDigest string, includeIncomplete bool) (*Entry, error) {
 	es, err := s.ForTargets(targets)
 	if err != nil {
 		return nil, err
 	}
 	for i := len(es) - 1; i >= 0; i-- {
+		if optionsDigest != "" && es[i].OptionsDigest != "" && es[i].OptionsDigest != optionsDigest {
+			continue
+		}
 		if includeIncomplete || !es[i].Incomplete {
 			return es[i], nil
 		}

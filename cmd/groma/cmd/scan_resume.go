@@ -16,6 +16,7 @@ import (
 
 	"github.com/TyrusRC/groma/internal/checks"
 	"github.com/TyrusRC/groma/internal/core"
+	"github.com/TyrusRC/groma/internal/creds"
 	"github.com/TyrusRC/groma/internal/discovery"
 )
 
@@ -24,11 +25,14 @@ import (
 // service observations for NVD and the open-port results for distro
 // detection — so a resumed host behaves exactly like a freshly scanned one.
 type hostRecord struct {
-	Signature    string                 `json:"signature"`
-	Host         string                 `json:"host"`
-	Findings     core.Findings          `json:"findings"`
-	Observations []checks.Observation   `json:"observations"`
-	PortResults  []discovery.PortResult `json:"port_results"`
+	Signature    string               `json:"signature"`
+	Host         string               `json:"host"`
+	Findings     core.Findings        `json:"findings"`
+	Observations []checks.Observation `json:"observations"`
+	// PortResults holds the open ports only; PortCounts tallies the rest
+	// (format v4: older records listed every swept port).
+	PortResults []discovery.PortResult `json:"port_results"`
+	PortCounts  *portCounts            `json:"port_counts,omitempty"`
 	// Inventory is the credentialed audit's package list, kept so a resumed
 	// host still contributes to a CycloneDX SBOM. Absent in older
 	// checkpoints and for hosts that were not audited.
@@ -70,17 +74,32 @@ func hashBytes(data []byte) string {
 // The --intel options are deliberately absent: KEV/EPSS enrichment runs
 // once over the whole scan after per-host records are restored, so it
 // never changes what a checkpointed host record contains.
+//
+// The service and application rule data (the embedded services.yaml and
+// apps.yaml plus any GROMA_SERVICES_FILE overlay) is in it by content hash,
+// and the operator's SNMP communities only as a salted hash: a different
+// rule set or community list identifies services differently.
 func scanSignature() string {
-	return fmt.Sprintf("v3|ports=%s|fast=%t|type=%s|udp=%t|creds=%t|tls=%t|sshalgos=%t"+
+	return fmt.Sprintf("v4|ports=%s|fast=%t|type=%s|udp=%t|creds=%t|tls=%t|sshalgos=%t"+
 		"|checks=%s|checkset=%s|compliance=%s|policy=%s"+
 		"|sshaudit=%t|sshport=%d|sshkh=%s|sshinsecure=%t"+
 		"|winrm=%t|winrmhttp=%t|winrminsecure=%t|winrmport=%d|credscope=%s|appprobe=%t"+
-		"|safe=%t|auth=%s",
+		"|safe=%t|auth=%s|rules=%s|snmp=%s",
 		scanPorts, scanFast, scanScanType, scanUDP, scanCheckDefaultCreds, scanTLSCheck, scanSSHAlgos,
 		scanChecksDir, scanCheckSetHash, scanCompliancePath, scanPolicyHash,
 		scanSSHAudit, scanSSHPort, scanSSHKnownHosts, scanSSHInsecureHostKey,
 		scanWinRM, scanWinRMHTTP, scanWinRMInsecure, scanWinRMPort, scanCredScope, appProbeEnabled(),
-		scanSafe, activeCreds.fingerprint())
+		scanSafe, activeCreds.fingerprint(), discovery.RuleDataHash(), snmpCommunityHash(os.Getenv(creds.SNMPCommunityEnv)))
+}
+
+// snmpCommunityHash identifies the operator's SNMP community setting in the
+// signature without writing it down: "none" when unset, else a short
+// domain-separated SHA-256 of the value. Never the value itself.
+func snmpCommunityHash(v string) string {
+	if strings.TrimSpace(v) == "" {
+		return "none"
+	}
+	return hashBytes([]byte("groma-snmp-community\x00" + v))[:16]
 }
 
 // checkpointTarget is where the running scan records finished hosts: an
@@ -301,13 +320,18 @@ func readCheckpoint(path, sig string) (map[string]*hostRecord, int, error) {
 		}
 		done[rec.Host] = &rec
 	}
+	if err := sc.Err(); err != nil {
+		// Keep what was read: the hosts past the bad line are scanned again.
+		fmt.Fprintf(os.Stderr, "groma: WARNING: resume: checkpoint %s read only in part (%v); the hosts after that point will be scanned again\n", path, err)
+	}
 	return done, skipped, nil
 }
 
 // add records a finished host. Errors are reported but never abort the scan:
 // losing a checkpoint costs only a re-scan of that host.
 func (cp *checkpoint) add(host string, findings core.Findings, hd *hostDiscovery) {
-	rec := hostRecord{Signature: cp.sig, Host: host, Findings: findings, Observations: hd.observations, PortResults: hd.portResults, Inventory: hd.inventory}
+	counts := hd.counts
+	rec := hostRecord{Signature: cp.sig, Host: host, Findings: findings, Observations: hd.observations, PortResults: openPortsOnly(hd.portResults), PortCounts: &counts, Inventory: hd.inventory}
 	line, err := json.Marshal(rec)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "groma: --resume: cannot record %s: %v\n", host, err)
@@ -318,6 +342,18 @@ func (cp *checkpoint) add(host string, findings core.Findings, hd *hostDiscovery
 	if _, err := cp.f.Write(append(line, '\n')); err != nil {
 		fmt.Fprintf(os.Stderr, "groma: --resume: cannot record %s: %v\n", host, err)
 	}
+}
+
+// openPortsOnly returns the open entries of results (already the case once
+// a host's discovery has compacted them).
+func openPortsOnly(results []discovery.PortResult) []discovery.PortResult {
+	out := make([]discovery.PortResult, 0, len(results))
+	for _, r := range results {
+		if r.Open {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 func (cp *checkpoint) close() { _ = cp.f.Close() }

@@ -103,9 +103,12 @@ behind every choice. The rules:
 - **Pacing.** Adaptive: the rate starts from the measured round-trip time and
   connection budget, climbs while no loss is seen and halves when timeouts or
   RSTs spike or local resources run short. Each host is paced on its own
-  share. The dial timeout follows the measured RTT. The same limiter and
-  connection budget cover everything after the sweep too: service probes,
-  TLS/SSH/SMB inspection and default-credential checks (TCP and SNMP).
+  share. The dial timeout follows the measured RTT: 4x RTT plus a margin, at
+  least 1 s, and at least 3.5 s on a path slower than 100 ms so the kernel's
+  SYN retransmits fit inside it (6 s cap; 3 s when the RTT is unknown). The
+  same limiter and connection budget cover everything after the sweep too:
+  service probes, TLS/SSH/SMB inspection and default-credential checks (TCP
+  and SNMP).
 - **Known-open ports that stop answering.** Some targets rate-limit or
   tarpit a source after the sweep's burst. A connection to a port the sweep
   found open that times out, is refused or is reset is retried twice (after
@@ -113,9 +116,16 @@ behind every choice. The rules:
   after a sweep that saw timeouts, phase 2 waits 3 s before reconnecting. When
   two known-open ports fail every attempt the host is recorded as gone dark,
   and later checks on it are tried once.
+- **Silent ports.** Ports whose dial timed out are re-probed after the sweep
+  with twice the timeout (3.5-8 s) at a quarter of the concurrency; past 2000
+  timed-out ports on a host only the highest-priority ones (well-known
+  first) are. `-v` reports ports a re-probe found. On a host that refuses
+  most ports, ports still silent afterwards are a `port-sweep` coverage gap;
+  on a host that drops most probes by policy they are simply filtered.
 - **Coverage gaps.** Any check that could not complete (a credential check
   whose connection failed, a port no service probe could reach, a TLS/SSH/SMB
-  inspection that never connected, a host that went dark) is printed as
+  inspection that never connected, a host that went dark, ports the sweep
+  could not settle) is printed as
   `groma: coverage: <host>: default-credentials ssh/4445 FAILED after 3
   attempts (timeout)`, listed in the text report and the JSON report's
   `coverage_gaps` array (`host`, `port`, `module`, `reason`, ...), reported as
@@ -522,7 +532,7 @@ groma update                  # checks + KEV/EPSS caches + "is there a newer gro
 groma update --check          # dry run: report what would change
 groma update --checks-only    # or --intel-only
 groma update --rollback       # restore the previous check set
-groma update --self --pubkey <ed25519-hex>   # also replace the binary (signed releases only)
+groma update --self           # also replace the binary (signed releases only)
 groma update-checks           # check bundle only (same as --checks-only)
 groma update-checks --url https://example.com/checks.tar.gz --sha256 <hex>
 ```
@@ -532,13 +542,18 @@ groma update-checks --url https://example.com/checks.tar.gz --sha256 <hex>
 updated, 1 when an item failed. A KEV/EPSS refresh failure is only a warning
 (the old cache is kept); the NVD cache is left alone (it is per-CVE and
 refreshed by scans). `--url`, `--sha256` and `--pubkey` apply to the check
-bundle as below; `--pubkey` also sets the binary signing key.
+bundle as below; `--pubkey` also sets the binary signing key. `--rollback`
+honours the signing key too: it restores the previous set only if that set
+was verified against the key (`--rollback` takes no `--url`/`--sha256`).
+`--self --check` is a dry run and works without a key.
 
 **Automatic updates.** `groma scan` refreshes the check bundle before loading
 checks when the last successful update is older than 24h (set
 `GROMA_AUTO_UPDATE_INTERVAL`, e.g. `12h`, minimum `1h`; after a failure it
 retries after 1h). It applies the same verification as `update-checks`
-(SHA-256, plus the signature when `GROMA_CHECKS_PUBKEY` is set), is
+(SHA-256 and the mandatory signature). A build without an embedded release
+key and without `GROMA_CHECKS_PUBKEY` refuses unsigned bundles: auto-update
+then prints one line (once per interval) and installs nothing. It is
 fail-open — a network or verification failure prints one warning line and
 the scan uses the installed/bundled checks — and is capped at 15 seconds. A
 missing release bundle (HTTP 404) counts as "no update". Once a day it also
@@ -554,8 +569,12 @@ loading, so it never sees a half-installed set.
 **Binary updates (`--self`).** groma downloads the release asset for its
 platform (`groma_<GOOS>_<GOARCH>`, `.exe` on Windows), checks its SHA-256
 (`<asset>.sha256`) and **requires** a valid ed25519 signature
-(`<asset>.sig`) against a key you configure with `--pubkey` or
-`GROMA_UPDATE_PUBKEY`. Without a key it refuses: a checksum published next
+(`<asset>.sig`) against the release key embedded in release builds, or a key
+you configure with `--pubkey` or `GROMA_UPDATE_PUBKEY`. The version recorded
+in the signed binary's build info must match the release tag and may not be
+older than the running version (no downgrade without `--force`); Go
+pseudo-versions (`v0.0.0-<timestamp>-<rev>`) count as development builds.
+Without a key it refuses: a checksum published next
 to the binary comes from the same place as the binary, so it only detects
 corruption, not a compromised release — use
 `go install github.com/TyrusRC/groma/cmd/groma@latest` instead. Prereleases
@@ -579,9 +598,17 @@ metadata comes from the GitHub releases API (override:
   `<url>.sha256` file. The sibling comes from the same origin, so it only
   catches corruption; pin `--sha256` from a trusted channel, or configure a
   signing key.
-- Authenticity: set `--pubkey` or `GROMA_CHECKS_PUBKEY` (ed25519, hex or
-  base64) and a valid detached signature `<url>.sig` (raw, hex or base64,
-  over the archive bytes) becomes mandatory.
+- Authenticity (mandatory, fail-closed): a valid detached ed25519 signature
+  `<url>.sig` (raw, hex or base64, over the archive bytes) against the key
+  embedded at build time
+  (`-X github.com/TyrusRC/groma/cmd/groma/cmd.defaultUpdatePubKey=<hex>`),
+  or `--pubkey` / `GROMA_CHECKS_PUBKEY` (hex or base64), which override it.
+  Until a key is embedded or provided, bundle updates are refused with a
+  clear message; the hidden `--allow-unsigned` flag is the explicit, unsafe
+  opt-out.
+- No downgrade: the bundle's `VERSION` (inside the signed archive) may not
+  be older than the installed set's unless `--force`, so an old signed
+  bundle cannot be replayed.
 - Extraction refuses absolute paths, `..`, symlinks, hard links and special
   files, and caps the archive (32 MiB), each file (1 MiB), the total
   (64 MiB) and the entry count (5000). Only `*.yaml`/`*.yml` and a top-level
@@ -597,10 +624,11 @@ metadata comes from the GitHub releases API (override:
 
 1. Generate a signing key pair once: `go run ./tools/sign genkey`.
 2. Store the **private** key only as the repository secret `GROMA_SIGNING_KEY` (it is used by the `sign` job alone; build jobs never see it).
-3. Publish the **public** key to users; they set `GROMA_UPDATE_PUBKEY` (binary) and `GROMA_CHECKS_PUBKEY` (check bundle) so updates are verified against it.
-4. Push a tag: `git tag v1.0.0 && git push origin v1.0.0`.
+3. Publish the **public** key to users; they set `GROMA_UPDATE_PUBKEY` (binary) and `GROMA_CHECKS_PUBKEY` (check bundle) so updates are verified against it. Also store it as the repository **variable** `GROMA_UPDATE_PUBKEY`: release builds embed it as the default update key, and the `sign` job refuses a signing key whose public half differs.
+4. Create a protected `release` environment (Settings → Environments) holding `GROMA_SIGNING_KEY`, limited to `v*` tags and with required reviewers, and add a tag ruleset protecting `v*` so only maintainers can create, move or delete release tags. The `sign` job also refuses a tag whose commit is not on `main`.
+5. Push a tag: `git tag v1.0.0 && git push origin v1.0.0`. A tag containing `-` (`v1.1.0-rc.1`) is published as a prerelease.
 
-Assets: `groma_<GOOS>_<GOARCH>[.exe]` and `groma-checks.tar.gz`, each with `.sha256` and a detached ed25519 `.sig` over the raw bytes. Pin the third-party actions to commit SHAs before using this for production releases.
+Assets: `groma_<GOOS>_<GOARCH>[.exe]` and `groma-checks.tar.gz`, each with `.sha256` and a detached ed25519 `.sig` over the raw bytes (`tools/sign` never signs `.sha256`/`.sig` files, checks the key's public half and verifies every signature it writes). Actions are pinned to commit SHAs.
 
 ## Architecture
 

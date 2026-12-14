@@ -16,6 +16,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/TyrusRC/groma/internal/discovery"
 )
 
 // ScanType is the port-discovery engine.
@@ -53,9 +55,11 @@ const (
 	// default; also the historical fixed budget.
 	DefaultHostBudget = 5 * time.Minute
 	// Triage budget bounds for one host's stage-1 sweep: at least the
-	// triage set with two retry rounds at the longest dial timeout, more
-	// when many hosts share a small connection budget.
-	minTriageBudget = 20 * time.Second
+	// triage set at the longest dial timeout (6 s) plus two re-probe rounds
+	// at the longest re-probe timeout (8 s), inside the scanner's retry
+	// deadline (3/4 of the budget); more when many hosts share a small
+	// connection budget.
+	minTriageBudget = 30 * time.Second
 	maxTriageBudget = 2 * time.Minute
 	// Stealth-retry budget bounds for a host silent on the triage set
 	// (about a thousand well-known ports).
@@ -89,8 +93,6 @@ const (
 	defaultGate    = 100 // fallback concurrency when the caller has none
 	synSettle      = 1500 * time.Millisecond
 	sweepRounds    = 3 // first pass plus the two retry rounds
-	maxDialTimeout = 3 * time.Second
-	minDialTimeout = time.Second
 	fullRangePorts = 65535
 	defaultHostPar = 20
 	maxTriagePool  = 256
@@ -417,10 +419,7 @@ func sweepEstimate(st ScanType, ports, gate, maxRate int, rtt time.Duration, hos
 		round := time.Duration(float64(ports)/perHostRate*float64(time.Second)) + synSettle
 		return sweepRounds * round
 	}
-	dial := maxDialTimeout
-	if rtt > 0 {
-		dial = clampDuration(3*rtt, minDialTimeout, maxDialTimeout)
-	}
+	dial := discovery.DialTimeoutForRTT(rtt)
 	perHostGate := gate / hostPar
 	if perHostGate < 1 {
 		perHostGate = 1
