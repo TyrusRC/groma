@@ -665,15 +665,39 @@ func CPENames(cpe22, version string) ([]string, error) {
 	if version != "" && (parts[3] == "*" || parts[3] == "") {
 		parts[3] = version
 	}
+	names := cpeNamesFor(parts)
+	// NVD files some products under a different vendor than the one the
+	// fingerprint (and older CVEs) use; the first non-empty answer wins, so
+	// the alternates only matter when the primary name has no CVEs.
+	for _, alt := range vendorAliases[parts[1]+":"+parts[2]] {
+		v, p, _ := strings.Cut(alt, ":")
+		aliased := append([]string(nil), parts...)
+		aliased[1], aliased[2] = v, p
+		names = append(names, cpeNamesFor(aliased)...)
+	}
+	return names, nil
+}
+
+// vendorAliases maps a fingerprint's vendor:product to the vendor:product
+// NVD uses for newer releases: MySQL 5.5+ is oracle:mysql, nginx 1.x
+// since F5's acquisition is f5:nginx.
+var vendorAliases = map[string][]string{
+	"mysql:mysql": {"oracle:mysql"},
+	"nginx:nginx": {"f5:nginx"},
+}
+
+// cpeNamesFor returns the split-update name (when the product needs one)
+// followed by the unsplit name for the CPE 2.3 fields in parts.
+func cpeNamesFor(parts []string) []string {
 	unsplit := "cpe:2.3:" + strings.Join(parts, ":")
 	if re, ok := suffixUpdateCPEs[parts[1]+":"+parts[2]]; ok && (parts[4] == "*" || parts[4] == "") {
 		if m := re.FindStringSubmatch(strings.ToLower(parts[3])); m != nil {
 			split := append([]string(nil), parts...)
 			split[3], split[4] = m[1], m[2]
-			return []string{"cpe:2.3:" + strings.Join(split, ":"), unsplit}, nil
+			return []string{"cpe:2.3:" + strings.Join(split, ":"), unsplit}
 		}
 	}
-	return []string{unsplit}, nil
+	return []string{unsplit}
 }
 
 // CPE22to23 returns the preferred NVD CPE 2.3 name for cpe22 at version

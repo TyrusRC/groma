@@ -329,3 +329,19 @@ func TestQueryByCPEIncompleteResultIsAnErrorAndNotCached(t *testing.T) {
 		t.Error("an incomplete result must not be cached")
 	}
 }
+
+func TestCPENamesAddsVendorAliasFallbacks(t *testing.T) {
+	cases := []struct{ cpe, version, last string }{
+		{"cpe:/a:mysql:mysql", "5.7.30", "cpe:2.3:a:oracle:mysql:5.7.30:*:*:*:*:*:*:*"},
+		{"cpe:/a:nginx:nginx", "1.18.0", "cpe:2.3:a:f5:nginx:1.18.0:*:*:*:*:*:*:*"},
+	}
+	for _, tc := range cases {
+		names, err := CPENames(tc.cpe, tc.version)
+		if err != nil || len(names) < 2 || names[len(names)-1] != tc.last {
+			t.Errorf("%s: %v %v", tc.cpe, names, err)
+		}
+	}
+	if names, _ := CPENames("cpe:/a:apache:http_server", "2.4.49"); len(names) != 1 {
+		t.Errorf("an unaliased product must keep one name, got %v", names)
+	}
+}
