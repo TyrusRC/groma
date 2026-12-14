@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -1108,5 +1109,11 @@ func parsePortSpec(spec string) ([]int, error) {
 		}
 		ports = append(ports, p)
 	}
-	return ports, nil
+	if len(ports) == 0 {
+		return nil, fmt.Errorf("port list %q names no ports", spec)
+	}
+	// Overlaps ("80,80", "1-100,50-60") would dial and probe a port twice and
+	// confuse the SYN scanner's per-port index.
+	sort.Ints(ports)
+	return slices.Compact(ports), nil
 }

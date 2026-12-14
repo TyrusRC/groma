@@ -114,6 +114,9 @@ func readSSHPacket(r *bufio.Reader) ([]byte, error) {
 // parseKexInit extracts the algorithm name-lists from a KEXINIT payload:
 // message type, 16-byte cookie, then kex / host-key / enc(c2s) / enc(s2c)
 // / mac(c2s) / mac(s2c) name-lists (RFC 4253 §7.1).
+// maxSSHAlgoNames bounds how many names of one KEXINIT list are kept.
+const maxSSHAlgoNames = 64
+
 func parseKexInit(payload []byte) (*SSHAlgos, error) {
 	if len(payload) < 17 || payload[0] != msgKexInit {
 		return nil, fmt.Errorf("ssh: not a KEXINIT packet")
@@ -137,7 +140,16 @@ func parseKexInit(payload []byte) (*SSHAlgos, error) {
 		if s == "" {
 			return nil, nil
 		}
-		return strings.Split(s, ","), nil
+		// Names come from the server: sanitise each and cap the list so a
+		// hostile server cannot forge report lines or bloat evidence.
+		parts := strings.Split(s, ",")
+		if len(parts) > maxSSHAlgoNames {
+			parts = parts[:maxSSHAlgoNames]
+		}
+		for i, name := range parts {
+			parts[i] = netutil.SanitizeText(name, 64)
+		}
+		return parts, nil
 	}
 
 	kex, err := read()

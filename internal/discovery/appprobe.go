@@ -82,6 +82,22 @@ func ProbeApps(ctx context.Context, host string, results []PortResult, services 
 			continue
 		}
 		if old := jobs[i].si; app.Version != "" || old == nil || old.Version == "" {
+			// Keep what the HTTP probe learned; the app signature only
+			// adds the product and version.
+			if old := jobs[i].si; old != nil {
+				if app.HTTPServer == "" {
+					app.HTTPServer = old.HTTPServer
+				}
+				if app.HTTPTitle == "" {
+					app.HTTPTitle = old.HTTPTitle
+				}
+				if app.RedirectHost == "" {
+					app.RedirectHost = old.RedirectHost
+				}
+				if app.Note == "" {
+					app.Note = old.Note
+				}
+			}
 			services[jobs[i].r.Port] = app
 		}
 	}
