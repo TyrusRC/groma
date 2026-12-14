@@ -11,6 +11,7 @@ import (
 	"crypto/x509"
 	"fmt"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -140,7 +141,7 @@ func weakCiphersAccepted(ctx context.Context, addr, host string, timeout time.Du
 // name. Only a hostname target is checked: scanning by IP says nothing
 // about which name clients use, so a mismatch there is not evidence.
 func hostnameMismatch(port int, host string, leaf *x509.Certificate) (Weakness, bool) {
-	if host == "" || net.ParseIP(host) != nil {
+	if host == "" || isIPLiteral(host) {
 		return Weakness{}, false
 	}
 	if leaf.VerifyHostname(host) == nil {
@@ -329,6 +330,9 @@ var allCipherSuites = func() []uint16 {
 // verification off (groma reports what the server serves, it never trusts
 // it), all suites offered, version bounded by [min,max] (max 0 = default).
 func inspectionTLSConfig(serverName string, min, max uint16) *tls.Config {
+	if isIPLiteral(serverName) {
+		serverName = "" // an address is not an SNI name; a zone ("%eth0") never is
+	}
 	cfg := &tls.Config{
 		InsecureSkipVerify: true, //nolint:gosec // inspection probe: groma reports what the server serves, never trusts it
 		ServerName:         serverName,
@@ -362,4 +366,11 @@ func tlsHandshake(ctx context.Context, addr, host string, min, max uint16, suite
 		return tls.ConnectionState{}, false
 	}
 	return tlsConn.ConnectionState(), true
+}
+
+// isIPLiteral reports whether host is an IP address, with or without an
+// IPv6 zone ("fe80::1%eth0"), which net.ParseIP rejects.
+func isIPLiteral(host string) bool {
+	a, err := netip.ParseAddr(strings.Trim(host, "[]"))
+	return err == nil && a.IsValid()
 }
