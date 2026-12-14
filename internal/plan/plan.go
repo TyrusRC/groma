@@ -54,6 +54,12 @@ const (
 	// DefaultHostBudget is the per-host cap when --timeout is left at its
 	// default; also the historical fixed budget.
 	DefaultHostBudget = 5 * time.Minute
+	// FullRangeHostBudget is the per-host cap for a full 1-65535 sweep: a
+	// host that drops by default needs a first pass and a complete second
+	// pass over the silent ports (each about 4 minutes at 1000 in flight on
+	// a 200 ms path) before its analysis, so 5 minutes cannot find every
+	// open port there.
+	FullRangeHostBudget = 15 * time.Minute
 	// Triage budget bounds for one host's stage-1 sweep: at least the
 	// triage set at the longest dial timeout (6 s) plus two re-probe rounds
 	// at the longest re-probe timeout (8 s), inside the scanner's retry
@@ -360,7 +366,10 @@ func (p *Plan) chooseBudget(in Inputs) {
 		p.note("--timeout %s: fixed per-host budget", in.Timeout)
 	} else {
 		p.PerHostBudget = DefaultHostBudget
-		p.note("per-host budget scales with the sweep size and the open ports found, capped at %s", DefaultHostBudget)
+		if !in.PortsGiven && !in.Fast {
+			p.PerHostBudget = FullRangeHostBudget
+		}
+		p.note("per-host budget scales with the sweep size and the open ports found, capped at %s", p.PerHostBudget)
 	}
 	if in.Credentials {
 		p.note("credentialed audit requested: each host's budget reserves %s for it", credentialAllowance)

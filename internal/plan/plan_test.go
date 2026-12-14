@@ -164,24 +164,31 @@ func TestAutoPacingIsAdaptive(t *testing.T) {
 
 func TestHostBudgetScalesAndCaps(t *testing.T) {
 	syn := Compute(Inputs{Hosts: 1, Privileged: true})
-	if got := syn.HostBudget(-1); got != DefaultHostBudget {
+	if got := syn.HostBudget(-1); got != FullRangeHostBudget {
 		t.Errorf("unknown open ports: %s, want the cap", got)
 	}
 	small, large := syn.HostBudget(0), syn.HostBudget(5)
-	if small < minHostBudget || small >= large || large > DefaultHostBudget {
+	if small < minHostBudget || small >= large || large > FullRangeHostBudget {
 		t.Errorf("SYN budgets: 0 open=%s, 5 open=%s", small, large)
 	}
-	if got := syn.HostBudget(1000); got != DefaultHostBudget {
+	if got := syn.HostBudget(1000); got != FullRangeHostBudget {
 		t.Errorf("many open ports: %s, want the cap", got)
 	}
 	creds := Compute(Inputs{Hosts: 1, Privileged: true, Credentials: true})
 	if creds.HostBudget(0) <= small || !hasNote(creds, "credentialed audit") {
 		t.Errorf("credentialed budget %s not above %s", creds.HostBudget(0), small)
 	}
-	// A full-range connect sweep is long: it gets the whole cap.
+	// A full-range connect sweep is long: it gets the whole (full-range) cap.
 	conn := Compute(Inputs{Hosts: 300, AutoConcurrency: 1000})
-	if got := conn.HostBudget(1); got != DefaultHostBudget {
+	if got := conn.HostBudget(1); got != FullRangeHostBudget {
 		t.Errorf("connect full range budget %s, want cap", got)
+	}
+}
+
+func TestPartialSweepKeepsTheShortDefaultBudget(t *testing.T) {
+	p := Compute(Inputs{Hosts: 1, Privileged: true, PortsGiven: true, PortCount: 100})
+	if got := p.HostBudget(-1); got != DefaultHostBudget {
+		t.Errorf("a --ports scan budget is %s, want %s", got, DefaultHostBudget)
 	}
 }
 

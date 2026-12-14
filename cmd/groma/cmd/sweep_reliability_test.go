@@ -62,7 +62,7 @@ func TestSweepGapNamesPortsNeverReprobed(t *testing.T) {
 	var cov hostCoverage
 	reportSweepReliability("h", results, &cov)
 	gaps := cov.list()
-	if len(gaps) != 1 || !strings.Contains(gaps[0].Reason, "1 probed only once (re-probe cap") {
+	if len(gaps) != 1 || !strings.Contains(gaps[0].Reason, "1 probed only once (time budget)") {
 		t.Fatalf("gaps = %+v", gaps)
 	}
 }

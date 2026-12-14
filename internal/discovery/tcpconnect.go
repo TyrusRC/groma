@@ -151,7 +151,10 @@ const (
 	maxReprobeTimeout    = 8 * time.Second
 	// DefaultReprobeCap is how many timed-out ports a host's re-probe pass
 	// re-dials at most; past it, only the highest-priority ones are.
-	DefaultReprobeCap = 2000
+	DefaultReprobeCap = 65535
+	// bulkReprobeThreshold is how many timed-out ports make the re-probe a
+	// second sweep rather than a second look (see Scan).
+	bulkReprobeThreshold = 2000
 	// reprobeConcurrencyDivisor: the re-probe runs at a quarter of the
 	// sweep's concurrency, so a target that dropped SYNs under the burst
 	// sees a gentler second look.
@@ -269,8 +272,6 @@ func (s *Scanner) Scan(ctx context.Context, host string, ports []int) ([]PortRes
 	order := priorityOrder(ports)
 	s.runPass(ctx, host, order, results, sem, nil, s.DialTimeout, false)
 
-	reprobeSem := make(chan struct{}, s.reprobeConcurrency(sem))
-	reprobeTimeout := ReprobeTimeout(s.DialTimeout)
 	for round := 0; round < s.Retries; round++ {
 		var pending, pressured []int
 		for _, i := range order {
@@ -294,7 +295,17 @@ func (s *Scanner) Scan(ctx context.Context, host string, ports []int) ([]PortRes
 		if len(pending) == 0 || retryCtx.Err() != nil {
 			break
 		}
-		s.runPass(retryCtx, host, pending, results, sem, reprobeSem, reprobeTimeout, true)
+		// A few timed-out ports get a gentle, patient second look. When
+		// most of the range timed out (a host that drops by default), a
+		// slow second pass would not finish in any budget, and finding
+		// every open port is the point: re-probe all of them at the
+		// sweep's own concurrency and timeout, so a port whose SYN was lost
+		// once is caught unless it is lost again.
+		reprobeConc, reprobeTimeout := s.reprobeConcurrency(sem), ReprobeTimeout(s.DialTimeout)
+		if len(pending) > bulkReprobeThreshold {
+			reprobeConc, reprobeTimeout = s.sweepConcurrency(sem), s.DialTimeout
+		}
+		s.runPass(retryCtx, host, pending, results, sem, make(chan struct{}, reprobeConc), reprobeTimeout, true)
 	}
 
 	unchecked := 0
@@ -328,11 +339,15 @@ func (s *Scanner) reprobeCap() int {
 // reprobeConcurrency is the re-probe pass's per-host in-flight limit: a
 // quarter of the sweep's (Concurrency, or the shared gate's size).
 func (s *Scanner) reprobeConcurrency(gate chan struct{}) int {
-	base := s.Concurrency
-	if base <= 0 {
-		base = cap(gate)
+	return max(1, s.sweepConcurrency(gate)/reprobeConcurrencyDivisor)
+}
+
+// sweepConcurrency is the sweep's per-host in-flight limit.
+func (s *Scanner) sweepConcurrency(gate chan struct{}) int {
+	if s.Concurrency > 0 {
+		return s.Concurrency
 	}
-	return max(1, base/reprobeConcurrencyDivisor)
+	return max(1, cap(gate))
 }
 
 // retryContext bounds the retry passes: when ctx has a deadline, retries stop
