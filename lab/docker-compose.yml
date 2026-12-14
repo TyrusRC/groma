@@ -1,0 +1,16 @@
+# Local ground-truth lab for groma: services with known versions bound to
+# 127.0.0.1 only. Start with `docker compose -f lab/docker-compose.yml up -d`,
+# then run lab/check.sh to compare groma's findings with lab/expected.txt.
+services:
+  redis5:    {image: "redis:5.0.7",           ports: ["127.0.0.1:16379:6379"]}
+  redis7:    {image: "redis:7.2.4",           ports: ["127.0.0.1:16380:6379"], command: ["redis-server", "--requirepass", "s3cret"]}
+  httpd2449: {image: "httpd:2.4.49",          ports: ["127.0.0.1:18080:80"]}
+  httpd2458: {image: "httpd:2.4.58",          ports: ["127.0.0.1:18081:80"]}
+  nginx118:  {image: "nginx:1.18.0",          ports: ["127.0.0.1:18082:80"]}
+  nginx125:  {image: "nginx:1.25.3",          ports: ["127.0.0.1:18083:80"]}
+  mysql57:   {image: "mysql:5.7.30",          ports: ["127.0.0.1:13306:3306"], environment: {MYSQL_ROOT_PASSWORD: root}}
+  pg11:      {image: "postgres:11.5",         ports: ["127.0.0.1:15432:5432"], environment: {POSTGRES_PASSWORD: postgres}}
+  memcached: {image: "memcached:1.5.6",       ports: ["127.0.0.1:11211:11211"]}
+  mongo36:   {image: "mongo:3.6.8",           ports: ["127.0.0.1:17017:27017"]}
+  tomcat:    {image: "tomcat:9.0.30",         ports: ["127.0.0.1:18084:8080"]}
+  vsftpd:    {image: "fauria/vsftpd",         ports: ["127.0.0.1:12121:21"]}
