@@ -2,6 +2,7 @@ package nvd
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -302,5 +303,29 @@ func TestParseResponsePrefersCVSSv40(t *testing.T) {
 func TestMapNVDSeverityUnratedIsMedium(t *testing.T) {
 	if got := mapNVDSeverity("", "", 0); got != core.SeverityMedium {
 		t.Fatalf("unscored CVE = %s, want medium", got)
+	}
+}
+
+func TestQueryByCPEIncompleteResultIsAnErrorAndNotCached(t *testing.T) {
+	dir := t.TempDir()
+	c := NewClient("", dir)
+	c.BaseURL = ""
+	const cpeName = "cpe:2.3:a:vendor:product:1.0:*:*:*:*:*:*:*"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Claims 5000 results but delivers one, then empty pages.
+		if r.URL.Query().Get("startIndex") != "" && r.URL.Query().Get("startIndex") != "0" {
+			fmt.Fprint(w, `{"totalResults":5000,"vulnerabilities":[]}`)
+			return
+		}
+		fmt.Fprint(w, `{"totalResults":5000,"vulnerabilities":[{"cve":{"id":"CVE-2020-0001","descriptions":[{"lang":"en","value":"x"}]}}]}`)
+	}))
+	defer srv.Close()
+	c.BaseURL = srv.URL
+
+	if _, err := c.QueryByCPE(context.Background(), cpeName); err == nil {
+		t.Fatal("a truncated result must be an error, not a complete answer")
+	}
+	if _, ok := c.readCache(cpeName); ok {
+		t.Error("an incomplete result must not be cached")
 	}
 }
