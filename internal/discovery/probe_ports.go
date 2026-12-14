@@ -172,3 +172,14 @@ func runPortProbe(ctx context.Context, addr string, pp portProbe, wait time.Dura
 	}
 	return pp.identify(buf[:n])
 }
+
+// mongoPortProbe returns the MongoDB client-first probe, for a port that
+// identified itself as MongoDB by its answer to an HTTP request.
+func mongoPortProbe() (portProbe, bool) {
+	for _, pp := range portProbes {
+		if pp.port == 27017 {
+			return pp, true
+		}
+	}
+	return portProbe{}, false
+}

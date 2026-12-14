@@ -248,6 +248,17 @@ func probeHTTP(ctx context.Context, addr string, r *PortResult) *ServiceInfo {
 		return nil
 	}
 
+	if rep.mongoNative {
+		// Not a web server: a MongoDB on any port. Ask it properly (the
+		// buildInfo command answers before authentication) for the version.
+		if pp, ok := mongoPortProbe(); ok && ClientFirstProbesAllowed(ctx) {
+			if si := runPortProbe(ctx, addr, pp, clientFirstAnyPortWait); si != nil {
+				return si
+			}
+		}
+		return &ServiceInfo{Product: "MongoDB", CPEs: []string{"cpe:/a:mongodb:mongodb"}, Service: "mongodb"}
+	}
+
 	var si *ServiceInfo
 	switch {
 	case rep.server != "":
@@ -403,6 +414,9 @@ type httpReply struct {
 	location    string
 	title       string
 	tlsRequired bool
+	// mongoNative is MongoDB's reply to an HTTP request on its native
+	// driver port (it answers in HTTP, then closes).
+	mongoNative bool
 }
 
 // tlsRequiredMarkers are the bodies common servers send when a cleartext
@@ -453,6 +467,7 @@ func readHTTPReply(conn net.Conn, reader *bufio.Reader) httpReply {
 		rep.title = strings.Join(strings.Fields(html.UnescapeString(string(m[1]))), " ")
 	}
 	lower := strings.ToLower(string(body))
+	rep.mongoNative = strings.Contains(lower, "trying to access mongodb over http")
 	for _, marker := range tlsRequiredMarkers {
 		if strings.Contains(lower, marker) {
 			rep.tlsRequired = true
