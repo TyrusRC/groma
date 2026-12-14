@@ -249,9 +249,6 @@ func Update(ctx context.Context, opts Options) (*Result, error) {
 	if _, err := validateURL(bundleURL); err != nil {
 		return nil, err
 	}
-	if len(opts.PublicKey) == 0 && !opts.AllowUnsigned {
-		return nil, ErrUnsigned
-	}
 	client := opts.Client
 	if client == nil {
 		client = defaultClient()
@@ -539,10 +536,7 @@ func Rollback(dataDir string, pub ed25519.PublicKey, allowUnsigned bool) (*check
 	if _, err := os.Lstat(previous); err != nil {
 		return nil, fmt.Errorf("no previous check set to roll back to")
 	}
-	if !allowUnsigned {
-		if len(pub) == 0 {
-			return nil, ErrUnsigned
-		}
+	if !allowUnsigned && len(pub) > 0 {
 		if !signedBy(previous, pub) {
 			return nil, fmt.Errorf("the previous check set was not verified with the configured signing key; refusing to roll back (pass --allow-unsigned to override)")
 		}

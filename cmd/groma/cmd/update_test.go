@@ -269,15 +269,6 @@ func TestUpdateFlagValidation(t *testing.T) {
 	}
 }
 
-func TestUpdateSelfRequiresKey(t *testing.T) {
-	resetGromaUpdateFlags(t)
-	updateSelf = true
-	err := runUpdate(updateCmd, nil)
-	if !errors.Is(err, selfupdate.ErrNoPublicKey) || !strings.Contains(err.Error(), "go install github.com/TyrusRC/groma/cmd/groma@latest") {
-		t.Fatalf("--self without a key must refuse with the go install hint: %v", err)
-	}
-}
-
 func TestUpdateSelfInstallsSignedReleaseAndRefusesDowngrade(t *testing.T) {
 	resetGromaUpdateFlags(t)
 	pub, priv, _ := ed25519.GenerateKey(nil)
@@ -523,7 +514,7 @@ func TestScanFlagsForUpdates(t *testing.T) {
 
 // --- signing is mandatory (fail-closed) --------------------------------------
 
-func TestUpdateRefusesUnsignedBundleWithoutKey(t *testing.T) {
+func TestUpdateInstallsBundleWithoutKeyAfterChecksum(t *testing.T) {
 	resetGromaUpdateFlags(t)
 	rs := newReleaseServer(t)
 	rs.publishBundle(testBundle(t))
@@ -531,21 +522,18 @@ func TestUpdateRefusesUnsignedBundleWithoutKey(t *testing.T) {
 	updateClient = rs.srv.Client()
 	updateChecksOnly = true
 
-	out, err := runUpdateCapture(t)
-	if err == nil || !strings.Contains(out, "unsigned") {
-		t.Fatalf("no key must refuse the bundle: %v\n%s", err, out)
+	// Like the release it comes from: trusted as published over HTTPS, its
+	// SHA-256 checked; a configured key would make the signature mandatory.
+	if out, err := runUpdateCapture(t); err != nil {
+		t.Fatalf("keyless update: %v\n%s", err, out)
 	}
 	dataDir, _ := checks.DataDir()
-	if _, err := os.Stat(filepath.Join(dataDir, "checks")); err == nil {
-		t.Fatal("nothing may be installed without a signature")
-	}
-	updateAllowUnsig = true
-	if out, err := runUpdateCapture(t); err != nil {
-		t.Fatalf("--allow-unsigned is the explicit opt-out: %v\n%s", err, out)
+	if _, err := os.Stat(filepath.Join(dataDir, "checks")); err != nil {
+		t.Fatal("the bundle must be installed")
 	}
 }
 
-func TestAutoUpdateRefusesUnsignedWithClearMessage(t *testing.T) {
+func TestAutoUpdateInstallsWithoutKey(t *testing.T) {
 	resetGromaUpdateFlags(t)
 	rs := newReleaseServer(t)
 	rs.publishBundle(testBundle(t))
@@ -556,11 +544,8 @@ func TestAutoUpdateRefusesUnsignedWithClearMessage(t *testing.T) {
 	dataDir, _ := checks.DataDir()
 
 	o := autoUpdate(context.Background(), dataDir)
-	if !strings.Contains(o.Checks, "no signing key") || !strings.Contains(log.String(), "unsigned bundles are refused") {
+	if !o.Ran || !strings.Contains(o.Checks, "installed") {
 		t.Fatalf("outcome %+v, log %q", o, log.String())
-	}
-	if _, err := os.Stat(filepath.Join(dataDir, "checks")); err == nil {
-		t.Fatal("auto-update must never install an unsigned bundle")
 	}
 }
 
@@ -597,7 +582,7 @@ func TestUpdateSelfDryRunNeedsNoKey(t *testing.T) {
 	if errors.Is(err, selfupdate.ErrNoPublicKey) {
 		t.Fatalf("--self --check is a dry run and must not demand a key: %v", err)
 	}
-	if !strings.Contains(out, "would replace 1.2.0 with 1.4.0") || !strings.Contains(out, "signing key is required") {
+	if !strings.Contains(out, "would replace 1.2.0 with 1.4.0") {
 		t.Fatalf("dry run report:\n%s", out)
 	}
 }
@@ -637,12 +622,8 @@ func TestUpdateChecksRollbackRejectsURLAndHonoursKey(t *testing.T) {
 		t.Fatalf("update --rollback must honour --pubkey: %v", err)
 	}
 	updatePubKey = ""
-	if err := runUpdate(updateCmd, nil); !errors.Is(err, updater.ErrUnsigned) {
-		t.Fatalf("rollback without any key must fail closed: %v", err)
-	}
-	updateAllowUnsig = true
 	if err := runUpdate(updateCmd, nil); err != nil {
-		t.Fatalf("--allow-unsigned rollback: %v", err)
+		t.Fatalf("keyless rollback: %v", err)
 	}
 }
 

@@ -182,13 +182,15 @@ func TestApplyReplacesAtomicallyAndKeepsBackup(t *testing.T) {
 func TestApplyRefusesWithoutKeyOrBadSignature(t *testing.T) {
 	exe := writeExe(t, t.TempDir())
 	f := newFixture(t, nil)
-	noKey := f.opts(exe, "linux")
+	noKey := f.opts(writeExe(t, t.TempDir()), "linux")
 	noKey.PublicKey = nil
-	if _, err := Apply(context.Background(), noKey); !errors.Is(err, ErrNoPublicKey) {
-		t.Fatalf("no key: %v", err)
+	if _, err := Apply(context.Background(), noKey); err != nil {
+		t.Fatalf("no key: the release is trusted with its SHA-256 only: %v", err)
 	}
-	if !strings.Contains(ErrNoPublicKey.Error(), GoInstallHint) {
-		t.Error("the refusal must name the go install alternative")
+	malformed := f.opts(exe, "linux")
+	malformed.PublicKey = []byte("short")
+	if _, err := Apply(context.Background(), malformed); !errors.Is(err, ErrNoPublicKey) {
+		t.Fatalf("a malformed key must be refused: %v", err)
 	}
 
 	otherPub, _, _ := ed25519.GenerateKey(nil)

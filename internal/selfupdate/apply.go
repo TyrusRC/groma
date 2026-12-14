@@ -73,9 +73,13 @@ type ApplyResult struct {
 // SHA-256 and ed25519 signature, and atomically replaces the executable,
 // keeping the previous one as <exe>.old.
 func Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, error) {
-	if len(opts.PublicKey) != ed25519.PublicKeySize {
+	// A signing key is optional: without one the release is trusted as
+	// published over HTTPS by the repository (with its SHA-256 checked);
+	// with one, the signature is mandatory.
+	if n := len(opts.PublicKey); n != 0 && n != ed25519.PublicKeySize {
 		return nil, ErrNoPublicKey
 	}
+	signed := len(opts.PublicKey) == ed25519.PublicKeySize
 	if opts.Release == nil {
 		return nil, fmt.Errorf("no release given")
 	}
@@ -95,9 +99,12 @@ func Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, error) {
 	if !ok {
 		return nil, fmt.Errorf("release %s has no asset %s for this platform: %w", opts.Release.Tag, name, ErrNotFound)
 	}
-	sigAsset, ok := opts.Release.Asset(name + ".sig")
-	if !ok {
-		return nil, fmt.Errorf("release %s publishes no signature %s.sig; refusing an unsigned binary", opts.Release.Tag, name)
+	var sigAsset Asset
+	if signed {
+		sigAsset, ok = opts.Release.Asset(name + ".sig")
+		if !ok {
+			return nil, fmt.Errorf("release %s publishes no signature %s.sig; refusing an unsigned binary", opts.Release.Tag, name)
+		}
 	}
 	client := NewClient(opts.Client)
 
@@ -117,13 +124,15 @@ func Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, error) {
 	if err != nil {
 		return nil, fmt.Errorf("expected SHA-256: %w", err)
 	}
-	sigRaw, err := fetch(ctx, client, sigAsset.URL, maxSidecarBytes, "")
-	if err != nil {
-		return nil, err
-	}
-	sig, err := updater.ParseSignature(sigRaw)
-	if err != nil {
-		return nil, err
+	var sig []byte
+	if signed {
+		sigRaw, err := fetch(ctx, client, sigAsset.URL, maxSidecarBytes, "")
+		if err != nil {
+			return nil, err
+		}
+		if sig, err = updater.ParseSignature(sigRaw); err != nil {
+			return nil, err
+		}
 	}
 	binary, err := fetch(ctx, client, asset.URL, MaxBinaryBytes, "application/octet-stream")
 	if err != nil {
@@ -134,7 +143,7 @@ func Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, error) {
 	if subtle.ConstantTimeCompare([]byte(gotDigest), []byte(wantDigest)) != 1 {
 		return nil, fmt.Errorf("SHA-256 mismatch: %s is %s, expected %s", name, gotDigest, wantDigest)
 	}
-	if !ed25519.Verify(opts.PublicKey, binary, sig) {
+	if signed && !ed25519.Verify(opts.PublicKey, binary, sig) {
 		return nil, fmt.Errorf("signature verification failed for %s: refusing to install", name)
 	}
 	if !looksExecutable(binary, goos) {

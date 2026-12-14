@@ -308,10 +308,6 @@ func runUpdate(cmd *cobra.Command, _ []string) error {
 		if err != nil {
 			return err
 		}
-		// A dry run changes nothing, so it does not need the key.
-		if len(binKey) == 0 && !updateDryRun {
-			return selfupdate.ErrNoPublicKey
-		}
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -597,9 +593,6 @@ func updateBinaryItem(ctx context.Context, cmd *cobra.Command, pub ed25519.Publi
 	}
 	if updateDryRun {
 		item.State, item.Detail = stateAvailable, fmt.Sprintf("would replace %s with %s (%s)", current, latest, selfupdate.AssetName(runtime.GOOS, runtime.GOARCH))
-		if len(pub) == 0 {
-			item.Detail += "; a signing key is required to install (--pubkey or " + selfupdate.EnvPubKey + ")"
-		}
 		return item
 	}
 	if !confirmSelfUpdate(cmd, current, latest) {
@@ -816,12 +809,6 @@ func autoUpdateChecks(ctx context.Context, dataDir string, client *http.Client) 
 		// Never fall back to unsigned when signing was asked for.
 		fmt.Fprintf(autoLog(), "groma: auto-update: skipped, %s is invalid: %v\n", updater.EnvPubKey, err)
 		return "skipped: invalid " + updater.EnvPubKey, false
-	}
-	if len(pub) == 0 {
-		// Fail closed: auto-update never installs an unsigned bundle. Counted
-		// as done for the interval so the notice appears once per interval.
-		fmt.Fprintf(autoLog(), "groma: auto-update: skipped, no check-bundle signing key (this build embeds none; set %s) and unsigned bundles are refused\n", updater.EnvPubKey)
-		return "skipped: no signing key, unsigned bundles are refused", true
 	}
 	res, err := updater.Update(ctx, updater.Options{
 		URL:           updater.ResolveURL(""),
