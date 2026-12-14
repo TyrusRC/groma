@@ -649,18 +649,7 @@ internal/
   reporting/            text / JSON / SARIF / CSV / HTML / CycloneDX output, report diff
   sysnet/               ulimit-aware concurrency
 checks/examples/        example CVE YAML checks
-lab/                    local Docker ground-truth lab (see below)
 ```
-
-### Regression lab
-
-`lab/docker-compose.yml` starts 12 pinned, intentionally old services (Redis,
-Apache, nginx, MySQL, PostgreSQL, memcached, MongoDB, Tomcat, vsftpd) bound to
-127.0.0.1 only. `lab/expected.txt` lists the service, product and version, and
-the findings, a correct scan must report. Run
-`docker compose -f lab/docker-compose.yml up -d` and then
-`lab/check.sh ./groma`; it prints each unmet expectation and exits non-zero.
-The containers are deliberately vulnerable: never expose them.
 
 ## License
 

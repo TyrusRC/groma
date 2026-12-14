@@ -57,3 +57,4 @@ graphify-out/
 # Scan output
 scan-output/
 *.sarif
+lab/
