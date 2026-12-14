@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+
+	"github.com/TyrusRC/groma/internal/discovery"
 )
 
 // Distro markers in a service banner. Each regex is matched against the
@@ -47,4 +49,67 @@ func DistroFromBanner(banner string) string {
 // remote service is unconfirmed.
 func BackportNote(distro string) string {
 	return fmt.Sprintf("version-based match on a %s-packaged service; the distro may have backported the fix without changing the version — confirm with --ssh-audit", distro)
+}
+
+// bannerPackageRule derives a distro package version from a banner that
+// carries the package revision. Only OpenSSH does so among common
+// services: Apache, nginx, ProFTPD and the like say "(Debian)" or
+// "(Ubuntu)" but not which package revision, so they stay unconfirmed.
+type bannerPackageRule struct {
+	product string         // Observation.Product this rule applies to
+	source  string         // distro source package name
+	epoch   string         // package epoch the banner omits ("" = none)
+	re      *regexp.Regexp // captures: upstream version, distro, revision
+}
+
+var bannerPackageRules = []bannerPackageRule{
+	{
+		product: "OpenSSH",
+		source:  "openssh",
+		epoch:   "1",
+		re:      regexp.MustCompile(`^SSH-[\d.]+-OpenSSH_([0-9][0-9A-Za-z.]{0,15})[ \t]+(Debian|Raspbian|Ubuntu)-([0-9][0-9A-Za-z.+~]{0,39})(?:[ \t\r\n]|$)`),
+	},
+}
+
+// PackageFromBanner derives the distribution source package, its full
+// package version and the release codename from a service banner that
+// carries the package revision, e.g. for product "OpenSSH" and banner
+// "SSH-2.0-OpenSSH_8.4p1 Debian-5+deb11u7" it returns ("openssh",
+// "1:8.4p1-5+deb11u7", "bullseye"). release is "" when the revision does
+// not name one (Ubuntu's usual "3ubuntu0.10"). ok is false when the
+// banner carries no package revision.
+func PackageFromBanner(product, banner string) (pkg, version, release string, ok bool) {
+	for _, rule := range bannerPackageRules {
+		if !strings.EqualFold(product, rule.product) {
+			continue
+		}
+		m := rule.re.FindStringSubmatch(banner)
+		if m == nil {
+			continue
+		}
+		version = m[1] + "-" + m[3]
+		if rule.epoch != "" {
+			version = rule.epoch + ":" + version
+		}
+		switch m[2] {
+		case "Ubuntu":
+			if v := discovery.UbuntuReleaseFromBanner(m[3]); v != "" {
+				release = discovery.UbuntuCodename(v)
+			}
+		default:
+			if n := discovery.DebianReleaseFromBanner(m[3]); n != 0 {
+				release = discovery.DebianCodename(n)
+			}
+		}
+		return rule.source, version, release, true
+	}
+	return "", "", "", false
+}
+
+// withDistroPackage fills the Distro* package fields from banner.
+func (o Observation) withDistroPackage(banner string) Observation {
+	if pkg, version, release, ok := PackageFromBanner(o.Product, banner); ok {
+		o.DistroPackage, o.DistroVersion, o.DistroRelease = pkg, version, release
+	}
+	return o
 }

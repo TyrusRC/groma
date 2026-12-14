@@ -326,7 +326,7 @@ func bannerEvidence(port int, text string) (osEvidence, bool) {
 		if m == nil {
 			continue
 		}
-		name := string(h.re.ExpandString(nil, h.name, text, m))
+		name := refineDistroRelease(string(h.re.ExpandString(nil, h.name, text, m)), text)
 		shown := netutil.SanitizeText(text, 80)
 		return osEvidence{
 			family: h.family,
@@ -408,3 +408,92 @@ func combineOSEvidence(ev []osEvidence) *OSGuess {
 	}
 	return g
 }
+
+// debianCodenames maps a Debian major release to its codename.
+var debianCodenames = map[int]string{
+	7: "wheezy", 8: "jessie", 9: "stretch", 10: "buster",
+	11: "bullseye", 12: "bookworm", 13: "trixie", 14: "forky",
+}
+
+// ubuntuCodenames maps an Ubuntu release version to its codename.
+var ubuntuCodenames = map[string]string{
+	"14.04": "trusty", "16.04": "xenial", "18.04": "bionic", "18.10": "cosmic",
+	"19.04": "disco", "19.10": "eoan", "20.04": "focal", "20.10": "groovy",
+	"21.04": "hirsute", "21.10": "impish", "22.04": "jammy", "22.10": "kinetic",
+	"23.04": "lunar", "23.10": "mantic", "24.04": "noble", "24.10": "oracular",
+	"25.04": "plucky", "25.10": "questing",
+}
+
+// DebianCodename returns the codename of Debian major release n
+// ("bullseye" for 11), or "" if unknown.
+func DebianCodename(n int) string { return debianCodenames[n] }
+
+var (
+	// A Debian security or point-release upload of a package carries
+	// "+debNNuM" ("1:8.4p1-5+deb11u7"); a backport carries "~bpoNN+M".
+	// Both name the release the package was built for.
+	debianReleaseRe = regexp.MustCompile(`(?i)(?:\+deb(\d{1,2})u\d+|~bpo(\d{1,2})\+\d+)`)
+	// An Ubuntu revision names its release only in the
+	// "ubuntu0.22.04.1" form used for updates of a version shared by
+	// several releases; "3ubuntu0.10" does not.
+	ubuntuReleaseRe = regexp.MustCompile(`(?i)ubuntu\d+\.(\d{2}\.(?:04|10))\.\d+`)
+)
+
+// DebianReleaseFromBanner returns the Debian major release a banner's
+// package revision was built for (11 for "Debian-5+deb11u7"), or 0.
+func DebianReleaseFromBanner(banner string) int {
+	m := debianReleaseRe.FindStringSubmatch(banner)
+	if m == nil {
+		return 0
+	}
+	digits := m[1]
+	if digits == "" {
+		digits = m[2]
+	}
+	n := 0
+	for _, c := range digits {
+		n = n*10 + int(c-'0')
+	}
+	if debianCodenames[n] == "" {
+		return 0
+	}
+	return n
+}
+
+// UbuntuReleaseFromBanner returns the Ubuntu release ("22.04") a
+// banner's package revision names, or "" when the revision does not
+// name one unambiguously (the common "3ubuntu0.10" form does not).
+func UbuntuReleaseFromBanner(banner string) string {
+	m := ubuntuReleaseRe.FindStringSubmatch(banner)
+	if m == nil || ubuntuCodenames[m[1]] == "" {
+		return ""
+	}
+	return m[1]
+}
+
+// refineDistroRelease adds the release to a Debian/Raspbian/Ubuntu OS
+// name when the banner's package revision states it. Confidence is not
+// raised: the revision says which release the package was built for,
+// which is the host's release in all but contrived setups, but it adds
+// no evidence that the family is right.
+func refineDistroRelease(name, banner string) string {
+	switch {
+	case strings.HasPrefix(name, "Ubuntu"):
+		if v := UbuntuReleaseFromBanner(banner); v != "" {
+			return fmt.Sprintf("Ubuntu %s (%s)", v, ubuntuCodenames[v])
+		}
+	case strings.HasPrefix(name, "Debian"), strings.HasPrefix(name, "Raspbian"):
+		if n := DebianReleaseFromBanner(banner); n != 0 {
+			base := "Debian"
+			if strings.HasPrefix(name, "Raspbian") {
+				base = "Raspbian (Raspberry Pi OS)"
+			}
+			return fmt.Sprintf("%s %d (%s)", base, n, debianCodenames[n])
+		}
+	}
+	return name
+}
+
+// UbuntuCodename returns the codename of Ubuntu release v ("jammy" for
+// "22.04"), or "" if unknown.
+func UbuntuCodename(v string) string { return ubuntuCodenames[v] }

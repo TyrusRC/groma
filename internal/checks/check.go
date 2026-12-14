@@ -141,6 +141,15 @@ type Observation struct {
 	// service's own banner for a remote observation ("Ubuntu"), from
 	// /etc/os-release for a package one ("ubuntu:22.04"). "" = none evident.
 	Distro string `json:",omitempty"`
+	// DistroPackage, DistroVersion and DistroRelease identify the exact
+	// distribution package behind a remote service when its banner states
+	// the package revision (OpenSSH's "Debian-5+deb11u7"): the source
+	// package ("openssh"), its full package version ("1:8.4p1-5+deb11u7")
+	// and the release codename ("bullseye", "" when the revision does not
+	// name one). Set by PackageFromBanner; empty otherwise.
+	DistroPackage string `json:",omitempty"`
+	DistroVersion string `json:",omitempty"`
+	DistroRelease string `json:",omitempty"`
 }
 
 // MatchResult is the outcome of matching one check against one

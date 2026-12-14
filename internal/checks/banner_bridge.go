@@ -31,7 +31,7 @@ func ObservationsFromBanners(host string, results []discovery.PortResult) []Obse
 			// Per port, from this service's own banner: one Ubuntu-tagged
 			// banner says nothing about how another port's service was built.
 			Distro: DistroFromBanner(r.Banner),
-		})
+		}.withDistroPackage(r.Banner))
 	}
 	return out
 }

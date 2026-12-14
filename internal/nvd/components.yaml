@@ -1,0 +1,107 @@
+# Per-product component keywords for the NVD path.
+#
+# NVD matches a CVE to a product's CPE, not to the program inside the
+# product that carries the flaw. A server banner ("SSH-2.0-OpenSSH_8.4p1")
+# proves the server is installed; it says nothing about the ssh client,
+# ssh-agent or scp on that host, nor whether anyone runs them. A CVE whose
+# description names only a client-side program or a local tool is
+# therefore not reportable against a remote banner (it still is against a
+# credentialed package inventory).
+#
+# Matching is case-insensitive, on whole phrases (the characters around a
+# phrase must not be letters or digits). A description that names any
+# `server` phrase is kept as server-side, whatever else it names: the
+# classifier is conservative and only drops a CVE when the text names a
+# client/tool component and no server component. CVE text conventions are
+# consistent for these products ("sshd in OpenSSH" = server, "ssh in
+# OpenSSH" = client, "ssh-agent in OpenSSH" = tool; Oracle's "MySQL Server
+# product" vs "MySQL Client product").
+#
+# cpe is the CPE vendor:product pair the NVD query used.
+products:
+  - cpe: openbsd:openssh
+    server:
+      - sshd
+      - ssh server
+      - openssh server
+      - openssh's server
+      - server in openssh
+      - server side
+      - sftp-server
+      - sftp server
+      - internal-sftp
+    client:
+      - ssh in openssh
+      - ssh client
+      - openssh client
+      - client side
+      - ssh(1)
+      - scp
+      - scp(1)
+      - sftp in openssh
+      - sftp client
+      - sftp(1)
+      - ssh-agent
+      - ssh-add
+      - ssh-keygen
+      - ssh-keyscan
+      - ssh-keysign
+      - ssh-pkcs11-helper
+      - ssh-sk-helper
+      - pkcs#11
+      - verifyhostkeydns
+
+  - cpe: oracle:mysql
+    server:
+      - mysql server product
+      - mysqld
+    client:
+      - mysql client product
+      - mysql connectors product
+      - libmysqlclient
+      - mysqldump
+
+  - cpe: mariadb:mariadb
+    server:
+      - mariadb server
+      - mariadbd
+      - mysqld
+    client:
+      - mariadb client
+      - mariadb-dump
+      - mysqldump
+      - libmariadb
+
+  - cpe: postgresql:postgresql
+    server:
+      - postgresql server
+      - postgres server
+      - server process
+      - postmaster
+    client:
+      - libpq
+      - psql
+      - pg_dump
+      - pg_dumpall
+      - pg_restore
+      - pg_basebackup
+
+  - cpe: samba:samba
+    server:
+      - smbd
+      - nmbd
+      - samba server
+      - file server
+      - domain controller
+      - ad dc
+    client:
+      - smbclient
+      - libsmbclient
+
+  - cpe: isc:bind
+    server:
+      - named
+    client:
+      - dig
+      - delv
+      - nsupdate

@@ -241,3 +241,59 @@ func TestGuessOSDoesNotDoubleCountBannerAndProduct(t *testing.T) {
 		t.Errorf("got %+v", g)
 	}
 }
+
+func TestGuessOSDistroRelease(t *testing.T) {
+	cases := []struct {
+		banner   string
+		wantName string
+	}{
+		{"SSH-2.0-OpenSSH_8.4p1 Debian-5+deb11u7", "Debian 11 (bullseye)"},
+		{"SSH-2.0-OpenSSH_9.2p1 Debian-2+deb12u3", "Debian 12 (bookworm)"},
+		{"SSH-2.0-OpenSSH_7.9p1 Debian-10+deb10u2", "Debian 10 (buster)"},
+		{"SSH-2.0-OpenSSH_9.2p1 Debian-2~bpo11+1", "Debian 11 (bullseye)"},
+		{"SSH-2.0-OpenSSH_8.4p1 Debian-5", "Debian Linux"},         // no release in the revision
+		{"Server: Apache/2.4.56 (Debian)", "Debian Linux"},         // web banners carry no revision
+		{"SSH-2.0-OpenSSH_8.4p1 Debian-5+deb99u1", "Debian Linux"}, // unknown release number
+		{"SSH-2.0-OpenSSH_7.9p1 Raspbian-10+deb10u2", "Raspbian (Raspberry Pi OS) 10 (buster)"},
+		{"SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.10", "Ubuntu Linux"}, // revision names no release
+		{"SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5", "Ubuntu Linux"},
+		{"Server: nginx/1.18.0 (Ubuntu)", "Ubuntu Linux"},
+		{"SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.20.04.1", "Ubuntu 20.04 (focal)"},
+		{"SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.22.04.2", "Ubuntu 22.04 (jammy)"},
+	}
+	for _, tc := range cases {
+		g := GuessOS([]PortResult{{Port: 22, Open: true, Banner: tc.banner}}, nil)
+		if g == nil {
+			t.Errorf("%q: no guess", tc.banner)
+			continue
+		}
+		if g.Name != tc.wantName {
+			t.Errorf("%q: name %q, want %q", tc.banner, g.Name, tc.wantName)
+		}
+		// The release refines the name only; it adds no confidence.
+		if g.Confidence != 75 {
+			t.Errorf("%q: confidence %d, want 75 (banner weight)", tc.banner, g.Confidence)
+		}
+	}
+}
+
+func TestDebianReleaseFromBanner(t *testing.T) {
+	cases := map[string]int{
+		"OpenSSH_8.4p1 Debian-5+deb11u7":  11,
+		"1:9.2p1-2+deb12u3":               12,
+		"OpenSSH_9.2p1 Debian-2~bpo11+1":  11,
+		"OpenSSH_8.4p1 Debian-5":          0,
+		"OpenSSH_8.4p1 Debian-5+deb42u1":  0,
+		"":                                0,
+		"OpenSSH_6.0p1 Debian-4+deb7u10":  7,
+		"OpenSSH_10.0p1 Debian-7+deb13u1": 13,
+	}
+	for in, want := range cases {
+		if got := DebianReleaseFromBanner(in); got != want {
+			t.Errorf("%q: got %d, want %d", in, got, want)
+		}
+	}
+	if DebianCodename(11) != "bullseye" || DebianCodename(99) != "" {
+		t.Error("DebianCodename table")
+	}
+}

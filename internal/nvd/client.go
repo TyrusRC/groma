@@ -256,6 +256,14 @@ func ToFindings(host string, port int, protocol, service, product, version strin
 		f.CVSSAlt = append([]core.CVSSScore(nil), m.CVSSAlt...)
 		f.References = m.References
 		f.Remediation = "Upgrade to a version not affected by " + m.ID + "."
+		if IsDisputed(m.Description) {
+			// Kept (it may be real) but not allowed to rank with uncontested CVEs.
+			if f.Severity.Rank() < core.SeverityLow.Rank() {
+				f.Severity = core.SeverityLow
+			}
+			f.Title = "[disputed] " + f.Title
+			f.Evidence += " — " + disputedNote
+		}
 		out = append(out, f)
 	}
 	return out
