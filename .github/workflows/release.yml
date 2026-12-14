@@ -66,7 +66,7 @@ jobs:
             case "$UPDATE_PUBKEY" in
               *[!A-Za-z0-9+/=]*) echo "GROMA_UPDATE_PUBKEY must be hex or base64"; exit 1 ;;
             esac
-            ldflags="$ldflags -X github.com/TyrusRC/groma/internal/selfupdate.defaultUpdatePubKey=$UPDATE_PUBKEY"
+            ldflags="$ldflags -X github.com/TyrusRC/groma/cmd/groma/cmd.defaultUpdatePubKey=$UPDATE_PUBKEY"
           else
             echo "::warning::GROMA_UPDATE_PUBKEY is not set; binaries carry no default update key"
           fi
