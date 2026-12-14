@@ -11,21 +11,16 @@ import (
 	"testing"
 )
 
-func TestUpdateWithoutKeyInstallsAfterChecksumOnly(t *testing.T) {
+func TestUpdateWithoutKeyFailsClosed(t *testing.T) {
 	bundle := tarGz(t, []entry{{name: "a.yaml", body: goodCheck}})
 	srv := server(t, map[string][]byte{"/b.tgz": bundle})
 	data := t.TempDir()
-	// No signing key configured: the release is trusted as published
-	// over HTTPS, with its SHA-256 still checked.
-	if _, err := Update(context.Background(), Options{URL: srv.URL + "/b.tgz", SHA256: digest(bundle), DataDir: data, Client: srv.Client()}); err != nil {
-		t.Fatalf("keyless install: %v", err)
+	_, err := Update(context.Background(), Options{URL: srv.URL + "/b.tgz", SHA256: digest(bundle), DataDir: data, Client: srv.Client()})
+	if !errors.Is(err, ErrUnsigned) {
+		t.Fatalf("no key and no AllowUnsigned must fail closed, got %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(data, currentDirName)); err != nil {
-		t.Error("the bundle must be installed")
-	}
-	other := t.TempDir()
-	if _, err := Update(context.Background(), Options{URL: srv.URL + "/b.tgz", SHA256: digest([]byte("other")), DataDir: other, Client: srv.Client()}); err == nil {
-		t.Error("a SHA-256 mismatch must still be refused")
+	if _, err := os.Stat(filepath.Join(data, currentDirName)); err == nil {
+		t.Error("nothing may be installed")
 	}
 }
 
@@ -97,6 +92,9 @@ func TestRollbackHonoursSigningKey(t *testing.T) {
 	}
 	if _, err := Update(ctx, Options{URL: srv.URL + "/s.tgz", SHA256: digest(signed), PublicKey: pub, DataDir: data, Client: srv.Client()}); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := Rollback(data, nil, false); !errors.Is(err, ErrUnsigned) {
+		t.Errorf("rollback without a key must fail closed, got %v", err)
 	}
 	if _, err := Rollback(data, pub, false); err == nil {
 		t.Error("rollback to a set not verified with the key must be refused")

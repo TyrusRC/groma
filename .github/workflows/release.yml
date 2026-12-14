@@ -1,11 +1,15 @@
 # Publishes the assets `groma update` expects (see internal/selfupdate/release.go
 # and internal/updater/updater.go):
-#   groma_<GOOS>_<GOARCH>[.exe]   + .sha256
-#   groma-checks.tar.gz           + .sha256
-# Like the other release workflows of this owner it needs no custom secret:
-# the only credential is the per-run GITHUB_TOKEN. Trust in an update is the
-# repository's release over HTTPS plus the SHA-256 sidecar; an operator who
-# wants signatures verifies with their own key (--pubkey / GROMA_UPDATE_PUBKEY).
+#   groma_<GOOS>_<GOARCH>[.exe]   + .sha256 + .sig
+#   groma-checks.tar.gz           + .sha256 + .sig
+# Signatures are detached ed25519 over the raw file bytes. The private key
+# exists only in the `sign` job (repository secret GROMA_SIGNING_KEY); the
+# build jobs never see it.
+# The `sign` job runs only for tags whose commit is on main and uses the
+# protected `release` environment: restrict that environment to `v*` tags
+# and required reviewers, and protect `v*` tags (see README "Releasing").
+# The release public key (repository variable GROMA_UPDATE_PUBKEY) is
+# embedded at build time as the default update key.
 #
 # Actions are pinned to commit SHAs (the comment names the tag they were
 # resolved from).
@@ -53,10 +57,19 @@ jobs:
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: "0"
           TAG: ${{ github.ref_name }}
+          UPDATE_PUBKEY: ${{ vars.GROMA_UPDATE_PUBKEY }}
         run: |
           ext=""; [ "$GOOS" = windows ] && ext=".exe"
           mkdir -p dist
           ldflags="-s -w -X github.com/TyrusRC/groma/cmd/groma/cmd.version=${TAG#v}"
+          if [ -n "$UPDATE_PUBKEY" ]; then
+            case "$UPDATE_PUBKEY" in
+              *[!A-Za-z0-9+/=]*) echo "GROMA_UPDATE_PUBKEY must be hex or base64"; exit 1 ;;
+            esac
+            ldflags="$ldflags -X github.com/TyrusRC/groma/cmd/groma/cmd.defaultUpdatePubKey=$UPDATE_PUBKEY"
+          else
+            echo "::warning::GROMA_UPDATE_PUBKEY is not set; binaries carry no default update key"
+          fi
           go build -trimpath \
             -ldflags "$ldflags" \
             -o "dist/groma_${GOOS}_${GOARCH}${ext}" ./cmd/groma
@@ -86,22 +99,48 @@ jobs:
           path: dist/groma-checks.tar.gz
           if-no-files-found: error
 
-  checksums:
+  sign:
     needs: [build, bundle]
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
+    environment: release
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: Refuse tags whose commit is not on main
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || {
+            echo "tag ${GITHUB_REF_NAME} points at ${GITHUB_SHA}, which is not on main; refusing to sign"
+            exit 1
+          }
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          check-latest: true
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: artifacts
           merge-multiple: true
-      - name: SHA-256 sidecars
+      - name: Checksums and signatures
+        env:
+          GROMA_SIGNING_KEY: ${{ secrets.GROMA_SIGNING_KEY }}
+          GROMA_UPDATE_PUBKEY: ${{ vars.GROMA_UPDATE_PUBKEY }}
         run: |
           set -euo pipefail
+          test -n "$GROMA_SIGNING_KEY" || { echo "GROMA_SIGNING_KEY secret is not set"; exit 1; }
           cd artifacts
           for f in groma_* groma-checks.tar.gz; do
             sha256sum "$f" | awk '{print $1}' > "$f.sha256"
           done
-          ls -l
+          cd ..
+          # tools/sign skips the .sha256 sidecars the glob also matches,
+          # verifies each signature and, when GROMA_UPDATE_PUBKEY is set,
+          # refuses a signing key that does not match the embedded key.
+          go run ./tools/sign sign artifacts/groma_* artifacts/groma-checks.tar.gz
+          ls -l artifacts
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-assets
@@ -109,7 +148,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: checksums
+    needs: sign
     runs-on: ubuntu-latest
     permissions:
       contents: write
