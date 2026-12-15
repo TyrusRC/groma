@@ -556,8 +556,8 @@ was verified against the key (`--rollback` takes no `--url`/`--sha256`).
 checks when the last successful update is older than 24h (set
 `GROMA_AUTO_UPDATE_INTERVAL`, e.g. `12h`, minimum `1h`; after a failure it
 retries after 1h). It applies the same verification as `update-checks`
-(SHA-256 and the mandatory signature). A build without an embedded release
-key and without `GROMA_CHECKS_PUBKEY` refuses unsigned bundles: auto-update
+(SHA-256 and the mandatory signature). A build whose release key was removed
+and without `GROMA_CHECKS_PUBKEY` refuses unsigned bundles: auto-update
 then prints one line (once per interval) and installs nothing. It is
 fail-open — a network or verification failure prints one warning line and
 the scan uses the installed/bundled checks — and is capped at 15 seconds. A
@@ -574,12 +574,12 @@ loading, so it never sees a half-installed set.
 **Binary updates (`--self`).** groma downloads the release asset for its
 platform (`groma_<GOOS>_<GOARCH>`, `.exe` on Windows), checks its SHA-256
 (`<asset>.sha256`) and **requires** a valid ed25519 signature
-(`<asset>.sig`) against the release key embedded in release builds, or a key
+(`<asset>.sig`) against the release key built into groma (release and `go install` builds alike), or a key
 you configure with `--pubkey` or `GROMA_UPDATE_PUBKEY`. The version recorded
 in the signed binary's build info must match the release tag and may not be
 older than the running version (no downgrade without `--force`); Go
 pseudo-versions (`v0.0.0-<timestamp>-<rev>`) count as development builds.
-Without a key it refuses: a checksum published next
+A build with its key removed refuses: a checksum published next
 to the binary comes from the same place as the binary, so it only detects
 corruption, not a compromised release — use
 `go install github.com/TyrusRC/groma/cmd/groma@latest` instead. Prereleases
@@ -605,10 +605,10 @@ metadata comes from the GitHub releases API (override:
   signing key.
 - Authenticity (mandatory, fail-closed): a valid detached ed25519 signature
   `<url>.sig` (raw, hex or base64, over the archive bytes) against the key
-  embedded at build time
-  (`-X github.com/TyrusRC/groma/cmd/groma/cmd.defaultUpdatePubKey=<hex>`),
+  built into the source (a fork overrides it at build time with
+  `-X github.com/TyrusRC/groma/cmd/groma/cmd.defaultUpdatePubKey=<key>`),
   or `--pubkey` / `GROMA_CHECKS_PUBKEY` (hex or base64), which override it.
-  Until a key is embedded or provided, bundle updates are refused with a
+  Without any key, bundle updates are refused with a
   clear message; the hidden `--allow-unsigned` flag is the explicit, unsafe
   opt-out.
 - No downgrade: the bundle's `VERSION` (inside the signed archive) may not

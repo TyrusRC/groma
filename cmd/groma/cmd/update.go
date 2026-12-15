@@ -26,15 +26,16 @@ import (
 	"github.com/TyrusRC/groma/internal/updater"
 )
 
-// defaultUpdatePubKey is the release ed25519 public key (hex or base64),
-// embedded at build time by the release pipeline:
+// defaultUpdatePubKey is the release ed25519 public key (base64). It is a
+// public value, so it lives in the source: a `go install` build, which gets
+// no -ldflags, verifies releases exactly like a release binary does. A fork
+// that signs with its own key overrides it at build time:
 //
-//	-ldflags "-X github.com/TyrusRC/groma/cmd/groma/cmd.defaultUpdatePubKey=<hex>"
+//	-ldflags "-X github.com/TyrusRC/groma/cmd/groma/cmd.defaultUpdatePubKey=<key>"
 //
-// It verifies both release binaries and check bundles. Empty in source:
-// a build without it refuses unsigned bundles unless a key is supplied
-// (--pubkey, GROMA_CHECKS_PUBKEY / GROMA_UPDATE_PUBKEY).
-var defaultUpdatePubKey = ""
+// It verifies both release binaries and check bundles; --pubkey,
+// GROMA_CHECKS_PUBKEY and GROMA_UPDATE_PUBKEY take precedence.
+var defaultUpdatePubKey = "gsc3abC5rvg/B6rV32LCrvSUkH5bU+94nJZv+a6hRCI="
 
 var (
 	updateChecksURL           string

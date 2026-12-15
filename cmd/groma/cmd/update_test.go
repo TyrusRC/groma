@@ -42,7 +42,10 @@ func testBundle(t *testing.T) []byte {
 }
 
 func resetUpdateFlags(t *testing.T) {
+	oldKey := defaultUpdatePubKey
+	defaultUpdatePubKey = "" // tests opt in to a key explicitly
 	t.Cleanup(func() {
+		defaultUpdatePubKey = oldKey
 		updateChecksURL, updateChecksSHA256, updateChecksPubKey = "", "", ""
 		updateChecksRollback, updateChecksAllowUnsigned, updateChecksForce = false, false, false
 		updateChecksClient = nil
@@ -97,6 +100,7 @@ func TestUpdateChecksCommandRegistered(t *testing.T) {
 func resetGromaUpdateFlags(t *testing.T) {
 	t.Helper()
 	oldVersion, oldKey := version, defaultUpdatePubKey
+	defaultUpdatePubKey = "" // tests opt in to a key explicitly
 	t.Cleanup(func() {
 		updateAllowUnsig, defaultUpdatePubKey = false, oldKey
 		updateChecksOnly, updateIntelOnly, updateDryRun, updateSelf = false, false, false, false
@@ -655,5 +659,11 @@ func TestBundleIsOlder(t *testing.T) {
 	}
 	if _, ok := bundleIsOlder("sha256-abcdef012345", "1.3.0"); ok {
 		t.Error("a digest-prefix version is not comparable")
+	}
+}
+
+func TestBuiltInReleaseKeyIsAValidEd25519PublicKey(t *testing.T) {
+	if _, err := updater.ParsePublicKey(defaultUpdatePubKey); err != nil {
+		t.Fatalf("the key built into the source must parse: %v", err)
 	}
 }
