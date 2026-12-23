@@ -180,3 +180,32 @@ func TestSYNSettleFollowsRTT(t *testing.T) {
 		}
 	}
 }
+
+// TestRecheckRefusedVouchesForAHostWithoutOpenPorts: a mostly silent host that
+// only ever refuses gets its evidence of steady filtering from refused ports.
+func TestRecheckRefusedVouchesForAHostWithoutOpenPorts(t *testing.T) {
+	for _, throttled := range []bool{false, true} {
+		results := make([]PortResult, 200)
+		order := make([]int, len(results))
+		for i := range results {
+			order[i] = i
+			results[i] = PortResult{Port: i + 1, Checked: true, Filtered: i >= 10, Attempts: 2}
+			if i < 10 {
+				results[i].Attempts = 1
+			}
+		}
+		dials := 0
+		sc := &Scanner{}
+		sc.dialFunc = func(context.Context, string) (net.Conn, error) {
+			dials++
+			if throttled {
+				return nil, &net.OpError{Op: "dial", Net: "tcp", Err: timeoutErr{}}
+			}
+			return nil, refused()
+		}
+		sc.recheckRefused(context.Background(), "h", order, results)
+		if s := SummarizeSweep(results); s.SteadyFilter() == throttled || dials == 0 || dials > 2*maxWatchedPorts {
+			t.Errorf("throttled=%v: %d dial(s), summary %+v", throttled, dials, s)
+		}
+	}
+}

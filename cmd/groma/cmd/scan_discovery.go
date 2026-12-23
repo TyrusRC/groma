@@ -219,16 +219,16 @@ func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check)
 	pre := preScanBudget()
 
 	if scanPing {
-		live := discovery.FilterAlive(discovery.WithPacing(ctx, pre.limiter, pre.gate), hosts, 1*time.Second, hostPoolSize(len(hosts)))
+		live := filterAlive(discovery.WithPacing(ctx, pre.limiter, pre.gate), hosts, 1*time.Second, hostPoolSize(len(hosts)))
 		dead := pingDeadHosts(hosts, live)
 		reportPingDead(len(hosts), dead)
 		autopilotAdd(plan.StageCounts{Skipped: len(dead)})
+		// A skipped host was not scanned: without a gap its missing ports
+		// would read as closed.
+		for _, h := range dead {
+			scanCoverageGaps = append(scanCoverageGaps, reporting.CoverageGap{Host: h, Module: pingGapModule, Reason: "no answer to the --ping liveness probe (TCP " + joinPorts(discovery.AlivePorts(), len(discovery.AlivePorts())) + "); not scanned"})
+		}
 		if len(live) == 0 && len(hosts) > 0 {
-			// Nothing was scanned: an empty report would read as a clean
-			// network, so the scan is incomplete and says why per host.
-			for _, h := range dead {
-				scanCoverageGaps = append(scanCoverageGaps, reporting.CoverageGap{Host: h, Module: pingGapModule, Reason: "no answer to the --ping liveness probe (TCP " + joinPorts(discovery.AlivePorts(), len(discovery.AlivePorts())) + "); not scanned"})
-			}
 			sortCoverageGaps(scanCoverageGaps)
 			return nil, true
 		}
@@ -429,8 +429,11 @@ const (
 	rttSampleCap   = 4 * time.Second
 )
 
-// pingGapModule is the coverage-gap module of a host --ping found dead
-// when no host answered at all.
+// filterAlive is the --ping liveness pass (a var for tests).
+var filterAlive = discovery.FilterAlive
+
+// pingGapModule is the coverage-gap module of a host --ping found dead and
+// skipped.
 const pingGapModule = "host-discovery"
 
 // pingDeadHosts returns the hosts not in live, in order.

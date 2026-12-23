@@ -100,7 +100,9 @@ func (s SweepSummary) DropsByDefault() bool {
 // its policy, not throttling of this scan: every port was probed, every silent
 // one at least twice, none answered only on a later probe, and ports known to
 // answer kept answering when re-dialed. Only then are its silent ports
-// "filtered" (as nmap reports them) rather than undetermined.
+// "filtered" (as nmap reports them) rather than undetermined. A full-range
+// sweep whose budget ends before every silent port is re-probed does not
+// qualify: a port probed once may be open behind one lost SYN.
 func (s SweepSummary) SteadyFilter() bool {
 	return s.DropsByDefault() && s.Unchecked == 0 && s.NotReprobed == 0 &&
 		s.LateAnswers == 0 && s.Relapsed == 0 && s.Rechecked > 0

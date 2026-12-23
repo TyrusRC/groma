@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/TyrusRC/groma/internal/core"
 	"github.com/TyrusRC/groma/internal/discovery"
@@ -193,5 +194,43 @@ func TestReportedServicePrefersIdentifiedApplication(t *testing.T) {
 	got := reportedTCPServices(hd)
 	if got[9000] != "minio" || got[8443] != "https" {
 		t.Errorf("services = %v", got)
+	}
+}
+
+// TestFullRangeSweepCutShortOnADroppingHostIsACoverageGap: ports the budget
+// left with a single probe are unknown even on a host that otherwise shows
+// steady filtering.
+func TestFullRangeSweepCutShortOnADroppingHostIsACoverageGap(t *testing.T) {
+	rs := make([]discovery.PortResult, 65535)
+	for i := range rs {
+		rs[i] = discovery.PortResult{Port: i + 1, Checked: true, Filtered: true, Attempts: 2}
+		if i >= 40000 {
+			rs[i].Attempts = 1
+		}
+	}
+	rs[442] = discovery.PortResult{Port: 443, Open: true, Checked: true, Attempts: 1, Rechecked: true}
+	var cov hostCoverage
+	captureStderr(t, func() { reportSweepReliability("h", rs, &cov) })
+	if gaps := cov.list(); len(gaps) != 1 || !strings.Contains(gaps[0].Reason, "25535 probed only once (time budget)") {
+		t.Errorf("gaps = %+v", gaps)
+	}
+}
+
+// TestPingSkippedHostIsACoverageGapWhenAnotherIsLive: a host --ping skipped was
+// not scanned, whether or not the other hosts were. It is never dialed here.
+func TestPingSkippedHostIsACoverageGapWhenAnotherIsLive(t *testing.T) {
+	resetScanState(t)
+	scanPing, scanPorts = true, "1"
+	scanUDP, scanNVD, scanIntel, scanCheckDefaultCreds = false, false, false, false
+	scanCheckpoint = nil
+	orig := filterAlive
+	t.Cleanup(func() { filterAlive = orig })
+	filterAlive = func(context.Context, []string, time.Duration, int) []string { return []string{"127.0.0.1"} }
+	var incomplete bool
+	captureStderr(t, func() {
+		_, incomplete = scanTargets(context.Background(), []string{"127.0.0.1", "192.0.2.1"}, nil)
+	})
+	if len(scanCoverageGaps) != 1 || scanCoverageGaps[0].Host != "192.0.2.1" || scanCoverageGaps[0].Module != pingGapModule || !incomplete {
+		t.Errorf("incomplete=%v gaps=%+v", incomplete, scanCoverageGaps)
 	}
 }

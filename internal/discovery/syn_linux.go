@@ -213,6 +213,7 @@ func (s *Scanner) ScanSYN(ctx context.Context, host string, ports []int) ([]Port
 	}
 
 	s.confirmOpen(ctx, host, results)
+	s.recheckRefused(ctx, host, order, results)
 
 	unchecked := 0
 	for _, r := range results {
@@ -437,7 +438,7 @@ func (s *Scanner) confirmOpen(ctx context.Context, host string, results []PortRe
 				if r.Open {
 					break
 				}
-				relapsed = true
+				relapsed = attempt > 0 // one failure can be ordinary loss
 			}
 			if r.Open {
 				r.Stack = results[i].Stack // the confirming connect cannot see the SYN+ACK
@@ -452,6 +453,19 @@ func (s *Scanner) confirmOpen(ctx context.Context, host string, results []PortRe
 		}(i)
 	}
 	wg.Wait()
+}
+
+// recheckRefused re-dials a few refused ports of a mostly silent host with no
+// open port, whose steady filtering confirmOpen had nothing to confirm with.
+func (s *Scanner) recheckRefused(ctx context.Context, host string, order []int, results []PortResult) {
+	if !SummarizeSweep(results).DropsByDefault() {
+		return
+	}
+	for _, i := range answeringPorts(order, results) {
+		if !results[i].Open {
+			s.recheckAnswering(ctx, host, &results[i], s.Gate, s.DialTimeout)
+		}
+	}
 }
 
 // resolveIPv4 returns host's IPv4 scan address: the pinned one when ctx

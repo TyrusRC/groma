@@ -343,3 +343,31 @@ func TestScanTellsSteadyFilteringFromThrottling(t *testing.T) {
 		}
 	}
 }
+
+// TestRecheckAnsweringToleratesOneLostProbe: a single failed re-dial is
+// ordinary loss; two in a row mean the port stopped answering.
+func TestRecheckAnsweringToleratesOneLostProbe(t *testing.T) {
+	for _, open := range []bool{true, false} {
+		for lost := 0; lost <= 2; lost++ {
+			dials := 0
+			sc := &Scanner{}
+			sc.dialFunc = func(context.Context, string) (net.Conn, error) {
+				dials++
+				if dials <= lost {
+					return nil, &net.OpError{Op: "dial", Net: "tcp", Err: timeoutErr{}}
+				}
+				if !open {
+					return nil, refused()
+				}
+				c, peer := net.Pipe()
+				peer.Close()
+				return c, nil
+			}
+			known := PortResult{Port: 22, Open: open, Checked: true}
+			sc.recheckAnswering(context.Background(), "h", &known, nil, 0)
+			if known.Relapsed != (lost == 2) || known.Rechecked != (lost < 2) || dials != min(lost+1, 2) {
+				t.Errorf("open=%v lost=%d: %+v after %d dial(s)", open, lost, known, dials)
+			}
+		}
+	}
+}
