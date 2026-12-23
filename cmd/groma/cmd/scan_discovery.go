@@ -361,6 +361,30 @@ func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check)
 		all = append(all, f...)
 	}
 	scanInventories = collectInventories(hosts, discovered)
+
+	// NVD runs once for the whole scan, not per host: a single client
+	// shares one rate-limit budget (the NVD free tier is 5 req/30s), and
+	// deduplicating CPEs across every host avoids re-querying a version
+	// that appears on many hosts. Running it inside the per-host pool
+	// would spin up one unsynchronized client per host and get throttled.
+	// An interrupted scan sends no query, but still records what is missing.
+	if scanNVD {
+		var allObs []checks.Observation
+		for _, host := range hosts {
+			if hd := discovered[host]; hd != nil {
+				allObs = append(allObs, hd.observations...)
+			}
+		}
+		nvdFindings, gaps := lookupNVD(ctx, allObs)
+		all = append(all, nvdFindings...)
+		for _, g := range gaps {
+			if hd := discovered[g.Host]; hd != nil {
+				hd.coverage.add(g)
+			}
+		}
+		all = append(all, coverageGapFindings(gaps)...)
+	}
+
 	for _, host := range hosts {
 		if hd := discovered[host]; hd != nil {
 			scanCoverageGaps = append(scanCoverageGaps, hd.coverage.list()...)
@@ -371,23 +395,6 @@ func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check)
 	// Fail closed: a check that could not complete leaves the report
 	// unable to vouch for that port, exactly like an unfinished sweep.
 	incomplete = incomplete || len(scanCoverageGaps) > 0
-
-	// NVD runs once for the whole scan, not per host: a single client
-	// shares one rate-limit budget (the NVD free tier is 5 req/30s), and
-	// deduplicating CPEs across every host avoids re-querying a version
-	// that appears on many hosts. Running it inside the per-host pool
-	// would spin up one unsynchronized client per host and get throttled.
-	if scanNVD && ctx.Err() == nil {
-		var allObs []checks.Observation
-		for _, host := range hosts {
-			if hd := discovered[host]; hd != nil {
-				allObs = append(allObs, hd.observations...)
-			}
-		}
-		nvdFindings, nvdIncomplete := lookupNVD(ctx, allObs)
-		all = append(all, nvdFindings...)
-		incomplete = incomplete || nvdIncomplete
-	}
 
 	// Settle version-based CVE findings on services whose banner names the
 	// exact distro package against the distribution's security tracker,

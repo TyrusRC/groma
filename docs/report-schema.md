@@ -125,8 +125,8 @@ type `open_port`.
 | `coverage_gaps[]` | object, optional | A check that could not finish |
 | `coverage_gaps[].host` | string | The host |
 | `coverage_gaps[].port` | integer, optional | The port; absent for a host-level gap |
-| `coverage_gaps[].protocol` | string, optional | `tcp` or `udp` |
+| `coverage_gaps[].protocol` | string, optional | `tcp`, `udp`, or `local` for a credentialed audit |
 | `coverage_gaps[].service` | string, optional | Service name |
-| `coverage_gaps[].module` | string | The check, e.g. `port-sweep`, `service-probe`, `tls-inspection`, `ssh-inspection`, `default-credentials`, `host-reachability`, `interrupted` |
+| `coverage_gaps[].module` | string | The check, e.g. `port-sweep`, `service-probe`, `tls-inspection`, `ssh-inspection`, `default-credentials`, `host-reachability`, `nvd` (CVE lookup), `interrupted` |
 | `coverage_gaps[].reason` | string | Why |
 | `coverage_gaps[].attempts` | integer, optional | Connection attempts made |

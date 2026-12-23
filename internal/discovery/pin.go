@@ -90,10 +90,6 @@ func PinFrom(ctx context.Context) (Pin, bool) {
 	return p, ok
 }
 
-// PinnedAddr is addr with a pinned host name replaced by its pinned address,
-// for a dial made outside this package.
-func PinnedAddr(ctx context.Context, addr string) string { return pinnedAddr(ctx, addr) }
-
 // pinnedAddr rewrites a host:port whose host is the pinned name to the
 // pinned address; anything else is returned unchanged.
 func pinnedAddr(ctx context.Context, addr string) string {

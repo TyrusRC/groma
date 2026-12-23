@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -87,8 +88,12 @@ func QueryWindows(ctx context.Context, host string, creds WinCredentials, opts W
 	if pin, ok := discovery.PinFrom(ctx); ok && opts.HTTP {
 		endpointHost = pin.Addr().String()
 	}
-	dial := func(network, addr string) (net.Conn, error) {
-		return (&net.Dialer{Timeout: opts.Timeout, KeepAlive: 30 * time.Second}).Dial(network, discovery.PinnedAddr(ctx, addr))
+	dial := func(_, addr string) (net.Conn, error) { return discovery.DialSession(ctx, addr, opts.Timeout) }
+	if opts.HTTP {
+		// Nor can its connections be paced one by one: the session waits once.
+		if err := discovery.WaitTurn(ctx, net.JoinHostPort(host, strconv.Itoa(opts.Port))); err != nil {
+			return nil, fmt.Errorf("audit: %s: winrm: %w", host, err)
+		}
 	}
 	endpoint := winrm.NewEndpoint(endpointHost, opts.Port, !opts.HTTP, opts.InsecureSkipVerify, nil, nil, nil, opts.Timeout)
 	if opts.InsecureSkipVerify {

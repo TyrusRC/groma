@@ -71,7 +71,7 @@ These are all the flags `groma scan --help` shows:
 |---|---|
 | `--ports <spec>` | Ports to scan, nmap format (`80,443`, `1-1000`). Default: every TCP port, 1-65535. |
 | `--exclude <targets>` | Hosts, CIDRs or ranges never to contact, comma-separated and repeatable. A host name excludes its addresses too, and a target name that resolves to an excluded address is left out. An entry that cannot be parsed or resolved stops the scan. |
-| `--rate <n>` | At most `n` new connections per second over the whole scan. Default: adaptive. |
+| `--rate <n>` | At most `n` new connections per second over the whole scan, credentialed audits included (a WinRM audit over plain HTTP counts as one). Default: adaptive. |
 | `--safe` | Production-friendly scanning (see [Safe mode](#safe-mode)). |
 | `--auth <file>` | Credential profile file: which credentials may go to which hosts (see [Credentialed audits](#credentialed-audits---auth)). |
 | `--compliance <file>` | Tenable `.audit` CIS/DISA-STIG policy, run over SSH on hosts with an SSH profile. |
@@ -146,7 +146,7 @@ behind every choice. The rules:
 - **Coverage gaps.** Any check that could not complete (a credential check
   whose connection failed, a port no service probe could reach, a TLS/SSH/SMB
   inspection that never connected or was cut off, a host that went dark, ports the sweep
-  could not settle) is printed as
+  could not settle, an NVD lookup that failed) is printed as
   `groma: coverage: <host>: default-credentials ssh/4445 FAILED after 3
   attempts (timeout)`, listed in the text report and the JSON report's
   `coverage_gaps` array (`host`, `port`, `module`, `reason`, ...), reported as
@@ -155,7 +155,8 @@ behind every choice. The rules:
   (`--safe`, `--check-default-creds=false`, ...) are not gaps.
 - **Firewall rejects.** A port answered with an ICMP unreachable is reported
   as filtered (and counted as `rejected`) when the host itself keeps answering
-  on another port. When nothing else answers, the same error can be a routing
+  on another port and a sample of the ports is still rejected on a second
+  look. When nothing else answers, the same error can be a routing
   or ARP failure, so the port stays unknown and the scan is incomplete.
 - **Printer ports.** Nothing is ever sent to TCP 9100-9107: a JetDirect
   printer prints whatever arrives. They are reported open and "not probed".

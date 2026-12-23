@@ -356,11 +356,15 @@ func (s *Scanner) Scan(ctx context.Context, host string, ports []int) ([]PortRes
 	return results, nil
 }
 
+// rejectSample is how many rejected ports settleRejected dials again.
+const rejectSample = 8
+
 // settleRejected turns the ports an ICMP unreachable came back for into
 // filtered ones (Rejected). The same error comes from a failed ARP or a lost
 // route, so it is a verdict about the port only when the host answers on
-// another port, checked once more after the last of them; otherwise the ports
-// stay unknown.
+// another port and, with the route proven up, a sample of the ports is still
+// rejected; otherwise the ports stay unknown. A sampled port that gives another
+// result keeps that result.
 func (s *Scanner) settleRejected(ctx context.Context, host string, order []int, results []PortResult, gate chan struct{}) {
 	var rejected []int
 	for i, r := range results {
@@ -369,10 +373,37 @@ func (s *Scanner) settleRejected(ctx context.Context, host string, order []int, 
 		}
 	}
 	known := answeringPorts(order, results)
-	if len(rejected) == 0 || len(known) == 0 || !s.recheckAnswering(ctx, host, &results[known[0]], gate, ReprobeTimeout(s.DialTimeout)) {
+	timeout := ReprobeTimeout(s.DialTimeout)
+	if len(rejected) == 0 || len(known) == 0 || !s.recheckAnswering(ctx, host, &results[known[0]], gate, timeout) {
+		return
+	}
+	n := min(rejectSample, len(rejected))
+	sample, all := make([]PortResult, n), make([]int, n)
+	at := func(k int) int { return rejected[k*len(rejected)/n] } // spread over the ports
+	for k := range sample {
+		sample[k].Port, all[k] = results[at(k)].Port, k
+	}
+	s.runPass(ctx, host, all, sample, gate, nil, timeout, true)
+	still, answered := false, false
+	for k, r := range sample {
+		switch {
+		case r.Checked:
+			// A timeout is no contradiction: ICMP answers are rate-limited.
+			answered = answered || !r.Filtered
+			r.Attempts += results[at(k)].Attempts
+			results[at(k)] = r
+		case IsUnreachable(r.Err):
+			still = true
+		}
+	}
+	// The route must have held during the sample too.
+	if !still || answered || !s.recheckAnswering(ctx, host, &results[known[0]], gate, timeout) {
 		return
 	}
 	for _, i := range rejected {
+		if results[i].Checked {
+			continue
+		}
 		results[i] = PortResult{Port: results[i].Port, Checked: true, Filtered: true, Rejected: true, Attempts: results[i].Attempts + 1}
 	}
 }

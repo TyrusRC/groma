@@ -390,16 +390,22 @@ func newNVDClient() *nvd.Client {
 	return nvd.NewClient(apiKey, cacheDir)
 }
 
+// nvdGapModule is the coverage-gap module of a CVE lookup that did not finish.
+const nvdGapModule = "nvd"
+
+// newNVDQuerier is a var for tests.
+var newNVDQuerier = func() nvdQuerier { return newNVDClient() }
+
 // lookupNVD looks up CVEs from the NIST NVD API for each observation that
 // has a CPE and a version, deduplicating by CPE so a service version seen
-// on many ports/hosts is queried once. incomplete is true when any lookup
-// failed: the report may be missing CVEs, and the caller must treat the
-// scan as incomplete (fail a CI gate closed), not as clean.
-func lookupNVD(ctx context.Context, observations []checks.Observation) (core.Findings, bool) {
-	return lookupNVDWith(ctx, newNVDClient(), observations)
+// on many ports/hosts is queried once. Every service whose lookup failed, or
+// did not run because ctx ended, gets a coverage gap: the report may be missing
+// CVEs there, and the caller must treat the host as incomplete, not as clean.
+func lookupNVD(ctx context.Context, observations []checks.Observation) (core.Findings, []reporting.CoverageGap) {
+	return lookupNVDWith(ctx, newNVDQuerier(), observations)
 }
 
-func lookupNVDWith(ctx context.Context, client nvdQuerier, observations []checks.Observation) (core.Findings, bool) {
+func lookupNVDWith(ctx context.Context, client nvdQuerier, observations []checks.Observation) (core.Findings, []reporting.CoverageGap) {
 	type cpeObs struct {
 		names []string // NVD CPE names to try, best first
 		obs   []checks.Observation
@@ -449,14 +455,29 @@ func lookupNVDWith(ctx context.Context, client nvdQuerier, observations []checks
 	}
 
 	var findings core.Findings
-	incomplete := false
+	var gaps []reporting.CoverageGap
+	gapAt := map[string]bool{}
+	missed := func(obs []checks.Observation, reason string) {
+		for _, o := range obs {
+			// One gap per location: a package inventory has hundreds.
+			at := fmt.Sprintf("%s|%d|%s", o.Host, o.Port, o.Protocol)
+			if !gapAt[at] {
+				gapAt[at] = true
+				gaps = append(gaps, reporting.CoverageGap{Host: o.Host, Port: o.Port, Protocol: o.Protocol, Module: nvdGapModule, Reason: reason})
+			}
+		}
+	}
 	suppressedClientSide := 0
 	for _, key := range order {
 		co := seen[key]
+		if ctx.Err() != nil {
+			missed(co.obs, "the scan was interrupted before the NVD lookup; only the loaded checks were applied")
+			continue
+		}
 		matches, used, err := queryFirstNonEmpty(ctx, client, co.names)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "groma: nvd query for %s: %v\n", used, err)
-			incomplete = true
+			missed(co.obs, "the NVD lookup failed; only the loaded checks were applied")
 			continue
 		}
 		if verbose && len(matches) > 0 {
@@ -495,7 +516,7 @@ func lookupNVDWith(ctx context.Context, client nvdQuerier, observations []checks
 	if verbose && suppressedClientSide > 0 {
 		fmt.Fprintf(os.Stderr, "groma: nvd: suppressed %d client-side CVE finding(s) in total (remote banners only)\n", suppressedClientSide)
 	}
-	return findings, incomplete
+	return findings, gaps
 }
 
 const distroBudget = 5 * time.Minute

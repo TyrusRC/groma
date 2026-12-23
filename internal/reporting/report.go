@@ -134,7 +134,7 @@ type CoverageGap struct {
 	// Module names the check: default-credentials, service-probe,
 	// tls-inspection, ssh-inspection, smb-negotiate, port-sweep,
 	// probe-budget, host-discovery, host-reachability, interrupted,
-	// snmp-device-identification, ssh-audit, winrm-audit or compliance.
+	// nvd, snmp-device-identification, ssh-audit, winrm-audit or compliance.
 	Module string `json:"module"`
 	Reason string `json:"reason"`
 	// Attempts is how many connection attempts were made, when known.

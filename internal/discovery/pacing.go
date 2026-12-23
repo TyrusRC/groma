@@ -92,6 +92,31 @@ func DialUDP(ctx context.Context, addr string, timeout time.Duration) (net.Conn,
 	return conn, err
 }
 
+// DialSession opens a long-lived TCP connection, such as a credentialed audit
+// session, under the pacing carried by ctx: it waits for its turn like every
+// other dial, but does not hold a gate slot while it is open, so idle or slow
+// sessions cannot starve the probes. It makes a single attempt, to the pinned
+// address.
+func DialSession(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error) {
+	if err := WaitTurn(ctx, addr); err != nil {
+		return nil, err
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return (&net.Dialer{KeepAlive: 30 * time.Second}).DialContext(dialCtx, "tcp", pinnedAddr(ctx, addr))
+}
+
+// WaitTurn waits until ctx's pacing allows one more connection to addr, for a
+// dial made by a library that takes no dialer.
+func WaitTurn(ctx context.Context, addr string) error {
+	release, err := acquirePacing(ctx, hostKey(addr))
+	if err != nil {
+		return err
+	}
+	release()
+	return nil
+}
+
 func dialPaced(ctx context.Context, network, addr string, timeout time.Duration) (net.Conn, error) {
 	release, err := acquirePacing(ctx, hostKey(addr))
 	if err != nil {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"net"
 	"strconv"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -114,5 +115,42 @@ func TestValkeyIsNotReportedAsOldRedis(t *testing.T) {
 	}
 	if si := probe("# Server\r\nredis_version:7.2.4\r\nredis_mode:standalone\r\n"); si == nil || si.Product != "Redis" || si.Version != "7.2.4" {
 		t.Errorf("real Redis: got %+v", si)
+	}
+}
+
+// A route that drops for the sweep and its retry and then comes back answers
+// the known port again: that says nothing about the ports it swallowed.
+func TestScanTransientRouteDropDoesNotSettlePorts(t *testing.T) {
+	ports := []int{1}
+	for p := 100; p < 140; p++ {
+		ports = append(ports, p)
+	}
+	var mu sync.Mutex
+	calls := map[int]int{}
+	sc := &Scanner{DialTimeout: 50 * time.Millisecond, Concurrency: 8, Retries: 1}
+	sc.dialFunc = func(_ context.Context, addr string) (net.Conn, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		p := portOfAddr(addr)
+		if calls[p]++; p != 1 && calls[p] <= 2 {
+			return nil, unreachable()
+		}
+		return nil, refused()
+	}
+	results, err := sc.Scan(context.Background(), "127.0.0.1", ports)
+	if err == nil {
+		t.Error("ports the lost route swallowed are unknown: the scan is incomplete")
+	}
+	closed := 0
+	for _, r := range results[1:] {
+		if r.Filtered || r.Rejected {
+			t.Errorf("port %d settled as filtered: %+v", r.Port, r)
+		}
+		if r.Checked {
+			closed++
+		}
+	}
+	if closed == 0 || closed == len(ports)-1 {
+		t.Errorf("want a re-dialed sample to be closed and the rest unknown, got %d closed", closed)
 	}
 }

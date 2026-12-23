@@ -131,10 +131,8 @@ func Dial(ctx context.Context, host string, creds Credentials, opts Options) (*s
 		Timeout:         opts.DialTimeout,
 	}
 
-	dialCtx, cancel := context.WithTimeout(ctx, opts.DialTimeout)
-	defer cancel()
 	addr := net.JoinHostPort(host, fmt.Sprintf("%d", opts.Port))
-	conn, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", discovery.PinnedAddr(ctx, addr))
+	conn, err := discovery.DialSession(ctx, addr, opts.DialTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("audit: dialing %s: %w", addr, err)
 	}
