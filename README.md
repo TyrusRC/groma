@@ -474,8 +474,15 @@ cached 24 h under `~/.cache/groma/distro` (cache only with `--offline`),
 HTTPS only, capped at 256 MiB. Fail-open: no data leaves the finding
 *unproven*. Releases the tracker no longer covers (bullseye after its LTS
 ended) are only cleared when unstable fixed the CVE before the release
-branched. Apache/nginx `(Debian)` banners carry no package revision and
-Ubuntu is not resolved yet, so those stay *unproven*.
+branched. Apache/nginx `(Debian)` banners carry no package revision, so
+those stay *unproven*.
+
+Ubuntu packages (OpenSSH's `Ubuntu-3ubuntu13.20`) are settled the same
+way against Ubuntu's per-CVE records
+(`https://ubuntu.com/security/cves/<CVE>.json`). The release comes from
+the upstream version it ships (8.9p1 is jammy, 9.6p1 is noble). The
+records for the bundled OpenSSH checks are built into the binary, so
+those are settled with `--offline` too.
 
 ### Safe active probes
 
@@ -647,7 +654,7 @@ internal/
   creds/                default-credential checkers (wire + HTTP), read-only SNMP system query
   devices/              SNMP device signatures (sysDescr / sysObjectID → vendor, product, version, CPE)
   nvd/                  NVD API client with CPE 2.2→2.3 conversion + caching, client-side CVE classifier
-  distro/               Debian Security Tracker verdicts for banner-identified distro packages
+  distro/               Debian and Ubuntu tracker verdicts for banner-identified distro packages
   audit/                SSH/WinRM credentialed audits
   authprofile/          --auth credential profile file (scopes, env-var secret references)
   plan/                 the autopilot: scan plan from context

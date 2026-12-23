@@ -179,7 +179,7 @@ func init() {
 	f.String("nvd-api-key", "", "removed: set the NVD_API_KEY environment variable instead")
 	f.StringVar(&scanNVDCache, "nvd-cache", "", "directory to cache NVD responses (default: $HOME/.cache/groma/nvd)")
 	f.BoolVar(&scanIntel, "intel", true, "enrich CVE findings with CISA KEV and FIRST EPSS data")
-	f.BoolVar(&scanNoDistro, "no-distro-tracker", false, "do not query the Debian security tracker to settle distro-packaged version matches (also GROMA_NO_DISTRO_TRACKER=1)")
+	f.BoolVar(&scanNoDistro, "no-distro-tracker", false, "do not use the Debian and Ubuntu security trackers to settle distro-packaged version matches (also GROMA_NO_DISTRO_TRACKER=1)")
 	f.BoolVar(&scanIntelOffline, "intel-offline", false, "use only cached KEV/EPSS data (any age), never fetch")
 	f.StringVar(&scanIntelCache, "intel-cache", "", "directory to cache KEV/EPSS data (default: $HOME/.cache/groma/intel)")
 	f.BoolVar(&scanFailOnKEV, "fail-on-kev", false, "same as the --fail-on token kev")

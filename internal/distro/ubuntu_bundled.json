@@ -1,0 +1,202 @@
+{
+ "CVE-2019-6111": {
+  "packages": [
+   {
+    "name": "openssh",
+    "statuses": [
+     {
+      "description": "1:7.6p1-4ubuntu0.3",
+      "release_codename": "bionic",
+      "status": "released"
+     },
+     {
+      "description": "1:7.9p1-10",
+      "release_codename": "noble",
+      "status": "not-affected"
+     },
+     {
+      "description": "1:7.9p1-10",
+      "release_codename": "oracular",
+      "status": "not-affected"
+     },
+     {
+      "description": "1:7.9p1-10",
+      "release_codename": "jammy",
+      "status": "not-affected"
+     },
+     {
+      "description": "1:7.9p1-10",
+      "release_codename": "focal",
+      "status": "not-affected"
+     }
+    ]
+   }
+  ]
+ },
+ "CVE-2023-38408": {
+  "packages": [
+   {
+    "name": "openssh",
+    "statuses": [
+     {
+      "description": "1:8.2p1-4ubuntu0.8",
+      "release_codename": "focal",
+      "status": "released"
+     },
+     {
+      "description": "1:8.9p1-3ubuntu0.3",
+      "release_codename": "jammy",
+      "status": "released"
+     },
+     {
+      "description": "1:7.6p1-4ubuntu0.7+esm1",
+      "release_codename": "bionic",
+      "status": "released"
+     },
+     {
+      "description": "1:9.3p1-1ubuntu2",
+      "release_codename": "noble",
+      "status": "released"
+     },
+     {
+      "description": "1:9.3p1-1ubuntu2",
+      "release_codename": "oracular",
+      "status": "released"
+     },
+     {
+      "description": "1:9.3p1-1ubuntu2",
+      "release_codename": "plucky",
+      "status": "released"
+     },
+     {
+      "description": "1:9.3p1-1ubuntu2",
+      "release_codename": "questing",
+      "status": "released"
+     },
+     {
+      "description": "1:9.3p1-1ubuntu2",
+      "release_codename": "resolute",
+      "status": "released"
+     }
+    ]
+   }
+  ]
+ },
+ "CVE-2023-48795": {
+  "packages": [
+   {
+    "name": "openssh",
+    "statuses": [
+     {
+      "description": "1:7.6p1-4ubuntu0.7+esm3",
+      "release_codename": "bionic",
+      "status": "released"
+     },
+     {
+      "description": "1:8.2p1-4ubuntu0.10",
+      "release_codename": "focal",
+      "status": "released"
+     },
+     {
+      "description": "1:8.9p1-3ubuntu0.5",
+      "release_codename": "jammy",
+      "status": "released"
+     },
+     {
+      "description": "1:9.6p1-3ubuntu1",
+      "release_codename": "noble",
+      "status": "released"
+     },
+     {
+      "description": "1:9.6p1-3ubuntu1",
+      "release_codename": "oracular",
+      "status": "released"
+     },
+     {
+      "description": "1:9.6p1-3ubuntu1",
+      "release_codename": "plucky",
+      "status": "released"
+     },
+     {
+      "description": "1:9.6p1-3ubuntu1",
+      "release_codename": "questing",
+      "status": "released"
+     },
+     {
+      "description": "1:9.6p1-3ubuntu1",
+      "release_codename": "resolute",
+      "status": "released"
+     }
+    ]
+   }
+  ]
+ },
+ "CVE-2024-6387": {
+  "packages": [
+   {
+    "name": "openssh",
+    "statuses": [
+     {
+      "description": "1:8.9p1-3ubuntu0.10",
+      "release_codename": "jammy",
+      "status": "released"
+     },
+     {
+      "description": "1:9.6p1-3ubuntu13.3",
+      "release_codename": "noble",
+      "status": "released"
+     },
+     {
+      "description": "introduced in v8.5p1",
+      "release_codename": "bionic",
+      "status": "not-affected"
+     },
+     {
+      "description": "introduced in v8.5p1",
+      "release_codename": "focal",
+      "status": "not-affected"
+     }
+    ]
+   }
+  ]
+ },
+ "CVE-2025-26466": {
+  "packages": [
+   {
+    "name": "openssh",
+    "statuses": [
+     {
+      "description": "1:9.6p1-3ubuntu13.8",
+      "release_codename": "noble",
+      "status": "released"
+     },
+     {
+      "description": "1:9.7p1-7ubuntu4.2",
+      "release_codename": "oracular",
+      "status": "released"
+     },
+     {
+      "description": "9.9p1-3ubuntu3",
+      "release_codename": "plucky",
+      "status": "released"
+     },
+     {
+      "description": "code not present",
+      "release_codename": "bionic",
+      "status": "not-affected"
+     },
+     {
+      "description": "code not present",
+      "release_codename": "focal",
+      "status": "not-affected"
+     },
+     {
+      "description": "code not present",
+      "release_codename": "jammy",
+      "status": "not-affected"
+     }
+    ]
+   }
+  ]
+ }
+}
