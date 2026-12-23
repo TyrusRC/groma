@@ -65,6 +65,9 @@ func writePlan(w io.Writer, s *scanSetup, set *checks.CheckSet, p plan.Plan, now
 	fmt.Fprintln(b, "groma plan: dry run, nothing is sent to any target")
 	fmt.Fprintln(b)
 	fmt.Fprintf(b, "Targets:  %d host(s) from %s\n", len(s.hosts), strings.Join(s.specs, " "))
+	if ex := scanExclusion.Specs(); len(ex) > 0 {
+		fmt.Fprintf(b, "Excluded: %s\n", strings.Join(ex, " "))
+	}
 	fmt.Fprintf(b, "Plan:     %s\n", p.Explain())
 	for _, n := range p.Notes {
 		fmt.Fprintf(b, "          - %s\n", n)
@@ -159,6 +162,7 @@ func scanModules(set *checks.CheckSet, s *scanSetup) []moduleState {
 		{!scanSafe, "client-first service probes (Redis, PostgreSQL, RDP, MongoDB, AMQP, ZooKeeper, memcached)", safe(!scanSafe, "")},
 		{appProbeEnabled(), "web-app version probe (at most 4 GETs per web port)", "--no-app-probe or GROMA_NO_APP_PROBE=1"},
 		{scanUDP, "UDP service probes (DNS, NTP, SNMP, ...)", safe(scanUDP, "--udp=false")},
+		{!scanSafe, "probes on industrial-control ports (102, 502, 20000, 44818); printer ports 9100-9107 are never probed", safe(!scanSafe, "")},
 		{!scanSafe, "SMB negotiate on 445", safe(!scanSafe, "")},
 		{scanCheckDefaultCreds, "default-credential checks (vendor defaults, stop on first hit)", safe(scanCheckDefaultCreds, "--check-default-creds=false")},
 		{!scanSafe, "FTP anonymous-login check", safe(!scanSafe, "")},

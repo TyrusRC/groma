@@ -1,0 +1,153 @@
+{
+  "version": "1.1.0",
+  "tool": "groma",
+  "generated_at": "2026-01-02T03:04:05Z",
+  "targets": [
+    "192.0.2.8/29"
+  ],
+  "duration_ms": 1500,
+  "findings": [
+    {
+      "id": "f4",
+      "tool": "groma",
+      "type": "CVE-2024-6387",
+      "severity": "high",
+      "title": "regreSSHion",
+      "description": "Signal handler race in sshd.",
+      "host": "192.0.2.10",
+      "port": 22,
+      "protocol": "tcp",
+      "service": "ssh",
+      "product": "OpenSSH",
+      "version": "8.7",
+      "triage": "unproven",
+      "confidence": 0.5,
+      "version_unconfirmed": true,
+      "cwe": [
+        "CWE-364"
+      ],
+      "cvss": 8.1,
+      "cvss_vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H",
+      "cvss_version": "3.1",
+      "cvss_alt": [
+        {
+          "version": "2.0",
+          "score": 7.6,
+          "vector": "AV:N/AC:H/Au:N/C:C/I:C/A:C"
+        }
+      ],
+      "remediation": "Upgrade OpenSSH.",
+      "references": [
+        "https://example.com/a"
+      ],
+      "epss": 0.42,
+      "epss_percentile": 0.97,
+      "kev": true,
+      "kev_due_date": "2026-02-01",
+      "exploit_refs": [
+        "https://example.com/b"
+      ],
+      "timestamp": "2026-01-02T03:04:05Z"
+    },
+    {
+      "id": "f1",
+      "tool": "groma",
+      "type": "open_port",
+      "severity": "info",
+      "host": "192.0.2.10",
+      "port": 22,
+      "protocol": "tcp",
+      "service": "ssh",
+      "service_source": "banner",
+      "product": "OpenSSH",
+      "version": "8.7",
+      "evidence": "SSH-2.0-OpenSSH_8.7",
+      "timestamp": "2026-01-02T03:04:05Z"
+    },
+    {
+      "id": "f2",
+      "tool": "groma",
+      "type": "open_port",
+      "severity": "info",
+      "host": "192.0.2.10",
+      "port": 5984,
+      "protocol": "tcp",
+      "service": "couchdb",
+      "service_source": "port",
+      "timestamp": "2026-01-02T03:04:05Z"
+    },
+    {
+      "id": "f3",
+      "tool": "groma",
+      "type": "open_port",
+      "severity": "info",
+      "host": "192.0.2.10",
+      "port": 9100,
+      "protocol": "tcp",
+      "not_probed": true,
+      "timestamp": "2026-01-02T03:04:05Z"
+    }
+  ],
+  "summary": {
+    "total_findings": 4,
+    "critical": 0,
+    "high": 1,
+    "medium": 0,
+    "low": 0,
+    "info": 3
+  },
+  "kev_checked": true,
+  "kev_fetched_at": "2026-01-02T03:04:05Z",
+  "incomplete": true,
+  "hosts": [
+    {
+      "host": "192.0.2.10",
+      "address": "192.0.2.10",
+      "state": "up",
+      "incomplete": false,
+      "tcp_ports": {
+        "open": 3,
+        "closed": 90,
+        "filtered": 5,
+        "rejected": 2,
+        "unchecked": 0
+      },
+      "os": {
+        "name": "Linux",
+        "confidence": 60
+      }
+    },
+    {
+      "host": "192.0.2.11",
+      "state": "not-scanned",
+      "incomplete": true,
+      "tcp_ports": {
+        "open": 0,
+        "closed": 0,
+        "filtered": 0,
+        "rejected": 0,
+        "unchecked": 0
+      }
+    }
+  ],
+  "excluded": [
+    "192.0.2.9"
+  ],
+  "check_set": {
+    "version": "2026.01.01",
+    "sha256": "abc123",
+    "checks": 42
+  },
+  "coverage_gaps": [
+    {
+      "host": "192.0.2.10",
+      "port": 22,
+      "protocol": "tcp",
+      "service": "ssh",
+      "module": "ssh-inspection",
+      "reason": "timeout",
+      "attempts": 3
+    }
+  ],
+  "tool_version": "v0.0.0-golden"
+}

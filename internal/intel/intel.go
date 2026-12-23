@@ -70,6 +70,8 @@ type Client struct {
 
 	http *http.Client
 	now  func() time.Time
+
+	kevFetchedAt time.Time // when the catalog KEV last returned was fetched
 }
 
 // NewClient returns a client with the production endpoints and TTLs.

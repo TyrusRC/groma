@@ -114,9 +114,16 @@ func sameHostName(a, b string) bool {
 // probes, the sweep, the service probes and the analysis all reach the same
 // address. A nil cache resolves on every call.
 type PinCache struct {
+	// Excluded, if set, names the addresses that must not be contacted: a
+	// target that resolves to one fails with ErrExcluded.
+	Excluded func(netip.Addr) bool
+
 	mu sync.Mutex
 	m  map[string]*pinEntry
 }
+
+// ErrExcluded: the target resolved to an excluded address.
+var ErrExcluded = errors.New("resolves to an excluded address")
 
 type pinEntry struct {
 	once sync.Once
@@ -152,6 +159,11 @@ func (c *PinCache) Resolve(ctx context.Context, host string) (Pin, error) {
 	}
 	if e.err != nil {
 		return Pin{}, e.err
+	}
+	for _, a := range []netip.Addr{e.pin.V4, e.pin.V6} {
+		if c.Excluded != nil && a.IsValid() && c.Excluded(a) {
+			return Pin{}, fmt.Errorf("%s: %w (%s)", host, ErrExcluded, a)
+		}
 	}
 	// The label stays the caller's spelling of the name.
 	pin := e.pin

@@ -400,6 +400,17 @@ func validateNotifyFlags() ([]notify.Options, error) {
 	return opts, nil
 }
 
+// historyOptions identifies the options a scan's results depend on: the
+// checkpoint signature plus the exclusions, which a checkpoint already covers
+// through its host list.
+func historyOptions() string {
+	sig := scanSignature()
+	if ex := scanExclusion.Specs(); len(ex) > 0 {
+		sig += "|exclude=" + strings.Join(ex, ",")
+	}
+	return sig
+}
+
 // recordAndNotify saves the finished scan to history and posts webhooks.
 // Neither step can fail the scan: problems are warned about on stderr.
 func recordAndNotify(ctx context.Context, rep *reporting.Report, incomplete bool, hooks []notify.Options) {
@@ -415,7 +426,7 @@ func recordAndNotify(ctx context.Context, rep *reporting.Report, incomplete bool
 		}
 	}
 	if store != nil {
-		entry = history.NewEntry(rep, hashBytes([]byte(scanSignature())), incomplete)
+		entry = history.NewEntry(rep, hashBytes([]byte(historyOptions())), incomplete)
 		var err error
 		if baseline, err = store.LatestFor(entry.Targets, entry.OptionsDigest, scanAllowIncompleteBaseline); err != nil {
 			warn("reading scan history: %v", err)

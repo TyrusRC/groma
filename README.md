@@ -70,6 +70,8 @@ These are all the flags `groma scan --help` shows:
 | Flag | What it does |
 |---|---|
 | `--ports <spec>` | Ports to scan, nmap format (`80,443`, `1-1000`). Default: every TCP port, 1-65535. |
+| `--exclude <targets>` | Hosts, CIDRs or ranges never to contact, comma-separated and repeatable. A host name excludes its addresses too, and a target name that resolves to an excluded address is left out. An entry that cannot be parsed or resolved stops the scan. |
+| `--rate <n>` | At most `n` new connections per second over the whole scan, credentialed audits included (a WinRM audit over plain HTTP counts as one). Default: adaptive. |
 | `--safe` | Production-friendly scanning (see [Safe mode](#safe-mode)). |
 | `--auth <file>` | Credential profile file: which credentials may go to which hosts (see [Credentialed audits](#credentialed-audits---auth)). |
 | `--compliance <file>` | Tenable `.audit` CIS/DISA-STIG policy, run over SSH on hosts with an SSH profile. |
@@ -143,14 +145,25 @@ behind every choice. The rules:
   it was not scanned.
 - **Coverage gaps.** Any check that could not complete (a credential check
   whose connection failed, a port no service probe could reach, a TLS/SSH/SMB
-  inspection that never connected, a host that went dark, ports the sweep
-  could not settle) is printed as
+  inspection that never connected or was cut off, a host that went dark, ports the sweep
+  could not settle, an NVD lookup that failed) is printed as
   `groma: coverage: <host>: default-credentials ssh/4445 FAILED after 3
   attempts (timeout)`, listed in the text report and the JSON report's
   `coverage_gaps` array (`host`, `port`, `module`, `reason`, ...), reported as
   an informational `coverage-gap` finding per port, and marks the scan
   incomplete, so `--fail-on` fails closed. Modules switched off on purpose
   (`--safe`, `--check-default-creds=false`, ...) are not gaps.
+- **Firewall rejects.** A port answered with an ICMP unreachable is reported
+  as filtered (and counted as `rejected`) when the host itself keeps answering
+  on another port and a sample of the ports is still rejected on a second
+  look. When nothing else answers, the same error can be a routing
+  or ARP failure, so the port stays unknown and the scan is incomplete.
+- **Printer ports.** Nothing is ever sent to TCP 9100-9107: a JetDirect
+  printer prints whatever arrives. They are reported open and "not probed".
+  node_exporter also defaults to 9100, so it is not identified there.
+- **Interrupting.** Ctrl-C or SIGTERM stops the scan and writes a report of
+  what was found so far, marked incomplete with an `interrupted` gap for every
+  unfinished host; the exit code is not 0. A second signal quits at once.
 - **Time budget.** Per host, scaled with the sweep size and the open ports
   found, capped at 5 minutes (15 minutes for a full 1-65535 sweep, which runs
   two passes). A host that runs out of budget is reported
@@ -159,7 +172,9 @@ behind every choice. The rules:
   `.sarif` or `.sarif.json`, `.csv`, `.html`, `.cdx.json`, `.cdx` or
   `.sbom.json` for a CycloneDX SBOM; anything else and stdout are text). Colour and the live progress line appear only on an interactive
   terminal, never under CI (`CI`, `GITHUB_ACTIONS`, `GITLAB_CI`, ...) or with
-  `NO_COLOR` set.
+  `NO_COLOR` set. A report file is replaced only once the new one is
+  complete. The JSON format is described in
+  [docs/report-schema.md](docs/report-schema.md).
 - **Resume.** Every scan of more than one host records each finished host in
   a checkpoint under `$XDG_DATA_HOME/groma/checkpoints` (default
   `~/.local/share/groma/checkpoints`; directory 0700, files 0600), named by
@@ -189,7 +204,7 @@ matches any of them:
 | `low`, `medium`, `high`, `critical` | a finding at or above that severity |
 | `kev` | a finding listed in the CISA Known Exploited Vulnerabilities catalog |
 | `epss>=0.5` (or `epss>0.5`) | a finding whose EPSS exploit probability is at or above the value (0-1) |
-| `unproven` | also count version-based findings that are not confirmed (by default they are excluded: a distro may have backported the fix) |
+| `unproven` | also count version-based findings that are not confirmed (by default they are excluded: a distro may have backported the fix; a note on stderr says how many were left out) |
 
 Example: `--fail-on high,kev`. A bad expression is rejected before the scan
 starts. The gate fails closed (exit 1) when its verdict cannot be trusted:
@@ -223,7 +238,9 @@ every version with its own method.
 - client-first service probes that send a protocol hello (Redis `INFO`,
   PostgreSQL SSLRequest, RDP X.224, MongoDB, AMQP, ZooKeeper, memcached);
 - the SMB negotiate on 445 and the FTP anonymous-login check;
-- the UDP liveness check of staged scans.
+- the UDP liveness check of staged scans;
+- every probe on the industrial-control ports 102 (S7), 502 (Modbus), 20000
+  (DNP3) and 44818 (EtherNet/IP); they are reported open and "not probed".
 
 What still runs: the TCP sweep and passive banner read, HTTP GETs (service
 identification and the web-app version probe), TLS handshakes (TLS
@@ -316,7 +333,7 @@ unchanged behaviour, so existing scripts keep working: `--fast`, `--checks`,
 `--format` (overrides the `-o` extension), `--fail-on-kev`,
 `--fail-on-epss <v>`, `--fail-on-unproven` (the same as the `kev`, `epss>=v`
 and `unproven` tokens, evaluated by the same gate), `--timeout`,
-`--concurrency`, `--host-concurrency`, `--rate`, `--scan-type`, `--ping`,
+`--concurrency`, `--host-concurrency`, `--scan-type`, `--ping`,
 `--udp`, `--target-file`, `--resume <file>` (an explicit checkpoint; takes
 precedence over the automatic one), `--no-app-probe`, `--no-history`,
 `--history-keep`, `--allow-incomplete-baseline`, `--notify-on`,
@@ -473,9 +490,21 @@ service:
       fixed: "7.2.11"
 ```
 
-Version-only matches are evidence, not proof: on distro-packaged hosts
-they are reported as *unproven* (backports), and many CVEs also need a
-non-default configuration, which the check's description should say.
+Version-only matches are evidence, not proof. For server software that Linux
+distributions package (OpenSSH, Apache, nginx, Exim, MySQL, PHP, ...) they are
+reported as *unproven*, because a backported fix does not change the version.
+That includes banners that name no distribution: RHEL's sshd says only
+`OpenSSH_8.7`. A Windows build (`Apache/2.4.49 (Win64)`) and applications
+shipped by their vendor (Grafana, Jenkins, ...) stay *confirmed*. Many CVEs
+also need a non-default configuration, which the check's description should
+say.
+
+Terrapin (CVE-2023-48795) is settled by the server's own `KEXINIT`: dropped
+when it offers strict key exchange or no attackable cipher mode, *confirmed*
+otherwise. If the `KEXINIT` could not be read it stays *unproven*.
+
+Valkey, Dragonfly, KeyDB and Garnet answer as Redis 7.2.x for compatibility;
+they are reported under their own name and not matched against Redis CVEs.
 
 When a banner names the exact Debian package — OpenSSH's
 `Debian-5+deb11u7` is package `openssh` `1:8.4p1-5+deb11u7` for bullseye

@@ -51,6 +51,46 @@ func BackportNote(distro string) string {
 	return fmt.Sprintf("version-based match on a %s-packaged service; the distro may have backported the fix without changing the version — confirm with --ssh-audit", distro)
 }
 
+// NoDistroNote explains why a version-based match on a commonly packaged
+// service whose banner names no distribution is unconfirmed.
+const NoDistroNote = "version-based match; the banner names no distribution, and distributions package this product with backported fixes that do not change the version (RHEL's sshd, Debian's nginx); confirm with a credentialed audit (--auth)"
+
+// packagedProducts are the server products (lowercase, as service rules and
+// probes name them) that Linux distributions ship and patch in place, often
+// without saying so in the banner. Vendor-shipped applications (Grafana,
+// Jenkins, Elasticsearch, ...) are not in it: their version is what it says.
+var packagedProducts = map[string]bool{
+	"apache": true, "nginx": true, "lighttpd": true, "tomcat": true, "php": true,
+	"squid": true, "varnish": true, "python http.server": true,
+	"openssh": true, "dropbear ssh": true, "libssh": true,
+	"exim": true, "postfix": true, "sendmail": true, "opensmtpd": true,
+	"dovecot": true, "courier": true, "cyrus imap": true,
+	"vsftpd": true, "proftpd": true, "proftpd mod_sftp": true, "pure-ftpd": true,
+	"mysql": true, "mariadb": true, "postgresql": true,
+	"redis": true, "valkey": true, "memcached": true, "rabbitmq": true,
+	"rsync": true, "samba": true, "zookeeper": true, "asterisk call manager": true,
+	"cups": true, "cups-browsed": true, "bind": true, "dnsmasq": true,
+}
+
+// UnconfirmedReason returns why a version seen on the remote service obs does
+// not prove a missing fix, or "" when it does (or obs is not a remote
+// version).
+func UnconfirmedReason(obs Observation) string {
+	switch {
+	case obs.Source == SourcePackage || obs.Protocol == "local":
+		return ""
+	case obs.Distro != "":
+		return BackportNote(obs.Distro)
+	case packagedProducts[strings.ToLower(strings.TrimSpace(obs.Product))] && !obs.VendorBuild:
+		return NoDistroNote
+	}
+	return ""
+}
+
+// vendorBuildRe matches the platform a Windows build puts in its banner
+// ("Apache/2.4.49 (Win64)").
+var vendorBuildRe = regexp.MustCompile(`(?i)\(win(?:32|64)\)|for_windows`)
+
 // bannerPackageRule derives a distro package version from a banner that
 // carries the package revision. Only OpenSSH does so among common
 // services: Apache, nginx, ProFTPD and the like say "(Debian)" or
@@ -106,8 +146,10 @@ func PackageFromBanner(product, banner string) (pkg, version, release string, ok
 	return "", "", "", false
 }
 
-// withDistroPackage fills the Distro* package fields from banner.
+// withDistroPackage fills the fields that say who built the service from
+// banner.
 func (o Observation) withDistroPackage(banner string) Observation {
+	o.VendorBuild = vendorBuildRe.MatchString(banner)
 	if pkg, version, release, ok := PackageFromBanner(o.Product, banner); ok {
 		o.DistroPackage, o.DistroVersion, o.DistroRelease = pkg, version, release
 	}

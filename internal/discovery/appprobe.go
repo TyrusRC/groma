@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/TyrusRC/groma/internal/core"
 	"github.com/TyrusRC/groma/internal/netutil"
 )
 
@@ -129,7 +130,7 @@ func probeApp(ctx context.Context, host string, r PortResult, si *ServiceInfo) *
 		if version == "" && !confirmed {
 			continue
 		}
-		app := &ServiceInfo{Product: sig.product, Version: version, CPEs: []string{sig.cpe}, Service: sig.service, TLS: f.useTLS}
+		app := &ServiceInfo{Product: sig.product, Version: version, CPEs: []string{sig.cpe}, Service: sig.service, Source: core.ServiceSourceProbe, TLS: f.useTLS}
 		if version != "" {
 			return app
 		}

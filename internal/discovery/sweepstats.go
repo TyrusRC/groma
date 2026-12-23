@@ -16,6 +16,9 @@ type SweepSummary struct {
 	// probed only once (re-probe cap or time budget).
 	Undetermined int
 	NotReprobed  int
+	// Rejected is how many ports a firewall rejected with an ICMP
+	// unreachable: filtered, and settled.
+	Rejected int
 	// Unchecked is how many ports have no result at all: never dialed, or
 	// the dial failed for a reason that says nothing about the port.
 	Unchecked int
@@ -64,6 +67,8 @@ func SummarizeSweep(results []PortResult) SweepSummary {
 			s.Relapsed++
 		}
 		switch {
+		case r.Rejected:
+			s.Rejected++
 		case r.Recovered:
 			s.TimedOut++
 			s.Reprobed++
@@ -88,12 +93,13 @@ func SummarizeSweep(results []PortResult) SweepSummary {
 }
 
 // DropsByDefault reports a host whose usual answer to a closed port is
-// silence: most of a sizeable sweep timed out. A throttled host looks the
+// silence: most of a sizeable sweep timed out, or was rejected by a firewall
+// (which rate-limits its ICMP answers, so most of its rejects look silent). A throttled host looks the
 // same, so this alone does not make its silent ports filtered (see
 // SteadyFilter). On a host that otherwise refuses closed ports, a port that
 // stays silent is an anomaly the scan cannot vouch for.
 func (s SweepSummary) DropsByDefault() bool {
-	return s.Checked >= dropDefaultMinPorts && 2*s.Undetermined > s.Checked
+	return s.Checked >= dropDefaultMinPorts && 2*(s.Undetermined+s.Rejected) > s.Checked
 }
 
 // SteadyFilter reports a host that drops by default with evidence that this is

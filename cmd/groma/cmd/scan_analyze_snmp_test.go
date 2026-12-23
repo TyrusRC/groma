@@ -144,9 +144,9 @@ func TestLookupNVDSkipsTrainNotation(t *testing.T) {
 	client := &fakeNVD{}
 	obs := []checks.Observation{{Host: "h", Port: 161, Protocol: "udp", Product: "Cisco IOS", Version: "15.2(4)M",
 		CPEs: []string{"cpe:/o:cisco:ios"}, Source: checks.SourceSNMP}}
-	findings, incomplete := lookupNVDWith(context.Background(), client, obs)
-	if len(client.asked) != 0 || len(findings) != 0 || incomplete {
-		t.Errorf("asked %v, findings %d, incomplete %v", client.asked, len(findings), incomplete)
+	findings, gaps := lookupNVDWith(context.Background(), client, obs)
+	if len(client.asked) != 0 || len(findings) != 0 || len(gaps) != 0 {
+		t.Errorf("asked %v, findings %d, gaps %v", client.asked, len(findings), gaps)
 	}
 }
 

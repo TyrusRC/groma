@@ -4,14 +4,17 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/masterzen/winrm"
 
 	"github.com/TyrusRC/groma/internal/checks"
+	"github.com/TyrusRC/groma/internal/discovery"
 )
 
 // WinCredentials for a WinRM credentialed audit. Like SSH credentials they
@@ -78,12 +81,26 @@ func QueryWindows(ctx context.Context, host string, creds WinCredentials, opts W
 	}
 	opts = opts.withDefaults()
 
-	endpoint := winrm.NewEndpoint(host, opts.Port, !opts.HTTP, opts.InsecureSkipVerify, nil, nil, nil, opts.Timeout)
+	// Reach the address the scan pinned. The sealed-HTTP transport has no dial
+	// hook, so there the endpoint itself is the address; over HTTPS the name
+	// stays, for the certificate check.
+	endpointHost := host
+	if pin, ok := discovery.PinFrom(ctx); ok && opts.HTTP {
+		endpointHost = pin.Addr().String()
+	}
+	dial := func(_, addr string) (net.Conn, error) { return discovery.DialSession(ctx, addr, opts.Timeout) }
+	if opts.HTTP {
+		// Nor can its connections be paced one by one: the session waits once.
+		if err := discovery.WaitTurn(ctx, net.JoinHostPort(host, strconv.Itoa(opts.Port))); err != nil {
+			return nil, fmt.Errorf("audit: %s: winrm: %w", host, err)
+		}
+	}
+	endpoint := winrm.NewEndpoint(endpointHost, opts.Port, !opts.HTTP, opts.InsecureSkipVerify, nil, nil, nil, opts.Timeout)
 	if opts.InsecureSkipVerify {
 		fmt.Fprintln(os.Stderr, "groma: WARNING: WinRM TLS certificate verification disabled (--winrm-insecure) — vulnerable to MITM, use only against a known lab target")
 	}
 
-	params, err := newWinRMParameters(opts.HTTP)
+	params, err := newWinRMParameters(opts.HTTP, dial)
 	if err != nil {
 		return nil, err
 	}
@@ -109,7 +126,7 @@ func QueryWindows(ctx context.Context, host string, creds WinCredentials, opts W
 // own transport. winrm.DefaultParameters is a shared pointer: mutating it
 // would let parallel host audits overwrite each other's transport (and so
 // mix NTLM sealing state between hosts).
-func newWinRMParameters(useHTTP bool) (*winrm.Parameters, error) {
+func newWinRMParameters(useHTTP bool, dial func(network, addr string) (net.Conn, error)) (*winrm.Parameters, error) {
 	var transport winrm.Transporter
 	if useHTTP {
 		enc, err := winrm.NewEncryption("ntlm") // sealed NTLM: safe without TLS
@@ -118,7 +135,7 @@ func newWinRMParameters(useHTTP bool) (*winrm.Parameters, error) {
 		}
 		transport = enc
 	} else {
-		transport = &winrm.ClientNTLM{}
+		transport = winrm.NewClientNTLMWithDial(dial)
 	}
 	p := *winrm.DefaultParameters
 	p.TransportDecorator = func() winrm.Transporter { return transport }

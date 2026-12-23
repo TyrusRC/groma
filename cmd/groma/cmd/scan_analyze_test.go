@@ -33,8 +33,8 @@ const nginxName = "cpe:2.3:a:nginx:nginx:1.18.0:*:*:*:*:*:*:*"
 func TestLookupNVDErrorMarksIncomplete(t *testing.T) {
 	client := &fakeNVD{fail: map[string]bool{opensshSplit: true}}
 	obs := []checks.Observation{{Host: "h", Port: 22, Protocol: "tcp", Product: "OpenSSH", Version: "8.9p1", CPEs: []string{"cpe:/a:openbsd:openssh"}}}
-	_, incomplete := lookupNVDWith(context.Background(), client, obs)
-	if !incomplete {
+	_, gaps := lookupNVDWith(context.Background(), client, obs)
+	if len(gaps) != 1 || gaps[0].Module != "nvd" || gaps[0].Port != 22 {
 		t.Fatal("a failed NVD query must mark the scan incomplete")
 	}
 }
@@ -42,9 +42,9 @@ func TestLookupNVDErrorMarksIncomplete(t *testing.T) {
 func TestLookupNVDCompleteWhenAllQueriesSucceed(t *testing.T) {
 	client := &fakeNVD{results: map[string][]nvd.CVEMatch{opensshSplit: {{ID: "CVE-2024-6387", Severity: "HIGH"}}}}
 	obs := []checks.Observation{{Host: "h", Port: 22, Protocol: "tcp", Product: "OpenSSH", Version: "8.9p1", CPEs: []string{"cpe:/a:openbsd:openssh"}}}
-	findings, incomplete := lookupNVDWith(context.Background(), client, obs)
-	if incomplete || len(findings) != 1 {
-		t.Fatalf("expected 1 finding and a complete lookup, got %d, incomplete=%v", len(findings), incomplete)
+	findings, gaps := lookupNVDWith(context.Background(), client, obs)
+	if len(gaps) > 0 || len(findings) != 1 {
+		t.Fatalf("expected 1 finding and a complete lookup, got %d, gaps=%v", len(findings), gaps)
 	}
 }
 
@@ -91,20 +91,20 @@ func TestLookupNVDBackportCaveatIsPerObservation(t *testing.T) {
 				t.Errorf("the Ubuntu-packaged OpenSSH finding must be unconfirmed, got %+v", f)
 			}
 		case "CVE-NGINX":
-			if f.VersionUnconfirmed {
-				t.Error("nginx with no distro marker in its own banner must stay confirmed")
+			if !f.VersionUnconfirmed || strings.Contains(f.Evidence, "Ubuntu") || !strings.Contains(f.Evidence, checks.NoDistroNote) {
+				t.Errorf("nginx with no distro marker is unconfirmed for its own reason, not SSH's: %q", f.Evidence)
 			}
 		}
 	}
 }
 
-func TestMarkBackportUnprovenIsIdempotent(t *testing.T) {
+func TestMarkUnprovenIsIdempotent(t *testing.T) {
 	client := &fakeNVD{results: map[string][]nvd.CVEMatch{opensshSplit: {{ID: "CVE-SSH"}}}}
 	obs := []checks.Observation{{Host: "h", Port: 22, Protocol: "tcp", Product: "OpenSSH", Version: "8.9p1", CPEs: []string{"cpe:/a:openbsd:openssh"}, Distro: "Ubuntu"}}
 	findings, _ := lookupNVDWith(context.Background(), client, obs)
 	f := findings[0]
 	before := f.Evidence
-	markBackportUnproven(f, "Ubuntu")
+	markUnproven(f, checks.BackportNote("Ubuntu"))
 	if f.Evidence != before {
 		t.Errorf("re-marking must not repeat the note: %q", f.Evidence)
 	}

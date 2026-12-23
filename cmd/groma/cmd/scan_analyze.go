@@ -40,7 +40,7 @@ func analyzeHost(ctx context.Context, host string, hd *hostDiscovery, checkList 
 	scanCtx = withCoverage(scanCtx, &hd.coverage)
 
 	findings := append(core.Findings{}, hd.findings...)
-	findings = append(findings, legacyprotocol.Detect(scanCtx, host, legacyProtocolPorts(hd.portResults))...)
+	findings = append(findings, legacyprotocol.Detect(scanCtx, host, legacyProtocolPorts(probeable(hd.portResults)))...)
 	findings = append(findings, checks.Evaluate(checkList, hd.observations)...)
 	if !scanSafe && checks.HasProbeChecks(checkList) {
 		serviceByPort := map[int]string{}
@@ -49,7 +49,7 @@ func analyzeHost(ctx context.Context, host string, hd *hostDiscovery, checkList 
 				serviceByPort[candidate.Port] = candidate.Service
 			}
 		}
-		findings = append(findings, checks.RunProbes(scanCtx, host, checks.ProbeTargetsFromPorts(hd.portResults, serviceByPort), hd.observations, checkList)...)
+		findings = append(findings, checks.RunProbes(scanCtx, host, checks.ProbeTargetsFromPorts(probeable(hd.portResults), serviceByPort), hd.observations, checkList)...)
 	}
 
 	// NVD is deliberately NOT run here — it runs once for the whole scan
@@ -153,28 +153,79 @@ func checkHygiene(ctx context.Context, host string, hd *hostDiscovery) core.Find
 	svcByPort := reportedTCPServices(hd)
 
 	var out core.Findings
-	for _, r := range hd.portResults {
-		if !r.Open {
-			continue
-		}
+	for _, r := range probeable(hd.portResults) {
 		// Only ports that may speak implicit TLS: a server that sent a
 		// cleartext greeting first cannot be an implicit-TLS listener.
 		if scanTLSCheck && discovery.MaySpeakImplicitTLS(r) {
 			tctx, tracker := discovery.TrackDials(ctx)
-			for _, w := range discovery.InspectTLS(tctx, host, r.Port, hygieneTimeout) {
+			ws, err := discovery.InspectTLS(tctx, host, r.Port, hygieneTimeout, hd.tlsPorts[r.Port])
+			for _, w := range ws {
 				out = append(out, weaknessFinding(host, svcByPort[r.Port], w))
 			}
-			recordUnreachable(ctx, tracker, host, r.Port, svcByPort[r.Port], "tls-inspection")
+			// A silent port the probes never saw speak TLS is just not a TLS
+			// port; on one that does, a cut-off handshake leaves a check undone.
+			if len(ws) == 0 && !hd.tlsPorts[r.Port] {
+				err = nil
+			}
+			recordInconclusive(ctx, tracker, host, r.Port, svcByPort[r.Port], "tls-inspection", err)
 		}
 		if scanSSHAlgos && looksSSH(r.Port, svcByPort[r.Port], r.Banner) {
 			tctx, tracker := discovery.TrackDials(ctx)
-			for _, w := range discovery.InspectSSH(tctx, host, r.Port, hygieneTimeout) {
+			res, err := inspectSSH(tctx, host, r.Port, expectSSH(hd, r))
+			for _, w := range res.Weaknesses {
 				out = append(out, weaknessFinding(host, "ssh", w))
 			}
-			recordUnreachable(ctx, tracker, host, r.Port, "ssh", "ssh-inspection")
+			matched := false
+			for i := range hd.observations {
+				if o := &hd.observations[i]; o.Port == r.Port && o.Protocol == "tcp" {
+					o.Terrapin, matched = res.Terrapin, true
+				}
+			}
+			if si := discovery.FingerprintBanner(res.Ident); err == nil && !matched && si != nil && si.Version != "" {
+				recordFailure(ctx, host, r.Port, "tcp", "ssh", "service-probe", errLateBanner)
+			}
+			recordInconclusive(ctx, tracker, host, r.Port, "ssh", "ssh-inspection", err)
 		}
 	}
 	return out
+}
+
+// errLateBanner: the version checks already ran without this server's banner.
+var errLateBanner = errors.New("the SSH version banner did not arrive in time for the version checks")
+
+// inspectRetryWait is the pause before an inspection the server cut off is
+// tried again (a var for tests).
+var inspectRetryWait = time.Second
+
+// inspectSSH runs the SSH inspection, once more when a port expected to be
+// SSH cut it off (MaxStartups drops connections at random). The error is
+// always nil on a port that is not expected to be SSH.
+func inspectSSH(ctx context.Context, host string, port int, expected bool) (discovery.SSHInspection, error) {
+	res, err := discovery.InspectSSH(ctx, host, port, hygieneTimeout)
+	if err == nil || !expected {
+		return res, nil
+	}
+	if sleepCtx(ctx, inspectRetryWait) != nil {
+		return res, err
+	}
+	return discovery.InspectSSH(ctx, host, port, hygieneTimeout)
+}
+
+// expectSSH reports whether r is known to be an SSH server: it greeted as
+// one, or a probe named it one. Port 22 is expected to be one too when
+// nothing said otherwise, because an sshd that drops connections shows no
+// banner at all.
+func expectSSH(hd *hostDiscovery, r discovery.PortResult) bool {
+	if discovery.ServiceFromBanner(r.Banner) == "ssh" {
+		return true
+	}
+	for _, f := range hd.findings {
+		if f.Type == "open_port" && f.Protocol == "tcp" && f.Port == r.Port {
+			guessed := f.ServiceSource == "" || f.ServiceSource == core.ServiceSourcePort
+			return f.Service == "ssh" && !guessed || r.Port == 22 && guessed
+		}
+	}
+	return false
 }
 
 // reportedTCPServices is the service name each open TCP port is reported
@@ -299,13 +350,12 @@ func checkDefaultCreds(ctx context.Context, host string, candidates []svcCandida
 	return findings, snmpCommunities
 }
 
-// markBackportUnproven flags a version-based finding as unconfirmed and
-// records why, without removing it — the fix may genuinely be absent. It
+// markUnproven flags a version-based finding as unconfirmed and records note
+// as the reason, without removing it — the fix may genuinely be absent. It
 // sets the dedicated VersionUnconfirmed field (which the gate keys off)
 // rather than Triage, because the Haruspex triage step runs afterwards
 // and would overwrite Triage, silently re-arming the gate. Idempotent.
-func markBackportUnproven(f *core.Finding, distro string) {
-	note := checks.BackportNote(distro)
+func markUnproven(f *core.Finding, note string) {
 	f.VersionUnconfirmed = true
 	switch {
 	case strings.Contains(f.Evidence, note):
@@ -340,16 +390,22 @@ func newNVDClient() *nvd.Client {
 	return nvd.NewClient(apiKey, cacheDir)
 }
 
+// nvdGapModule is the coverage-gap module of a CVE lookup that did not finish.
+const nvdGapModule = "nvd"
+
+// newNVDQuerier is a var for tests.
+var newNVDQuerier = func() nvdQuerier { return newNVDClient() }
+
 // lookupNVD looks up CVEs from the NIST NVD API for each observation that
 // has a CPE and a version, deduplicating by CPE so a service version seen
-// on many ports/hosts is queried once. incomplete is true when any lookup
-// failed: the report may be missing CVEs, and the caller must treat the
-// scan as incomplete (fail a CI gate closed), not as clean.
-func lookupNVD(ctx context.Context, observations []checks.Observation) (core.Findings, bool) {
-	return lookupNVDWith(ctx, newNVDClient(), observations)
+// on many ports/hosts is queried once. Every service whose lookup failed, or
+// did not run because ctx ended, gets a coverage gap: the report may be missing
+// CVEs there, and the caller must treat the host as incomplete, not as clean.
+func lookupNVD(ctx context.Context, observations []checks.Observation) (core.Findings, []reporting.CoverageGap) {
+	return lookupNVDWith(ctx, newNVDQuerier(), observations)
 }
 
-func lookupNVDWith(ctx context.Context, client nvdQuerier, observations []checks.Observation) (core.Findings, bool) {
+func lookupNVDWith(ctx context.Context, client nvdQuerier, observations []checks.Observation) (core.Findings, []reporting.CoverageGap) {
 	type cpeObs struct {
 		names []string // NVD CPE names to try, best first
 		obs   []checks.Observation
@@ -399,14 +455,29 @@ func lookupNVDWith(ctx context.Context, client nvdQuerier, observations []checks
 	}
 
 	var findings core.Findings
-	incomplete := false
+	var gaps []reporting.CoverageGap
+	gapAt := map[string]bool{}
+	missed := func(obs []checks.Observation, reason string) {
+		for _, o := range obs {
+			// One gap per location: a package inventory has hundreds.
+			at := fmt.Sprintf("%s|%d|%s", o.Host, o.Port, o.Protocol)
+			if !gapAt[at] {
+				gapAt[at] = true
+				gaps = append(gaps, reporting.CoverageGap{Host: o.Host, Port: o.Port, Protocol: o.Protocol, Module: nvdGapModule, Reason: reason})
+			}
+		}
+	}
 	suppressedClientSide := 0
 	for _, key := range order {
 		co := seen[key]
+		if ctx.Err() != nil {
+			missed(co.obs, "the scan was interrupted before the NVD lookup; only the loaded checks were applied")
+			continue
+		}
 		matches, used, err := queryFirstNonEmpty(ctx, client, co.names)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "groma: nvd query for %s: %v\n", used, err)
-			incomplete = true
+			missed(co.obs, "the NVD lookup failed; only the loaded checks were applied")
 			continue
 		}
 		if verbose && len(matches) > 0 {
@@ -432,11 +503,11 @@ func lookupNVDWith(ctx context.Context, client nvdQuerier, observations []checks
 				suppressedClientSide += len(clientSide)
 			}
 			fs := nvd.ToFindings(obs.Host, obs.Port, obs.Protocol, obs.Product, obs.Product, obs.Version, obsMatches)
-			// Per observation, from this port's own banner: the distro
-			// backport caveat applies to this service, not the whole host.
-			if obs.Distro != "" && obs.Source != checks.SourcePackage {
+			// Per observation, from this port's own banner: the backport
+			// caveat applies to this service, not the whole host.
+			if note := checks.UnconfirmedReason(obs); note != "" {
 				for _, f := range fs {
-					markBackportUnproven(f, obs.Distro)
+					markUnproven(f, note)
 				}
 			}
 			findings = append(findings, fs...)
@@ -445,7 +516,7 @@ func lookupNVDWith(ctx context.Context, client nvdQuerier, observations []checks
 	if verbose && suppressedClientSide > 0 {
 		fmt.Fprintf(os.Stderr, "groma: nvd: suppressed %d client-side CVE finding(s) in total (remote banners only)\n", suppressedClientSide)
 	}
-	return findings, incomplete
+	return findings, gaps
 }
 
 const distroBudget = 5 * time.Minute
@@ -507,6 +578,37 @@ func applyDistroTracker(ctx context.Context, observations []checks.Observation, 
 	return findings
 }
 
+// settleTerrapin replaces the version guess of CVE-2023-48795 with what each
+// SSH server's KEXINIT proved: the finding is dropped when the server offers
+// strict key exchange (or no attackable cipher mode), confirmed when it does
+// not. A server whose KEXINIT was not read keeps its version-based finding.
+func settleTerrapin(observations []checks.Observation, findings core.Findings) core.Findings {
+	type service struct {
+		host string
+		port int
+	}
+	proven := map[service]string{}
+	for _, o := range observations {
+		if o.Terrapin != "" && o.Protocol == "tcp" {
+			proven[service{o.Host, o.Port}] = o.Terrapin
+		}
+	}
+	out := findings[:0:0]
+	for _, f := range findings {
+		if f.Type == "CVE-2023-48795" && f.Protocol == "tcp" {
+			switch proven[service{f.Host, f.Port}] {
+			case checks.TerrapinMitigated:
+				continue
+			case checks.TerrapinVulnerable:
+				f.VersionUnconfirmed = false
+				f.Evidence = "The server's KEXINIT offers ChaCha20-Poly1305 or CBC with encrypt-then-MAC and no strict key exchange (kex-strict-s-v00@openssh.com)"
+			}
+		}
+		out = append(out, f)
+	}
+	return out
+}
+
 // queryFirstNonEmpty queries each CPE name in turn and returns the first
 // non-empty result (the NVD's match criteria use the split
 // version/update form for some CVEs and the unsplit one for others). An
@@ -558,10 +660,6 @@ func newIntelClient() *intel.Client {
 // enrichWithIntel annotates CVE findings with KEV/EPSS data. Fail-open:
 // problems are printed as warnings and the findings are reported as they
 // are.
-func enrichWithIntel(ctx context.Context, findings core.Findings) intel.Result {
-	return enrichWithIntelFrom(ctx, newIntelClient(), findings)
-}
-
 func enrichWithIntelFrom(ctx context.Context, src intel.Source, findings core.Findings) intel.Result {
 	ctx, cancel := context.WithTimeout(ctx, intelBudget)
 	defer cancel()
@@ -782,6 +880,15 @@ func recordFailure(ctx context.Context, host string, port int, proto, service, m
 		proto = "tcp"
 	}
 	c.add(reporting.CoverageGap{Host: host, Port: port, Protocol: proto, Service: service, Module: module, Reason: reason, Attempts: attempts})
+}
+
+// recordInconclusive records a gap when an inspection under tracker never got
+// a connection to the port, or got one but was cut off (err).
+func recordInconclusive(ctx context.Context, tracker *discovery.DialTracker, host string, port int, service, module string, err error) {
+	if dialErr, failed := tracker.Unreachable(); failed {
+		err = dialErr
+	}
+	recordFailure(ctx, host, port, "tcp", service, module, err)
 }
 
 // recordUnreachable records a gap when an inspection under tracker never

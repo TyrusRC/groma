@@ -69,7 +69,7 @@ func TestNewWinRMParametersDoesNotShareState(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			p, err := newWinRMParameters(true)
+			p, err := newWinRMParameters(true, nil)
 			if err != nil {
 				t.Error(err)
 				return
@@ -86,8 +86,8 @@ func TestNewWinRMParametersDoesNotShareState(t *testing.T) {
 	if (before == nil) != (winrm.DefaultParameters.TransportDecorator == nil) {
 		t.Error("shared DefaultParameters was mutated")
 	}
-	a, _ := newWinRMParameters(true)
-	b, _ := newWinRMParameters(true)
+	a, _ := newWinRMParameters(true, nil)
+	b, _ := newWinRMParameters(true, nil)
 	if a.TransportDecorator() == b.TransportDecorator() {
 		t.Error("each host must get its own transport")
 	}

@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/TyrusRC/groma/internal/core"
 	"github.com/TyrusRC/groma/internal/netutil"
 )
 
@@ -98,6 +99,9 @@ func ProbeResultsDetailed(ctx context.Context, host string, results []PortResult
 
 			pctx, tracker := TrackDials(ctx)
 			si := probePort(pctx, host, r)
+			if si != nil && si.Source == "" {
+				si.Source = core.ServiceSourceProbe
+			}
 			err, failed := tracker.Unreachable()
 			mu.Lock()
 			defer mu.Unlock()
@@ -117,6 +121,7 @@ func probePort(ctx context.Context, host string, r *PortResult) *ServiceInfo {
 	// Phase 1: Try to fingerprint from existing banner (from the scan's
 	// passive banner grab). Cheapest — no extra connection.
 	if si := r.Fingerprint(); si != nil {
+		si.Source = core.ServiceSourceBanner
 		return si
 	}
 
@@ -134,6 +139,7 @@ func probePort(ctx context.Context, host string, r *PortResult) *ServiceInfo {
 	// Phase 2: Active NULL probe — connect and wait for a banner the
 	// passive grab might have missed (longer wait, clean connection).
 	if si := probeNull(ctx, addr, r); si != nil {
+		si.Source = core.ServiceSourceBanner
 		return si
 	}
 
@@ -170,9 +176,21 @@ func probePort(ctx context.Context, host string, r *PortResult) *ServiceInfo {
 	// Phase 6: Fall back to port-based guess.
 	svc := FingerprintByPort(r.Port)
 	if svc != "" {
-		return &ServiceInfo{Product: svc, Service: svc}
+		return &ServiceInfo{Product: svc, Service: svc, Source: core.ServiceSourcePort}
 	}
 	return nil
+}
+
+// NoPayloadPort reports whether port must never be sent anything but a
+// connection. A JetDirect printer prints whatever reaches 9100-9107; under
+// safe the industrial-control ports are included, whose stacks are fragile
+// (S7/ISO-TSAP 102, Modbus 502, DNP3 20000, EtherNet/IP 44818).
+func NoPayloadPort(port int, safe bool) bool {
+	switch port {
+	case 102, 502, 20000, 44818:
+		return safe
+	}
+	return port >= 9100 && port <= 9107
 }
 
 type noClientFirstKey struct{}
@@ -318,13 +336,16 @@ func probeTLSOnce(ctx context.Context, addr string, r *PortResult) (si *ServiceI
 	tlsConn := tls.Client(conn, inspectionTLSConfig(hostFromAddr(addr), tls.VersionTLS10, 0))
 	_ = tlsConn.SetDeadline(time.Now().Add(probeTimeout))
 
-	label := tlsPortLabel(r.Port, "tls")
+	label, labelSource := tlsPortLabel(r.Port, "tls"), core.ServiceSourcePort
+	if label == "tls" {
+		labelSource = core.ServiceSourceProbe // all the handshake proved
+	}
 	if err := tlsConn.Handshake(); err != nil {
 		// Only a TLS server answers a ClientHello with a TLS alert. The
 		// usual cause is a virtual-hosting front end that refuses a
 		// handshake without SNI (groma connects by address).
 		if alert, ok := tlsAlert(err); ok {
-			return &ServiceInfo{Product: label, Service: label, TLS: true,
+			return &ServiceInfo{Product: label, Service: label, TLS: true, Source: labelSource,
 				Note: "TLS handshake refused (" + alert + "); the server may require SNI"}
 		}
 		return nil
@@ -358,7 +379,7 @@ func probeTLSOnce(ctx context.Context, addr string, r *PortResult) (si *ServiceI
 			if si := FingerprintBanner(r.Banner); si != nil {
 				return si
 			}
-			return &ServiceInfo{Product: label, Service: label}
+			return &ServiceInfo{Product: label, Service: label, Source: labelSource}
 		}
 	}
 
@@ -366,7 +387,7 @@ func probeTLSOnce(ctx context.Context, addr string, r *PortResult) (si *ServiceI
 	_ = tlsConn.SetDeadline(time.Now().Add(probeTimeout))
 	req := httpProbeRequest(hostFromAddr(addr))
 	if _, err := tlsConn.Write([]byte(req)); err != nil {
-		return &ServiceInfo{Product: label, Service: label}
+		return &ServiceInfo{Product: label, Service: label, Source: labelSource}
 	}
 
 	rep := readHTTPReply(tlsConn, reader)
@@ -391,7 +412,7 @@ func probeTLSOnce(ctx context.Context, addr string, r *PortResult) (si *ServiceI
 		if negotiatedALPN(ctx, addr, hostFromAddr(addr), probeTimeout) == "h2" {
 			return &ServiceInfo{Product: "https", Service: "https", Note: "HTTP/2 only (ALPN h2)"}
 		}
-		return &ServiceInfo{Product: label, Service: label}
+		return &ServiceInfo{Product: label, Service: label, Source: labelSource}
 	}
 	rep.annotate(si)
 	return si

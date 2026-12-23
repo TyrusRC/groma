@@ -243,6 +243,18 @@ func (p failPolicy) evaluate(findings core.Findings) (fail bool, count int, reas
 	return true, count, fmt.Sprintf("fail-on %s (%s)", p, strings.Join(parts, "; "))
 }
 
+// unprovenOnly counts the findings that would trip the policy but are left out
+// because they are unproven.
+func (p failPolicy) unprovenOnly(findings core.Findings) int {
+	if p.includeUnproven {
+		return 0
+	}
+	_, counted, _ := p.evaluate(findings)
+	p.includeUnproven = true
+	_, all, _ := p.evaluate(findings)
+	return all - counted
+}
+
 // evaluateGate is the severity-only gate of `groma diff --fail-on-new` and
 // `groma history diff --fail-on-new`: findings at or above failOn. An empty
 // value or "none" disables it. It shares the scan gate's evaluator.

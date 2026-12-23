@@ -9,11 +9,14 @@ import (
 	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/TyrusRC/groma/internal/netutil"
@@ -40,14 +43,28 @@ type Weakness struct {
 // cipher suite (RC4, 3DES). If the port does not complete a TLS handshake
 // at all, it returns nil — a plain TCP service is not a finding.
 //
+// The error is non-nil when a handshake was cut off (timeout, or a close the
+// server does not repeat as a rule for that version) rather than answered, so
+// the result may lack weaknesses. known says the port is known to speak TLS:
+// only then is a first handshake that is cut off tried again.
+//
 // Tool limits, not clean results: SSLv3, export and NULL suites are not
 // probed because Go's TLS stack cannot negotiate them at all.
-func InspectTLS(ctx context.Context, host string, port int, timeout time.Duration) []Weakness {
+func InspectTLS(ctx context.Context, host string, port int, timeout time.Duration, known bool) ([]Weakness, error) {
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	p := &tlsProber{ctx: ctx, addr: addr, host: host, timeout: timeout}
 
-	state, ok := tlsHandshake(ctx, addr, host, tls.VersionTLS10, 0, nil, timeout)
-	if !ok || len(state.PeerCertificates) == 0 {
-		return nil // not a TLS port (or unreachable) — nothing to report
+	state, err := tlsHandshake(ctx, addr, host, tls.VersionTLS10, 0, nil, timeout)
+	if known && isTLSCutOff(err) {
+		if werr := sleepUntil(ctx, time.Now().Add(tlsRetryWait)); werr == nil {
+			state, err = tlsHandshake(ctx, addr, host, tls.VersionTLS10, 0, nil, timeout)
+		}
+	}
+	if err != nil || len(state.PeerCertificates) == 0 {
+		if !isTLSCutOff(err) {
+			err = nil // not a TLS port, or one that refuses this client
+		}
+		return nil, err
 	}
 	leaf := state.PeerCertificates[0]
 
@@ -68,7 +85,7 @@ func InspectTLS(ctx context.Context, host string, port int, timeout time.Duratio
 		{tls.VersionTLS10, "TLS 1.0"},
 		{tls.VersionTLS11, "TLS 1.1"},
 	} {
-		state, ok := tlsHandshake(ctx, addr, host, v.ver, v.ver, nil, timeout)
+		state, ok := p.try(v.ver, v.ver, nil)
 		if !ok {
 			continue
 		}
@@ -79,14 +96,63 @@ func InspectTLS(ctx context.Context, host string, port int, timeout time.Duratio
 		})
 	}
 
-	if accepted := weakCiphersAccepted(ctx, addr, host, timeout); len(accepted) > 0 {
+	if accepted := weakCiphersAccepted(p); len(accepted) > 0 {
 		weaknesses = append(weaknesses, Weakness{
 			Port:   port,
 			Code:   "tls-weak-cipher",
 			Detail: "server accepts weak cipher suite(s): " + strings.Join(accepted, ", "),
 		})
 	}
-	return weaknesses
+	return weaknesses, p.verdict()
+}
+
+// tlsRetryWait is the pause before a handshake that was cut off is retried.
+const tlsRetryWait = 500 * time.Millisecond
+
+// tlsProber runs the version and cipher handshakes of one inspection and
+// remembers the ones that were cut off instead of answered.
+type tlsProber struct {
+	ctx        context.Context
+	addr, host string
+	timeout    time.Duration
+	closed     error // the server closed the connection, twice
+	err        error // timed out or unreachable: inconclusive
+}
+
+// try reports whether the server completes a handshake bounded by [min,max]
+// with suites. One that is cut off is tried once more.
+func (p *tlsProber) try(min, max uint16, suites []uint16) (tls.ConnectionState, bool) {
+	for attempt := 0; ; attempt++ {
+		state, err := tlsHandshake(p.ctx, p.addr, p.host, min, max, suites, p.timeout)
+		if err == nil {
+			return state, true
+		}
+		if !isTLSCutOff(err) {
+			return state, false
+		}
+		if attempt == 0 && sleepUntil(p.ctx, time.Now().Add(tlsRetryWait)) == nil {
+			continue
+		}
+		if errors.Is(err, errTLSClosed) {
+			p.closed = err
+		} else {
+			p.err = err
+		}
+		return state, false
+	}
+}
+
+// verdict is the inspection's error. Many servers (Schannel, some load
+// balancers) refuse a version or cipher by closing the connection without an
+// alert, which looks like a dropped connection: it counts as a refusal when it
+// happened twice and an ordinary handshake still works right after.
+func (p *tlsProber) verdict() error {
+	if p.err == nil && p.closed != nil {
+		if _, err := tlsHandshake(p.ctx, p.addr, p.host, tls.VersionTLS10, 0, nil, p.timeout); err != nil {
+			return p.closed
+		}
+	}
+	return p.err
 }
 
 // MaySpeakImplicitTLS reports whether InspectTLS can find anything on r: an
@@ -114,11 +180,11 @@ var weakCipherSuites = func() []uint16 {
 // server picks, then removes it and offers the rest again, so every weak
 // suite the server accepts is listed. Bounded by len(weakCipherSuites)+1
 // handshakes.
-func weakCiphersAccepted(ctx context.Context, addr, host string, timeout time.Duration) []string {
+func weakCiphersAccepted(p *tlsProber) []string {
 	offer := append([]uint16(nil), weakCipherSuites...)
 	var accepted []string
-	for len(offer) > 0 && ctx.Err() == nil {
-		state, ok := tlsHandshake(ctx, addr, host, tls.VersionTLS10, tls.VersionTLS12, offer, timeout)
+	for len(offer) > 0 {
+		state, ok := p.try(tls.VersionTLS10, tls.VersionTLS12, offer)
 		if !ok {
 			break
 		}
@@ -345,14 +411,25 @@ func inspectionTLSConfig(serverName string, min, max uint16) *tls.Config {
 	return cfg
 }
 
+var (
+	// errTLSRefused: the server answered the ClientHello with something other
+	// than a handshake we can complete (an alert, another version, not TLS).
+	errTLSRefused = errors.New("tls: handshake refused")
+	// errTLSClosed: the server closed the connection without an answer.
+	errTLSClosed = errors.New("tls: connection closed during the handshake")
+)
+
+// isTLSCutOff reports a handshake that failed without an answer.
+func isTLSCutOff(err error) bool { return err != nil && !errors.Is(err, errTLSRefused) }
+
 // tlsHandshake dials addr and attempts a TLS handshake bounded by [min,max]
 // (max == 0 means the library default), offering suites (nil = every
-// suite). Returns the connection state and whether the handshake
-// succeeded.
-func tlsHandshake(ctx context.Context, addr, host string, min, max uint16, suites []uint16, timeout time.Duration) (tls.ConnectionState, bool) {
+// suite). The error wraps errTLSRefused when the server answered and
+// errTLSClosed when it hung up; anything else is a timeout or dial failure.
+func tlsHandshake(ctx context.Context, addr, host string, min, max uint16, suites []uint16, timeout time.Duration) (tls.ConnectionState, error) {
 	conn, err := DialTCP(ctx, addr, timeout)
 	if err != nil {
-		return tls.ConnectionState{}, false
+		return tls.ConnectionState{}, err
 	}
 	defer conn.Close()
 
@@ -363,9 +440,19 @@ func tlsHandshake(ctx context.Context, addr, host string, min, max uint16, suite
 	tlsConn := tls.Client(conn, cfg)
 	_ = tlsConn.SetDeadline(time.Now().Add(timeout))
 	if err := tlsConn.Handshake(); err != nil {
-		return tls.ConnectionState{}, false
+		var netErr net.Error
+		switch _, alert := tlsAlert(err); {
+		case alert:
+			err = fmt.Errorf("%w: %w", errTLSRefused, err)
+		case errors.As(err, &netErr) && netErr.Timeout():
+		case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.EPIPE):
+			err = fmt.Errorf("%w: %w", errTLSClosed, err)
+		default:
+			err = fmt.Errorf("%w: %w", errTLSRefused, err)
+		}
+		return tls.ConnectionState{}, err
 	}
-	return tlsConn.ConnectionState(), true
+	return tlsConn.ConnectionState(), nil
 }
 
 // isIPLiteral reports whether host is an IP address, with or without an

@@ -38,6 +38,7 @@ import (
 	"golang.org/x/crypto/ssh/knownhosts"
 
 	"github.com/TyrusRC/groma/internal/checks"
+	"github.com/TyrusRC/groma/internal/discovery"
 )
 
 // Credentials for an SSH credentialed audit. Populated from environment
@@ -130,10 +131,8 @@ func Dial(ctx context.Context, host string, creds Credentials, opts Options) (*s
 		Timeout:         opts.DialTimeout,
 	}
 
-	dialCtx, cancel := context.WithTimeout(ctx, opts.DialTimeout)
-	defer cancel()
 	addr := net.JoinHostPort(host, fmt.Sprintf("%d", opts.Port))
-	conn, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", addr)
+	conn, err := discovery.DialSession(ctx, addr, opts.DialTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("audit: dialing %s: %w", addr, err)
 	}

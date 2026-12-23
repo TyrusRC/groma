@@ -222,7 +222,7 @@ func (s *Scanner) ScanSYN(ctx context.Context, host string, ports []int) ([]Port
 		}
 	}
 	if unchecked > 0 {
-		return results, fmt.Errorf("scan incomplete: %d of %d port(s) were never probed before the context ended or the send queue stayed full (status unknown, not confirmed closed)", unchecked, len(results))
+		return results, fmt.Errorf("scan incomplete: %d of %d port(s) were never probed before the context ended or the send queue stayed full, or answered but could not be confirmed by a handshake (status unknown, not confirmed closed)", unchecked, len(results))
 	}
 	return results, nil
 }
@@ -404,13 +404,22 @@ func (e *synEngine) register(dst netip.Addr, handle func(synReply)) (uint16, err
 // confirmOpen re-dials every SYN-open port with a full handshake to grab its
 // banner. If the handshake fails (a tarpit or a SYN-ACK-everything firewall)
 // the port is demoted to filtered rather than reported open on a half-open
-// reply alone.
+// reply alone. One whose handshake never ran because ctx ended is unknown.
 func (s *Scanner) confirmOpen(ctx context.Context, host string, results []PortResult) {
 	sem := s.Gate
 	if sem == nil {
 		sem = make(chan struct{}, max(1, s.Concurrency))
 	}
 	var wg sync.WaitGroup
+	confirmed := make([]bool, len(results))
+	defer func() {
+		wg.Wait()
+		for i := range results {
+			if results[i].Open && !confirmed[i] {
+				results[i] = PortResult{Port: results[i].Port, Attempts: results[i].Attempts}
+			}
+		}
+	}()
 	for i := range results {
 		if !results[i].Open {
 			continue
@@ -424,7 +433,6 @@ func (s *Scanner) confirmOpen(ctx context.Context, host string, results []PortRe
 		select {
 		case sem <- struct{}{}:
 		case <-ctx.Done():
-			wg.Wait()
 			return
 		}
 		wg.Add(1)
@@ -444,7 +452,7 @@ func (s *Scanner) confirmOpen(ctx context.Context, host string, results []PortRe
 				r.Stack = results[i].Stack // the confirming connect cannot see the SYN+ACK
 				r.Attempts, r.Recovered = results[i].Attempts, results[i].Recovered
 				r.Rechecked, r.Relapsed = true, relapsed
-				results[i] = r
+				results[i], confirmed[i] = r, true
 				return
 			}
 			if ctx.Err() == nil {
@@ -452,7 +460,6 @@ func (s *Scanner) confirmOpen(ctx context.Context, host string, results []PortRe
 			}
 		}(i)
 	}
-	wg.Wait()
 }
 
 // recheckRefused re-dials a few refused ports of a mostly silent host with no

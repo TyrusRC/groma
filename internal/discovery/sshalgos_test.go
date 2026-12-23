@@ -113,7 +113,11 @@ func TestInspectSSHWeakServer(t *testing.T) {
 
 	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
 	port, _ := strconv.Atoi(portStr)
-	ws := InspectSSH(context.Background(), host, port, 3*time.Second)
+	res, err := InspectSSH(context.Background(), host, port, 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws := res.Weaknesses
 	got := codes(ws)
 	for _, want := range []string{"ssh-weak-kex", "ssh-weak-cipher", "ssh-weak-mac"} {
 		if !got[want] {
@@ -138,8 +142,8 @@ func TestInspectSSHNonSSHPortIsSilent(t *testing.T) {
 	}()
 	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
 	port, _ := strconv.Atoi(portStr)
-	if ws := InspectSSH(context.Background(), host, port, 2*time.Second); ws != nil {
-		t.Errorf("non-SSH port must yield no findings, got %+v", ws)
+	if res, err := InspectSSH(context.Background(), host, port, 2*time.Second); err == nil || res.Weaknesses != nil {
+		t.Errorf("non-SSH port must yield no findings, got %+v", res)
 	}
 }
 
@@ -167,8 +171,8 @@ func TestInspectSSHBoundsPreambleLines(t *testing.T) {
 	}()
 	port := ln.Addr().(*net.TCPAddr).Port
 	start := time.Now()
-	if ws := InspectSSH(context.Background(), "127.0.0.1", port, 3*time.Second); ws != nil {
-		t.Errorf("non-SSH stream must be silent: %+v", ws)
+	if res, err := InspectSSH(context.Background(), "127.0.0.1", port, 3*time.Second); err == nil || res.Weaknesses != nil {
+		t.Errorf("non-SSH stream must be silent: %+v", res)
 	}
 	if time.Since(start) > 2*time.Second {
 		t.Error("an overlong line must be rejected promptly, not read to the deadline")

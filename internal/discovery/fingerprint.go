@@ -20,6 +20,9 @@ type ServiceInfo struct {
 	Version string
 	CPEs    []string
 	Service string
+	// Source says how Service was learned: core.ServiceSourceBanner,
+	// ServiceSourceProbe or ServiceSourcePort. Set by the service probes.
+	Source string
 	// TLS is set when the port completed a TLS handshake during probing,
 	// so follow-up HTTP requests know to speak HTTPS.
 	TLS bool

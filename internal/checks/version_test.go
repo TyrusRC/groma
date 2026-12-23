@@ -91,8 +91,8 @@ func TestCPEPrefixMatchRequiresComponentBoundary(t *testing.T) {
 func TestRemoteObservationWithDistroIsUnconfirmed(t *testing.T) {
 	c := apacheCheck()
 	plain := c.Match(Observation{Product: "apache", Version: "2.4.49", Source: SourceBanner})
-	if !plain.Matched || plain.Unconfirmed {
-		t.Errorf("a banner with no distro marker is a confirmed version match, got %+v", plain)
+	if !plain.Matched || !plain.Unconfirmed || plain.Reason != NoDistroNote {
+		t.Errorf("a packaged product with no distro marker is unconfirmed for its own reason, got %+v", plain)
 	}
 	tagged := Observation{Product: "apache", Version: "2.4.49", Source: SourceProbe, Distro: "Ubuntu", Protocol: "tcp", Port: 80}
 	res := c.Match(tagged)

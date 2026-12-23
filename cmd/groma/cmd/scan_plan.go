@@ -467,9 +467,15 @@ func runStaged(ctx context.Context, hosts []string, p plan.Plan, stealthPorts []
 			// Silent on the triage set, the well-known ports and UDP: down,
 			// unreachable or fully firewalled. Not full-range scanned, so it
 			// is flagged like any host that never answered.
-			hd = &hostDiscovery{portResults: silentResults, incomplete: true, stillSilent: true}
-			hd.coverage.add(reporting.CoverageGap{Host: host, Module: sweepGapModule, Reason: "no answer to the triage sweep or its retry; the requested ports were not all scanned"})
-			hd.compact()
+			// The analysis still runs on it, so it carries the pinned address
+			// too; a name without one (unresolved, or excluded) is not scanned.
+			if _, pin, err := discovery.PinHost(ctx, host); err != nil {
+				fmt.Fprintf(os.Stderr, "groma: %s: cannot resolve host: %v\n", host, err)
+			} else {
+				hd = &hostDiscovery{portResults: silentResults, incomplete: true, stillSilent: true, pin: pin, address: pin.Addr().String()}
+				hd.coverage.add(reporting.CoverageGap{Host: host, Module: sweepGapModule, Reason: "no answer to the triage sweep or its retry; the requested ports were not all scanned"})
+				hd.compact()
+			}
 		}
 
 		mu.Lock()

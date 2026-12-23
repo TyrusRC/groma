@@ -1,7 +1,6 @@
 package discovery
 
 import (
-	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/tls"
@@ -85,7 +84,7 @@ func TestInspectTLSReportsVersionAndALPN(t *testing.T) {
 	port, _ := strconv.Atoi(portStr)
 
 	var info string
-	for _, w := range InspectTLS(context.Background(), host, port, 3*time.Second) {
+	for _, w := range inspectTLS(t, host, port) {
 		if w.Code == "tls-info" {
 			info = w.Detail
 		}
@@ -102,7 +101,7 @@ func TestInspectTLSALPNNoneWhenNotNegotiated(t *testing.T) {
 	_, tlsCert, _ := makeCert(t, "plain.local", now.AddDate(0, 0, -1), now.AddDate(1, 0, 0), nil, nil)
 	host, port := serveTLS(t, &tls.Config{Certificates: []tls.Certificate{tlsCert}})
 	var info string
-	for _, w := range InspectTLS(context.Background(), host, port, 3*time.Second) {
+	for _, w := range inspectTLS(t, host, port) {
 		if w.Code == "tls-info" {
 			info = w.Detail
 		}
