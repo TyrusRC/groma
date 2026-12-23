@@ -305,3 +305,69 @@ func TestSweepSummaryDropsByDefault(t *testing.T) {
 		t.Errorf("a small port list says nothing about policy: %+v", s)
 	}
 }
+
+// TestScanTellsSteadyFilteringFromThrottling: both hosts have 22 and 443 open
+// and drop everything else. The throttled one also starts dropping all probes
+// once 443's turn comes, so 443 is missed: only the re-dial of 22 shows it.
+func TestScanTellsSteadyFilteringFromThrottling(t *testing.T) {
+	ports := make([]int, 1000)
+	for i := range ports {
+		ports[i] = i + 1
+	}
+	for _, throttled := range []bool{false, true} {
+		var mu sync.Mutex
+		blocked := false
+		sc := &Scanner{Concurrency: 1, Retries: 2}
+		sc.dialFunc = func(_ context.Context, addr string) (net.Conn, error) {
+			_, p, _ := net.SplitHostPort(addr)
+			mu.Lock()
+			defer mu.Unlock()
+			blocked = blocked || (throttled && p == "443")
+			if blocked || (p != "22" && p != "443") {
+				return nil, &net.OpError{Op: "dial", Net: "tcp", Err: timeoutErr{}}
+			}
+			c, peer := net.Pipe()
+			peer.Close()
+			return c, nil
+		}
+		results, err := sc.Scan(context.Background(), "h", ports)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := SummarizeSweep(results)
+		if !s.DropsByDefault() || s.SteadyFilter() == throttled || (s.Relapsed > 0) != throttled {
+			t.Errorf("throttled=%v: summary %+v", throttled, s)
+		}
+		if results[442].Open == throttled || !results[21].Open {
+			t.Errorf("throttled=%v: 22 %+v, 443 %+v", throttled, results[21], results[442])
+		}
+	}
+}
+
+// TestRecheckAnsweringToleratesOneLostProbe: a single failed re-dial is
+// ordinary loss; two in a row mean the port stopped answering.
+func TestRecheckAnsweringToleratesOneLostProbe(t *testing.T) {
+	for _, open := range []bool{true, false} {
+		for lost := 0; lost <= 2; lost++ {
+			dials := 0
+			sc := &Scanner{}
+			sc.dialFunc = func(context.Context, string) (net.Conn, error) {
+				dials++
+				if dials <= lost {
+					return nil, &net.OpError{Op: "dial", Net: "tcp", Err: timeoutErr{}}
+				}
+				if !open {
+					return nil, refused()
+				}
+				c, peer := net.Pipe()
+				peer.Close()
+				return c, nil
+			}
+			known := PortResult{Port: 22, Open: open, Checked: true}
+			sc.recheckAnswering(context.Background(), "h", &known, nil, 0)
+			if known.Relapsed != (lost == 2) || known.Rechecked != (lost < 2) || dials != min(lost+1, 2) {
+				t.Errorf("open=%v lost=%d: %+v after %d dial(s)", open, lost, known, dials)
+			}
+		}
+	}
+}

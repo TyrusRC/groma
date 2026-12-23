@@ -16,6 +16,16 @@ type SweepSummary struct {
 	// probed only once (re-probe cap or time budget).
 	Undetermined int
 	NotReprobed  int
+	// Unchecked is how many ports have no result at all: never dialed, or
+	// the dial failed for a reason that says nothing about the port.
+	Unchecked int
+	// LateAnswers is how many ports answered (open or refused) only after an
+	// earlier probe timed out: proof that the path drops probes.
+	LateAnswers int
+	// Rechecked and Relapsed are how many ports known to answer did, and did
+	// not, answer again when re-dialed (see PortResult).
+	Rechecked int
+	Relapsed  int
 	// UndeterminedPorts lists the undetermined ports in priority order,
 	// up to maxListedPorts.
 	UndeterminedPorts []int
@@ -41,6 +51,17 @@ func SummarizeSweep(results []PortResult) SweepSummary {
 		r := results[i]
 		if r.Checked {
 			s.Checked++
+		} else {
+			s.Unchecked++
+		}
+		if r.Checked && !r.Filtered && r.Attempts > 1 {
+			s.LateAnswers++
+		}
+		if r.Rechecked {
+			s.Rechecked++
+		}
+		if r.Relapsed {
+			s.Relapsed++
 		}
 		switch {
 		case r.Recovered:
@@ -67,11 +88,22 @@ func SummarizeSweep(results []PortResult) SweepSummary {
 }
 
 // DropsByDefault reports a host whose usual answer to a closed port is
-// silence: most of a sizeable sweep timed out. On such a host "filtered" is
-// the host's policy, not a missing answer, so its silent ports are reported
-// as filtered rather than as a coverage gap (as nmap does). On a host that
-// otherwise refuses closed ports, a port that stays silent is an anomaly the
-// scan cannot vouch for.
+// silence: most of a sizeable sweep timed out. A throttled host looks the
+// same, so this alone does not make its silent ports filtered (see
+// SteadyFilter). On a host that otherwise refuses closed ports, a port that
+// stays silent is an anomaly the scan cannot vouch for.
 func (s SweepSummary) DropsByDefault() bool {
 	return s.Checked >= dropDefaultMinPorts && 2*s.Undetermined > s.Checked
+}
+
+// SteadyFilter reports a host that drops by default with evidence that this is
+// its policy, not throttling of this scan: every port was probed, every silent
+// one at least twice, none answered only on a later probe, and ports known to
+// answer kept answering when re-dialed. Only then are its silent ports
+// "filtered" (as nmap reports them) rather than undetermined. A full-range
+// sweep whose budget ends before every silent port is re-probed does not
+// qualify: a port probed once may be open behind one lost SYN.
+func (s SweepSummary) SteadyFilter() bool {
+	return s.DropsByDefault() && s.Unchecked == 0 && s.NotReprobed == 0 &&
+		s.LateAnswers == 0 && s.Relapsed == 0 && s.Rechecked > 0
 }

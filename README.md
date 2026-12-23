@@ -122,10 +122,25 @@ behind every choice. The rules:
   timeout, a quarter of the concurrency); beyond that, as on a host that drops
   most probes, it reuses the sweep's own timeout and concurrency. `-v` reports
   ports a re-probe found. If the time budget ends first, groma prints a
-  `note:` and the unprobed ports are a `port-sweep` coverage gap on a host
-  that refuses most ports; on a host that drops most probes by policy they are
-  simply filtered. A target that drops packets at random can still hide a
-  port: 100% cannot be promised on a lossy path.
+  `note:`. Ports still silent, or never probed, are a `port-sweep` coverage
+  gap. The exception is a host that drops most probes as steady policy: its
+  silent ports are simply filtered. That needs evidence: every silent port was
+  probed at least twice, no port answered only on a re-probe, and ports known
+  to answer were re-dialed and kept answering (one lost re-dial is tolerated,
+  two in a row are not). A throttled host, or one that never answered at all,
+  is a gap. So is a full 1-65535 sweep of a host that drops everything when the
+  budget ends before every silent port is re-probed, which is common: a port
+  probed once is unknown, not closed. Scan fewer ports with `--ports` or raise
+  `--timeout` to settle it. A target that drops packets at random, or only on
+  some ports, can still hide a port: 100% cannot be promised on a lossy path.
+- **Re-dials of answering ports.** On a host that drops most probes, up to 4
+  open ports (refused ones when none is open) are re-dialed in turn during each
+  re-probe pass: at its start, after 15 s, then at doubling intervals, and at
+  its end. Each is a plain connect and close, also under `--safe`, so an SSH
+  server may log a few connections without a login. A strict fail2ban rule
+  that counts those can still trip.
+- **Hosts skipped by `--ping`.** Each one is a `host-discovery` coverage gap:
+  it was not scanned.
 - **Coverage gaps.** Any check that could not complete (a credential check
   whose connection failed, a port no service probe could reach, a TLS/SSH/SMB
   inspection that never connected, a host that went dark, ports the sweep

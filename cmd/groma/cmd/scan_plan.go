@@ -15,6 +15,7 @@ import (
 
 	"github.com/TyrusRC/groma/internal/discovery"
 	"github.com/TyrusRC/groma/internal/plan"
+	"github.com/TyrusRC/groma/internal/reporting"
 )
 
 // The autopilot: groma plans each scan from its context instead of asking
@@ -467,6 +468,7 @@ func runStaged(ctx context.Context, hosts []string, p plan.Plan, stealthPorts []
 			// unreachable or fully firewalled. Not full-range scanned, so it
 			// is flagged like any host that never answered.
 			hd = &hostDiscovery{portResults: silentResults, incomplete: true, stillSilent: true}
+			hd.coverage.add(reporting.CoverageGap{Host: host, Module: sweepGapModule, Reason: "no answer to the triage sweep or its retry; the requested ports were not all scanned"})
 			hd.compact()
 		}
 
