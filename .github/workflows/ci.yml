@@ -61,12 +61,20 @@ jobs:
           fi
 
   portability:
-    name: build (${{ matrix.os }})
+    name: build (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        include:
+          - { name: windows, os: windows-latest }
+          # No test runs here, so macOS is cross-compiled instead of waiting
+          # for (and paying) a macOS runner.
+          - { name: darwin-amd64, os: ubuntu-latest, goos: darwin, goarch: amd64 }
+          - { name: darwin-arm64, os: ubuntu-latest, goos: darwin, goarch: arm64 }
+    env:
+      GOOS: ${{ matrix.goos }}
+      GOARCH: ${{ matrix.goarch }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
