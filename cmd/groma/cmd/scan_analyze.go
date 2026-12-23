@@ -462,30 +462,49 @@ var newDistroResolver = func() distro.Resolver {
 	return tracker
 }
 
+// newUbuntuResolver is the Ubuntu counterpart of newDistroResolver. It carries the records of the bundled checks,
+// so it settles those offline too.
+var newUbuntuResolver = func() distro.Resolver {
+	cacheDir := ""
+	if home, _ := os.UserHomeDir(); home != "" {
+		cacheDir = filepath.Join(home, ".cache", "groma", "distro")
+	}
+	tracker := distro.NewUbuntuTracker(cacheDir)
+	tracker.Offline = scanOffline || scanIntelOffline
+	return tracker
+}
+
 // applyDistroTracker settles version-based CVE findings on services whose
-// banner names the exact distribution package against the Debian Security
-// Tracker. Fail-open: without the tracker they stay unproven.
+// banner names the exact distribution package against the Debian and Ubuntu
+// security trackers. Fail-open: without the tracker they stay unproven.
 func applyDistroTracker(ctx context.Context, observations []checks.Observation, findings core.Findings) core.Findings {
 	if scanNoDistro || os.Getenv("GROMA_NO_DISTRO_TRACKER") == "1" {
 		return findings
 	}
 	ctx, cancel := context.WithTimeout(ctx, distroBudget)
 	defer cancel()
-	out, st, err := distro.ApplyAll(ctx, newDistroResolver(), observations, findings)
-	switch {
-	case err == nil:
-	case errors.Is(err, distro.ErrOffline):
-		if verbose {
-			fmt.Fprintf(os.Stderr, "groma: distro: %v; distro-packaged matches stay unproven\n", err)
+	// Each tracker answers only for its own distribution and passes everything else through.
+	for _, t := range []struct {
+		name     string
+		resolver distro.Resolver
+	}{{"Debian", newDistroResolver()}, {"Ubuntu", newUbuntuResolver()}} {
+		out, st, err := distro.ApplyAll(ctx, t.resolver, observations, findings)
+		findings = out
+		switch {
+		case err == nil:
+		case errors.Is(err, distro.ErrOffline):
+			if verbose {
+				fmt.Fprintf(os.Stderr, "groma: distro: %v; distro-packaged matches stay unproven\n", err)
+			}
+		default:
+			fmt.Fprintf(os.Stderr, "groma: distro: %s security tracker unavailable (%v); distro-packaged matches stay unproven\n", t.name, err)
 		}
-	default:
-		fmt.Fprintf(os.Stderr, "groma: distro: Debian security tracker unavailable (%v); distro-packaged matches stay unproven\n", err)
+		if verbose && st != (distro.Stats{}) {
+			fmt.Fprintf(os.Stderr, "groma: distro: %s tracker: %d confirmed (%d rated minor, capped at low), %d dropped as backported, %d dropped as not affected, %d left unproven\n",
+				t.name, st.Confirmed, st.Minor, st.Fixed, st.NotAffected, st.Unknown)
+		}
 	}
-	if verbose && st != (distro.Stats{}) {
-		fmt.Fprintf(os.Stderr, "groma: distro: Debian tracker: %d confirmed (%d rated minor, capped at low), %d dropped as backported, %d dropped as not affected, %d left unproven\n",
-			st.Confirmed, st.Minor, st.Fixed, st.NotAffected, st.Unknown)
-	}
-	return out
+	return findings
 }
 
 // queryFirstNonEmpty queries each CPE name in turn and returns the first
