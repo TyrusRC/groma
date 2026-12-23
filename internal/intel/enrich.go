@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/TyrusRC/groma/internal/core"
 )
@@ -22,6 +23,9 @@ type Result struct {
 	// on a source must not treat an incomplete answer as "not exploited".
 	KEVComplete  bool
 	EPSSComplete bool
+	// KEVFetchedAt is when the KEV catalog used was downloaded (zero when none
+	// was): offline, a cache of any age counts as complete.
+	KEVFetchedAt time.Time
 	CVEs         int      // distinct CVE ids looked up
 	Warnings     []string // human-readable, one per failed source
 }
@@ -61,6 +65,10 @@ func Enrich(ctx context.Context, src Source, findings core.Findings) Result {
 		res.Warnings = append(res.Warnings, fmt.Sprintf("KEV: fetch failed, using stale cached catalog: %v", kevErr))
 	default:
 		res.Warnings = append(res.Warnings, fmt.Sprintf("KEV: unavailable, findings not KEV-annotated: %v", describe(kevErr)))
+	}
+
+	if s, ok := src.(interface{ KEVFetchedAt() time.Time }); ok && res.KEVComplete {
+		res.KEVFetchedAt = s.KEVFetchedAt()
 	}
 
 	epss, epssErr := src.EPSS(ctx, ids)

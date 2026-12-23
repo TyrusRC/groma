@@ -53,6 +53,7 @@ graphify-out/
 # Markdown files (except README.md) — mirrors the assay convention
 *.md
 !README.md
+!docs/*.md
 
 # Scan output
 scan-output/

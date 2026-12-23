@@ -140,6 +140,9 @@ type hostDiscovery struct {
 	// stillSilent marks a host a staged scan got no answer from at all
 	// (triage, firewall retry and UDP); it was not full-range scanned.
 	stillSilent bool
+	// tlsPorts are the ports a probe completed (or was refused) a TLS
+	// handshake on: known to speak TLS.
+	tlsPorts map[int]bool
 	// osGuess is the best-effort OS identification (nil when nothing
 	// pointed anywhere); it is also in findings as an os-detected finding.
 	osGuess *discovery.OSGuess
@@ -154,6 +157,8 @@ type hostDiscovery struct {
 	// scan of it (zero for a host restored from a checkpoint). Every phase,
 	// analysis included, dials it; the name stays the report label.
 	pin discovery.Pin
+	// address is the scanned address, for the report.
+	address string
 	// counts tallies the swept ports that are not open; once the sweep has
 	// been read, portResults keeps only the open ports (see compact).
 	counts portCounts
@@ -168,6 +173,7 @@ type hostDiscovery struct {
 type portCounts struct {
 	Closed    int `json:"closed"`
 	Filtered  int `json:"filtered"`
+	Rejected  int `json:"rejected,omitempty"`
 	Unchecked int `json:"unchecked"`
 }
 
@@ -182,6 +188,8 @@ func (hd *hostDiscovery) compact() {
 			open = append(open, r)
 		case !r.Checked:
 			hd.counts.Unchecked++
+		case r.Rejected:
+			hd.counts.Rejected++
 		case r.Filtered:
 			hd.counts.Filtered++
 		default:
@@ -189,6 +197,18 @@ func (hd *hostDiscovery) compact() {
 		}
 	}
 	hd.portResults = slices.Clip(open)
+}
+
+// probeable returns the open ports a payload may be sent to (see
+// discovery.NoPayloadPort).
+func probeable(results []discovery.PortResult) []discovery.PortResult {
+	out := make([]discovery.PortResult, 0, len(results))
+	for _, r := range results {
+		if r.Open && !discovery.NoPayloadPort(r.Port, scanSafe) {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 // scanTargets runs the whole pipeline over every host and returns all
@@ -209,9 +229,12 @@ func (hd *hostDiscovery) compact() {
 func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check) (core.Findings, bool) {
 	scanInventories = nil
 	scanCoverageGaps = nil
+	scanHosts = nil
 	// Each target name is resolved once for the whole scan: liveness, the
 	// sweep, the probes and the analysis all reach the same address.
-	ctx = discovery.WithPinCache(ctx, discovery.NewPinCache())
+	pins := discovery.NewPinCache()
+	pins.Excluded = scanExclusion.ContainsAddr
+	ctx = discovery.WithPinCache(ctx, pins)
 	// The steps before the final plan share the scan-wide gate and fixed
 	// --rate limiter; the budget below keeps both, so --rate and
 	// --concurrency are totals for host discovery, port discovery AND the
@@ -226,6 +249,7 @@ func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check)
 		// A skipped host was not scanned: without a gap its missing ports
 		// would read as closed.
 		for _, h := range dead {
+			scanHosts = append(scanHosts, reporting.HostResult{Host: h, State: reporting.HostNotScanned, Incomplete: true})
 			scanCoverageGaps = append(scanCoverageGaps, reporting.CoverageGap{Host: h, Module: pingGapModule, Reason: "no answer to the --ping liveness probe (TCP " + joinPorts(discovery.AlivePorts(), len(discovery.AlivePorts())) + "); not scanned"})
 		}
 		if len(live) == 0 && len(hosts) > 0 {
@@ -277,7 +301,7 @@ func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check)
 		discovered = map[string]*hostDiscovery{}
 	}
 	for h, rec := range resumed {
-		hd := &hostDiscovery{observations: rec.Observations, portResults: rec.PortResults, inventory: rec.Inventory}
+		hd := &hostDiscovery{observations: rec.Observations, portResults: rec.PortResults, inventory: rec.Inventory, address: rec.Address, osGuess: rec.OS}
 		if rec.PortCounts != nil {
 			hd.counts = *rec.PortCounts
 		}
@@ -293,7 +317,7 @@ func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check)
 	for i, host := range hosts {
 		hd := discovered[host]
 		if hd == nil {
-			gap := reporting.CoverageGap{Host: host, Module: sweepGapModule, Reason: "host was not scanned (its name did not resolve, or discovery could not start)"}
+			gap := reporting.CoverageGap{Host: host, Module: sweepGapModule, Reason: "host was not scanned (its name did not resolve or resolved to an excluded address, or discovery could not start)"}
 			scanCoverageGaps = append(scanCoverageGaps, gap)
 			perHost[i] = coverageGapFindings([]reporting.CoverageGap{gap})
 			continue
@@ -311,6 +335,9 @@ func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check)
 			perHost[i] = analyzeHost(budget.paced(discovery.WithPin(ctx, hd.pin)), host, hd, checkList)
 			if g, dark := darkHostGap(host, budget.resilience); dark {
 				hd.coverage.add(g)
+			}
+			if ctx.Err() != nil {
+				hd.coverage.add(reporting.CoverageGap{Host: host, Module: "interrupted", Reason: "the scan was interrupted before every check on this host finished"})
 			}
 			gaps := hd.coverage.list()
 			perHost[i] = append(perHost[i], coverageGapFindings(gaps)...)
@@ -339,6 +366,7 @@ func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check)
 			scanCoverageGaps = append(scanCoverageGaps, hd.coverage.list()...)
 		}
 	}
+	scanHosts = append(scanHosts, hostResults(hosts, discovered)...)
 	sortCoverageGaps(scanCoverageGaps)
 	// Fail closed: a check that could not complete leaves the report
 	// unable to vouch for that port, exactly like an unfinished sweep.
@@ -349,7 +377,7 @@ func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check)
 	// deduplicating CPEs across every host avoids re-querying a version
 	// that appears on many hosts. Running it inside the per-host pool
 	// would spin up one unsynchronized client per host and get throttled.
-	if scanNVD {
+	if scanNVD && ctx.Err() == nil {
 		var allObs []checks.Observation
 		for _, host := range hosts {
 			if hd := discovered[host]; hd != nil {
@@ -371,9 +399,43 @@ func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check)
 		}
 	}
 	all = applyDistroTracker(ctx, scanObs, all)
+	all = settleTerrapin(scanObs, all)
 
 	// Collapse the same CVE reported by both a bundled check and NVD.
 	return all.Dedup(), incomplete
+}
+
+// scanHosts is the last scan's per-host status, for the report's hosts array.
+var scanHosts []reporting.HostResult
+
+// hostResults summarises every scanned host, in host order.
+func hostResults(hosts []string, discovered map[string]*hostDiscovery) []reporting.HostResult {
+	out := make([]reporting.HostResult, 0, len(hosts))
+	for _, host := range hosts {
+		hd := discovered[host]
+		if hd == nil {
+			out = append(out, reporting.HostResult{Host: host, State: reporting.HostNotScanned, Incomplete: true})
+			continue
+		}
+		h := reporting.HostResult{
+			Host:       host,
+			Address:    hd.address,
+			State:      reporting.HostUp,
+			Incomplete: hd.incomplete || len(hd.coverage.list()) > 0,
+			Ports: reporting.PortCounts{Open: len(hd.portResults), Closed: hd.counts.Closed, Filtered: hd.counts.Filtered,
+				Rejected: hd.counts.Rejected, Unchecked: hd.counts.Unchecked},
+		}
+		// A UDP service is an answer too, even when every TCP port is silent.
+		udp := slices.ContainsFunc(hd.svcCandidates, func(c svcCandidate) bool { return c.Protocol == "udp" })
+		if h.Ports.Open+h.Ports.Closed == 0 && !udp {
+			h.State = reporting.HostNoResponse
+		}
+		if hd.osGuess != nil {
+			h.OS = &reporting.HostOS{Name: hd.osGuess.Name, Confidence: hd.osGuess.Confidence}
+		}
+		out = append(out, h)
+	}
+	return out
 }
 
 // sampleRTT returns the fastest TCP connect-or-refuse time to a common
@@ -629,7 +691,7 @@ func (d *nativeDiscoverer) discoverHost(ctx context.Context, host string, timeou
 	}
 
 	results, err := d.sweep(scanCtx, host, d.ports)
-	hd := &hostDiscovery{portResults: results, pin: pin}
+	hd := &hostDiscovery{portResults: results, pin: pin, address: pin.Addr().String()}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "groma: %s: %v\n", host, err)
 		hd.incomplete = true
@@ -642,7 +704,13 @@ func (d *nativeDiscoverer) discoverHost(ctx context.Context, host string, timeou
 	// Nothing past this point needs the closed and filtered ports.
 	hd.compact()
 	for _, r := range hd.portResults {
-		hd.findings = append(hd.findings, r.ToFinding(host))
+		f := r.ToFinding(host)
+		hd.findings = append(hd.findings, f)
+		if discovery.NoPayloadPort(r.Port, scanSafe) {
+			f.NotProbed = true
+			f.Evidence = strings.TrimPrefix(f.Evidence+"; not probed: printer or industrial-control port, nothing is sent to it", "; ")
+			continue // no service probe, no credential check
+		}
 		svc := credServiceKey(bannerServiceInfo(r), r.Port)
 		hd.svcCandidates = append(hd.svcCandidates, svcCandidate{Port: r.Port, Protocol: "tcp", Service: svc})
 	}
@@ -749,6 +817,9 @@ const sweepGapModule = "port-sweep"
 // nmap reports them.
 func reportSweepReliability(host string, results []discovery.PortResult, cov *hostCoverage) {
 	s := discovery.SummarizeSweep(results)
+	if verbose && s.Rejected > 0 {
+		fmt.Fprintf(os.Stderr, "groma: %s: sweep: %d port(s) rejected by a firewall (ICMP unreachable); reported as filtered\n", host, s.Rejected)
+	}
 	if verbose && s.Recovered > 0 {
 		fmt.Fprintf(os.Stderr, "groma: %s: sweep: re-probe found %d additional port(s) (%s)\n", host, s.Recovered, joinPorts(s.RecoveredPorts, s.Recovered))
 	}
@@ -832,7 +903,7 @@ func sweepSawTimeouts(results []discovery.PortResult) bool {
 	var open, filtered bool
 	for _, r := range results {
 		open = open || r.Open
-		filtered = filtered || r.Filtered
+		filtered = filtered || (r.Filtered && !r.Rejected)
 	}
 	return open && filtered
 }
@@ -899,6 +970,7 @@ func addUDPServices(ctx context.Context, host string, hd *hostDiscovery) {
 		f := core.NewFinding("open_port", core.SeverityInfo)
 		f.Tool = "groma"
 		f.Host, f.Port, f.Protocol, f.Service = host, u.Port, "udp", u.Service
+		f.ServiceSource = core.ServiceSourceProbe // a valid protocol reply
 		f.Title = fmt.Sprintf("Port %d/udp open (%s)", u.Port, u.Service)
 		hd.findings = append(hd.findings, f)
 		hd.svcCandidates = append(hd.svcCandidates, svcCandidate{Port: u.Port, Protocol: "udp", Service: u.Service})
@@ -966,6 +1038,11 @@ func enrichWithProbes(ctx context.Context, host string, hd *hostDiscovery) map[i
 	for _, o := range hd.observations {
 		identified[o.Port] = true
 	}
+	for _, r := range hd.portResults {
+		if discovery.NoPayloadPort(r.Port, scanSafe) {
+			identified[r.Port] = true
+		}
+	}
 	open := 0
 	for _, r := range hd.portResults {
 		if r.Open && !identified[r.Port] {
@@ -981,6 +1058,10 @@ func enrichWithProbes(ctx context.Context, host string, hd *hostDiscovery) map[i
 	svcMap, unreachable := discovery.ProbeResultsDetailed(ctx, host, hd.portResults, identified)
 	for port, err := range unreachable {
 		recordFailure(ctx, host, port, "tcp", "", "service-probe", err)
+	}
+	hd.tlsPorts = map[int]bool{}
+	for port, si := range svcMap {
+		hd.tlsPorts[port] = si.TLS
 	}
 	// Web ports whose Server header names no application: read the app's
 	// version from its documented public endpoint (bounded, see apps.yaml).
@@ -1018,14 +1099,17 @@ func annotateOpenPorts(host string, hd *hostDiscovery, svcMap map[int]*discovery
 		}
 		r := results[f.Port]
 		si := svcMap[f.Port]
+		source := core.ServiceSourceBanner
 		if si == nil {
 			si = bannerServiceInfo(r)
+		} else if si.Source != "" {
+			source = si.Source
 		}
-		if si == nil {
+		if si == nil || f.NotProbed {
 			continue
 		}
-		if f.Service == "" {
-			f.Service = si.Service
+		if f.Service == "" && si.Service != "" {
+			f.Service, f.ServiceSource = si.Service, source
 		}
 		if f.Product == "" && productObserved(si) {
 			f.Product, f.Version = si.Product, si.Version

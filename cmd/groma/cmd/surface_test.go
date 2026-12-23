@@ -31,6 +31,7 @@ func resetScanState(t *testing.T) {
 	creds, cp, ap, csHash, polHash := activeCreds, scanCheckpoint, activeAutopilot, scanCheckSetHash, scanPolicyHash
 	reset := func() {
 		scanCmd.Flags().VisitAll(resetFlag)
+		scanExclusion = nil
 		rootCmd.PersistentFlags().VisitAll(resetFlag)
 		activeCreds, scanCheckpoint, activeAutopilot, scanCheckSetHash, scanPolicyHash = creds, cp, ap, csHash, polHash
 	}
@@ -53,7 +54,7 @@ func TestScanFlagSurface(t *testing.T) {
 	if strings.Join(visible, ",") != strings.Join(want, ",") {
 		t.Fatalf("visible scan flags changed (flag creep guard):\n got  %v\n want %v", visible, want)
 	}
-	if strings.Join(want, ",") != "auth,compliance,fail-on,fresh,offline,output,ports,safe,verbose,webhook" {
+	if strings.Join(want, ",") != "auth,compliance,exclude,fail-on,fresh,offline,output,ports,rate,safe,verbose,webhook" {
 		t.Fatalf("the allow-list itself changed: %v", want)
 	}
 
@@ -89,7 +90,7 @@ func TestScanFlagSurface(t *testing.T) {
 // legacyScanFlags is every pre-surface-reduction flag; all must keep parsing.
 var legacyScanFlags = []string{
 	"fast", "checks", "format", "fail-on-unproven", "fail-on-kev", "fail-on-epss", "timeout",
-	"concurrency", "host-concurrency", "target-file", "scan-type", "ping", "udp", "rate",
+	"concurrency", "host-concurrency", "target-file", "scan-type", "ping", "udp",
 	"haruspex", "haruspex-url", "cred-scope", "resume", "no-app-probe", "no-history",
 	"history-keep", "allow-incomplete-baseline", "webhook-insecure", "webhook-format",
 	"notify-on", "no-triage", "ssh-audit", "ssh-port", "ssh-known-hosts",

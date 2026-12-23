@@ -36,6 +36,7 @@ const (
 func (c *Client) KEV(ctx context.Context) (entries map[string]KEVEntry, stale bool, err error) {
 	var cached kevCache
 	haveCache := c.readCache(kevCacheFile, &cached) && cached.Version == cacheVersion && cached.Entries != nil
+	c.kevFetchedAt = cached.FetchedAt
 	if haveCache && c.now().Sub(cached.FetchedAt) < c.KEVTTL {
 		return cached.Entries, false, nil
 	}
@@ -53,9 +54,13 @@ func (c *Client) KEV(ctx context.Context) (entries map[string]KEVEntry, stale bo
 		}
 		return nil, false, fetchErr
 	}
-	_ = c.writeCache(kevCacheFile, kevCache{Version: cacheVersion, FetchedAt: c.now(), Entries: fresh})
+	c.kevFetchedAt = c.now()
+	_ = c.writeCache(kevCacheFile, kevCache{Version: cacheVersion, FetchedAt: c.kevFetchedAt, Entries: fresh})
 	return fresh, false, nil
 }
+
+// KEVFetchedAt is when the catalog the last KEV call returned was downloaded.
+func (c *Client) KEVFetchedAt() time.Time { return c.kevFetchedAt }
 
 func (c *Client) fetchKEV(ctx context.Context) (map[string]KEVEntry, error) {
 	body, err := c.get(ctx, c.KEVURL, maxKEVBytes)

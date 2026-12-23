@@ -159,7 +159,7 @@ func TestInspectTLSOverIPv6(t *testing.T) {
 	acceptLoop(tl, func(c net.Conn) { _ = c.(*tls.Conn).Handshake() })
 	port := ln.Addr().(*net.TCPAddr).Port
 
-	got := codes(InspectTLS(context.Background(), "::1", port, 3*time.Second))
+	got := codes(inspectTLS(t, "::1", port))
 	if !got["tls-info"] || !got["tls-cert-self-signed"] {
 		t.Errorf("got %v", got)
 	}

@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	"github.com/TyrusRC/groma/internal/core"
+	"github.com/TyrusRC/groma/internal/discovery"
 )
 
 // Check is one declarative vulnerability check, loaded from YAML.
@@ -150,7 +151,19 @@ type Observation struct {
 	DistroPackage string `json:",omitempty"`
 	DistroVersion string `json:",omitempty"`
 	DistroRelease string `json:",omitempty"`
+	// VendorBuild is set when the banner names a platform whose builds come
+	// from the vendor, never from a backporting distribution (Windows).
+	VendorBuild bool `json:",omitempty"`
+	// Terrapin is what the SSH server's own KEXINIT says about
+	// CVE-2023-48795 (TerrapinMitigated or TerrapinVulnerable; "" = not read).
+	Terrapin string `json:",omitempty"`
 }
+
+// Values of Observation.Terrapin.
+const (
+	TerrapinMitigated  = discovery.TerrapinMitigated
+	TerrapinVulnerable = discovery.TerrapinVulnerable
+)
 
 // MatchResult is the outcome of matching one check against one
 // observation. Unconfirmed is set on a match that proves only that the
@@ -208,9 +221,9 @@ func (c *Check) matchPassive(obs Observation) MatchResult {
 		return MatchResult{}
 	}
 	res := MatchResult{Matched: true}
-	if obs.Distro != "" && obs.Source != SourcePackage && c.Service.hasVersionConstraint() {
-		res.Unconfirmed = true
-		res.Reason = BackportNote(obs.Distro)
+	if c.Service.hasVersionConstraint() {
+		res.Reason = UnconfirmedReason(obs)
+		res.Unconfirmed = res.Reason != ""
 	}
 	return res
 }

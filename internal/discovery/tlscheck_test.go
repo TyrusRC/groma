@@ -93,7 +93,7 @@ func TestInspectTLSSelfSigned(t *testing.T) {
 	host, portStr, _ := net.SplitHostPort(srv.Listener.Addr().String())
 	port, _ := strconv.Atoi(portStr)
 
-	ws := InspectTLS(context.Background(), host, port, 3*time.Second)
+	ws := inspectTLS(t, host, port)
 	if !codes(ws)["tls-cert-self-signed"] {
 		t.Errorf("httptest TLS server: expected self-signed finding, got %+v", ws)
 	}
@@ -127,7 +127,7 @@ func TestInspectTLSWeakProtocol(t *testing.T) {
 
 	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
 	port, _ := strconv.Atoi(portStr)
-	ws := InspectTLS(context.Background(), host, port, 3*time.Second)
+	ws := inspectTLS(t, host, port)
 	if !codes(ws)["tls-weak-protocol"] {
 		t.Skipf("TLS 1.0/1.1 not negotiable by this Go toolchain (GODEBUG); got %+v", ws)
 	}
@@ -169,7 +169,7 @@ func TestInspectTLSLegacyRSAKexOnlyServerStillInspected(t *testing.T) {
 		MaxVersion:   tls.VersionTLS10,
 		CipherSuites: []uint16{tls.TLS_RSA_WITH_AES_128_CBC_SHA},
 	})
-	got := codes(InspectTLS(context.Background(), host, port, 3*time.Second))
+	got := codes(inspectTLS(t, host, port))
 	if !got["tls-cert-self-signed"] {
 		t.Skipf("TLS 1.0 not negotiable by this Go toolchain (GODEBUG); got %v", got)
 	}
@@ -186,7 +186,7 @@ func TestInspectTLSWeakCipher(t *testing.T) {
 		MaxVersion:   tls.VersionTLS12,
 		CipherSuites: []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, tls.TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA},
 	})
-	ws := InspectTLS(context.Background(), host, port, 3*time.Second)
+	ws := inspectTLS(t, host, port)
 	var detail string
 	for _, w := range ws {
 		if w.Code == "tls-weak-cipher" {
@@ -203,7 +203,7 @@ func TestInspectTLSModernServerHasNoWeakCipher(t *testing.T) {
 	defer srv.Close()
 	host, portStr, _ := net.SplitHostPort(srv.Listener.Addr().String())
 	port, _ := strconv.Atoi(portStr)
-	if got := codes(InspectTLS(context.Background(), host, port, 3*time.Second)); got["tls-weak-cipher"] || got["tls-weak-protocol"] {
+	if got := codes(inspectTLS(t, host, port)); got["tls-weak-cipher"] || got["tls-weak-protocol"] {
 		t.Errorf("default Go server must be clean on protocol/cipher, got %v", got)
 	}
 }
@@ -226,4 +226,14 @@ func TestHostnameMismatch(t *testing.T) {
 	if _, ok := hostnameMismatch(443, "www.example.com", leaf); ok {
 		t.Error("a wildcard SAN covering the host is not a mismatch")
 	}
+}
+
+// inspectTLS runs InspectTLS on a local server that answers every handshake.
+func inspectTLS(t *testing.T, host string, port int) []Weakness {
+	t.Helper()
+	ws, err := InspectTLS(context.Background(), host, port, 3*time.Second, true)
+	if err != nil {
+		t.Errorf("InspectTLS: %v", err)
+	}
+	return ws
 }

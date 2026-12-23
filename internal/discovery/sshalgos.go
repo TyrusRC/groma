@@ -4,9 +4,11 @@ import (
 	"bufio"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -36,17 +38,59 @@ type SSHAlgos struct {
 	HostKey []string
 	Ciphers []string
 	MACs    []string
+	// StrictKex is set when the server offers strict key exchange, the
+	// Terrapin (CVE-2023-48795) countermeasure.
+	StrictKex bool
+	// Truncated is set when a list was longer than maxSSHAlgoNames.
+	Truncated bool
 }
+
+const strictKexServer = "kex-strict-s-v00@openssh.com"
+
+// Terrapin verdicts of an SSH server's KEXINIT.
+const (
+	TerrapinMitigated  = "mitigated"
+	TerrapinVulnerable = "vulnerable"
+)
+
+// terrapin reports whether the server can be attacked with CVE-2023-48795:
+// it lacks strict key exchange and offers ChaCha20-Poly1305 or a CBC cipher
+// with an encrypt-then-MAC MAC. "" when the lists were cut short.
+func (a *SSHAlgos) terrapin() string {
+	switch {
+	case a.StrictKex:
+		return TerrapinMitigated
+	case slices.Contains(a.Ciphers, "chacha20-poly1305@openssh.com"),
+		slices.ContainsFunc(a.Ciphers, func(c string) bool { return strings.HasSuffix(c, "-cbc") }) &&
+			slices.ContainsFunc(a.MACs, func(m string) bool { return strings.HasSuffix(m, "-etm@openssh.com") }):
+		return TerrapinVulnerable
+	case a.Truncated:
+		return ""
+	}
+	return TerrapinMitigated
+}
+
+// SSHInspection is what InspectSSH read from a server.
+type SSHInspection struct {
+	Ident      string // identification string, "" when none arrived
+	Weaknesses []Weakness
+	Terrapin   string // TerrapinMitigated, TerrapinVulnerable or "" (KEXINIT not read)
+}
+
+// errNotSSH: the port sent something other than an SSH identification.
+var errNotSSH = errors.New("no SSH identification string")
 
 // InspectSSH connects, exchanges SSH identification strings, reads the
 // server's KEXINIT, and reports deprecated algorithms. It authenticates
-// nothing. If the port is not SSH (no "SSH-" identification line) it
-// returns nil — only a real SSH server is ever reported on.
-func InspectSSH(ctx context.Context, host string, port int, timeout time.Duration) []Weakness {
+// nothing. An error means the exchange did not get as far as the KEXINIT:
+// the port is not SSH, or the server cut the inspection off. The caller, who
+// knows whether the port is SSH, must not read that as a clean result.
+func InspectSSH(ctx context.Context, host string, port int, timeout time.Duration) (SSHInspection, error) {
+	var res SSHInspection
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
 	conn, err := DialTCP(ctx, addr, timeout)
 	if err != nil {
-		return nil
+		return res, err
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(timeout))
@@ -57,33 +101,35 @@ func InspectSSH(ctx context.Context, host string, port int, timeout time.Duratio
 	// Read the server identification string. RFC 4253 allows a few
 	// informational lines before the "SSH-" line; cap the lines and their
 	// length so a chatty or non-SSH service can't hang us or fill memory.
-	sawSSH := false
-	for i := 0; i < maxSSHPreambleLines; i++ {
+	for i := 0; i < maxSSHPreambleLines && res.Ident == ""; i++ {
 		line, err := netutil.ReadLineLimited(r, maxSSHLineBytes)
 		if err != nil {
-			return nil
+			if i > 0 {
+				err = errNotSSH
+			}
+			return res, err
 		}
 		if strings.HasPrefix(line, "SSH-") {
-			sawSSH = true
-			break
+			res.Ident = trimBanner(line)
 		}
 	}
-	if !sawSSH {
-		return nil
+	if res.Ident == "" {
+		return res, errNotSSH
 	}
 	if _, err := conn.Write([]byte("SSH-2.0-groma\r\n")); err != nil {
-		return nil
+		return res, err
 	}
 
 	payload, err := readSSHPacket(r)
 	if err != nil {
-		return nil
+		return res, err
 	}
 	algos, err := parseKexInit(payload)
 	if err != nil {
-		return nil
+		return res, err
 	}
-	return weakSSHAlgorithms(port, algos)
+	res.Weaknesses, res.Terrapin = weakSSHAlgorithms(port, algos), algos.terrapin()
+	return res, nil
 }
 
 // readSSHPacket reads one unencrypted binary packet (RFC 4253 §6) and
@@ -122,6 +168,7 @@ func parseKexInit(payload []byte) (*SSHAlgos, error) {
 		return nil, fmt.Errorf("ssh: not a KEXINIT packet")
 	}
 	off := 17 // 1 message-type byte + 16-byte cookie
+	var strict, truncated bool
 
 	read := func() ([]string, error) {
 		if off+4 > len(payload) {
@@ -143,7 +190,9 @@ func parseKexInit(payload []byte) (*SSHAlgos, error) {
 		// Names come from the server: sanitise each and cap the list so a
 		// hostile server cannot forge report lines or bloat evidence.
 		parts := strings.Split(s, ",")
+		strict = strict || slices.Contains(parts, strictKexServer)
 		if len(parts) > maxSSHAlgoNames {
+			truncated = true
 			parts = parts[:maxSSHAlgoNames]
 		}
 		for i, name := range parts {
@@ -177,10 +226,12 @@ func parseKexInit(payload []byte) (*SSHAlgos, error) {
 		return nil, err
 	}
 	return &SSHAlgos{
-		Kex:     kex,
-		HostKey: hostKey,
-		Ciphers: mergeDedup(encC2S, encS2C),
-		MACs:    mergeDedup(macC2S, macS2C),
+		Kex:       kex,
+		HostKey:   hostKey,
+		Ciphers:   mergeDedup(encC2S, encS2C),
+		MACs:      mergeDedup(macC2S, macS2C),
+		StrictKex: strict,
+		Truncated: truncated,
 	}, nil
 }
 

@@ -22,6 +22,8 @@ type portProbe struct {
 }
 
 var (
+	redisForkRe        = regexp.MustCompile(`(?m)^(?:server_name:(\w+)|(valkey|dragonfly|keydb|garnet)_version:)`)
+	valkeyVersionRe    = regexp.MustCompile(`(?m)^valkey_version:(\d[\w.]*)`)
 	redisVersionRe     = regexp.MustCompile(`redis_version:(\d[\w.]*)`)
 	memcachedVersionRe = regexp.MustCompile(`^VERSION\s+(\d[\w.]*)`)
 )
@@ -37,6 +39,9 @@ var portProbes = []portProbe{
 		port:    6379,
 		payload: []byte("INFO server\r\n"),
 		identify: func(reply []byte) *ServiceInfo {
+			if si := redisFork(reply); si != nil {
+				return si
+			}
 			cpe := []string{"cpe:/a:redis:redis"}
 			if m := redisVersionRe.FindSubmatch(reply); m != nil {
 				// INFO answered: the instance runs commands without AUTH.
@@ -106,6 +111,28 @@ var portProbes = []portProbe{
 		payload:  []byte("srvr"),
 		identify: identifyZooKeeper,
 	},
+}
+
+// redisFork identifies a Redis-compatible server from its INFO reply, or
+// returns nil for Redis itself. A fork keeps redis_version at a frozen
+// compatibility value (Valkey: 7.2.4), which says nothing about its fixes.
+func redisFork(info []byte) *ServiceInfo {
+	m := redisForkRe.FindSubmatch(info)
+	if m == nil || redisVersionRe.Find(info) == nil {
+		return nil
+	}
+	name := strings.ToLower(string(m[1]) + string(m[2]))
+	si := &ServiceInfo{Product: name, Service: "redis", NoAuth: true}
+	switch name {
+	case "redis":
+		return nil
+	case "valkey":
+		si.Product, si.CPEs = "Valkey", []string{"cpe:/a:lfprojects:valkey"}
+		if v := valkeyVersionRe.FindSubmatch(info); v != nil {
+			si.Version = string(v[1])
+		}
+	}
+	return si
 }
 
 // clientFirstAnyPortWait bounds each speculative client-first probe on a

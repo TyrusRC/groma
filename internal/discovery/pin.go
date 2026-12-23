@@ -90,6 +90,10 @@ func PinFrom(ctx context.Context) (Pin, bool) {
 	return p, ok
 }
 
+// PinnedAddr is addr with a pinned host name replaced by its pinned address,
+// for a dial made outside this package.
+func PinnedAddr(ctx context.Context, addr string) string { return pinnedAddr(ctx, addr) }
+
 // pinnedAddr rewrites a host:port whose host is the pinned name to the
 // pinned address; anything else is returned unchanged.
 func pinnedAddr(ctx context.Context, addr string) string {
@@ -114,9 +118,16 @@ func sameHostName(a, b string) bool {
 // probes, the sweep, the service probes and the analysis all reach the same
 // address. A nil cache resolves on every call.
 type PinCache struct {
+	// Excluded, if set, names the addresses that must not be contacted: a
+	// target that resolves to one fails with ErrExcluded.
+	Excluded func(netip.Addr) bool
+
 	mu sync.Mutex
 	m  map[string]*pinEntry
 }
+
+// ErrExcluded: the target resolved to an excluded address.
+var ErrExcluded = errors.New("resolves to an excluded address")
 
 type pinEntry struct {
 	once sync.Once
@@ -152,6 +163,11 @@ func (c *PinCache) Resolve(ctx context.Context, host string) (Pin, error) {
 	}
 	if e.err != nil {
 		return Pin{}, e.err
+	}
+	for _, a := range []netip.Addr{e.pin.V4, e.pin.V6} {
+		if c.Excluded != nil && a.IsValid() && c.Excluded(a) {
+			return Pin{}, fmt.Errorf("%s: %w (%s)", host, ErrExcluded, a)
+		}
 	}
 	// The label stays the caller's spelling of the name.
 	pin := e.pin

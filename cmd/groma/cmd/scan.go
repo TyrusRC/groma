@@ -3,10 +3,18 @@ package cmd
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/netip"
 	"os"
+	"os/signal"
+	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -79,17 +87,21 @@ var (
 	scanSafe     bool
 	scanAuthPath string
 	scanFresh    bool
+
+	scanExclude []string
+	// scanExclusion is scanExclude parsed by prepareScan (nil = nothing).
+	scanExclusion *targets.Exclusion
 )
 
 // visibleScanFlags is the whole user-facing surface of `groma scan` (plus
 // the global -o/-v). Everything else is derived from context; every older
 // flag still works but is hidden. TestScanFlagSurface guards this list.
-var visibleScanFlags = []string{"ports", "safe", "auth", "compliance", "fail-on", "offline", "webhook", "fresh"}
+var visibleScanFlags = []string{"ports", "exclude", "rate", "safe", "auth", "compliance", "fail-on", "offline", "webhook", "fresh"}
 
 // scanFlagGroups orders the visible flags in `groma scan --help`.
 var scanFlagGroups = []flagGroup{
-	{"What to scan", []string{"ports"}},
-	{"How to scan", []string{"safe", "offline", "fresh"}},
+	{"What to scan", []string{"ports", "exclude"}},
+	{"How to scan", []string{"safe", "rate", "offline", "fresh"}},
 	{"Credentials", []string{"auth", "compliance"}},
 	{"Results", []string{"output", "fail-on", "webhook"}},
 	{"Global", []string{"verbose", "help"}},
@@ -115,7 +127,7 @@ Examples:
   groma scan --auth groma-auth.yaml 10.0.0.0/24
 
   # production-friendly: no credential guessing, no protocol hellos
-  groma scan --safe 10.0.0.0/24`
+  groma scan --safe --rate 200 --exclude 10.0.0.7,10.0.0.128/25 10.0.0.0/24`
 
 var scanCmd = &cobra.Command{
 	Use:   "scan <host|CIDR|range> [target...]",
@@ -129,7 +141,9 @@ func init() {
 	f := scanCmd.Flags()
 	// Visible.
 	f.StringVar(&scanPorts, "ports", "", "`ports` to scan, nmap format (\"80,443\", \"1-1000\"); default every TCP port 1-65535")
-	f.BoolVar(&scanSafe, "safe", false, "production-friendly: no default-credential or SNMP community guessing, no active YAML probes, no client-first protocol hellos (banner read, HTTP GET, TLS handshake only); --auth audits still run")
+	f.StringSliceVar(&scanExclude, "exclude", nil, "`targets` never to contact: hosts, CIDRs or ranges, comma-separated (repeatable)")
+	f.IntVar(&scanRate, "rate", 0, "at most `n` new connections per second over the whole scan (0 = adaptive)")
+	f.BoolVar(&scanSafe, "safe", false, "production-friendly: no default-credential or SNMP community guessing, no active YAML probes, no client-first protocol hellos (banner read, HTTP GET, TLS handshake only), nothing sent to industrial-control ports; --auth audits still run")
 	f.StringVar(&scanAuthPath, "auth", "", "credential profile `file` (YAML, mode 0600) mapping scopes to SSH/WinRM credentials; secrets stay in env vars; audits run where a profile matches and the port is open")
 	f.StringVar(&scanCompliancePath, "compliance", "", "Tenable .audit CIS/DISA-STIG policy `file`, run over SSH on hosts with an SSH credential profile")
 	f.StringVar(&scanFailOn, "fail-on", "", "exit 2 when a finding matches the `expr`: comma-separated low|medium|high|critical (at or above), kev, epss>=<0-1>, unproven (count version-unconfirmed findings too); e.g. high,kev")
@@ -150,7 +164,6 @@ func init() {
 	f.StringVar(&scanScanType, "scan-type", "auto", "scan type: auto, connect, or syn (raw sockets: Linux, IPv4, root/CAP_NET_RAW; falls back to connect)")
 	f.BoolVar(&scanPing, "ping", false, "host discovery: skip targets that don't answer a quick TCP probe")
 	f.BoolVar(&scanUDP, "udp", true, "probe common UDP services (DNS, NTP, SNMP, ...) with protocol-specific probes")
-	f.IntVar(&scanRate, "rate", 0, "max new connections/sec, spread evenly (0 = adaptive)")
 	f.BoolVar(&scanHaruspex, "haruspex", false, "opt in to Haruspex triage (also GROMA_HARUSPEX=1 or --haruspex-url)")
 	f.StringVar(&scanHaruspexURL, "haruspex-url", "", "Haruspex decision server base URL (implies --haruspex; or GROMA_HARUSPEX_URL)")
 	f.StringVar(&scanCredScope, "cred-scope", "", "legacy: comma-separated CIDRs/IPs that --ssh-audit/--winrm-audit/--compliance may send credentials to (use --auth)")
@@ -272,6 +285,20 @@ func prepareScan(cmd *cobra.Command, args []string) (*scanSetup, error) {
 	if len(s.hosts) == 0 {
 		return nil, fmt.Errorf("no targets to scan")
 	}
+	scanExclusion = nil
+	if cmd.Flags().Changed("exclude") {
+		if len(scanExclude) == 0 {
+			return nil, fmt.Errorf("--exclude is empty")
+		}
+		if scanExclusion, err = targets.ParseExclusion(scanExclude, lookupHost); err != nil {
+			return nil, fmt.Errorf("--exclude: %w", err)
+		}
+		before := len(s.hosts)
+		if s.hosts = excludeHosts(s.hosts, scanExclusion, lookupHost); len(s.hosts) == 0 {
+			return nil, fmt.Errorf("--exclude leaves no targets to scan")
+		}
+		fmt.Fprintf(os.Stderr, "groma: --exclude: %d of %d target(s) left out\n", before-len(s.hosts), before)
+	}
 	if s.creds, err = resolveCredentials(cmd, s.hosts, s.policy, os.Getenv, os.Stderr); err != nil {
 		return nil, err
 	}
@@ -279,8 +306,52 @@ func prepareScan(cmd *cobra.Command, args []string) (*scanSetup, error) {
 	return s, nil
 }
 
+// lookupHost resolves a host name (a var for tests).
+var lookupHost = func(host string) ([]netip.Addr, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+}
+
+// excludeHosts drops the hosts in ex, including names with an excluded
+// address. A name that does not resolve stays: the scan reports it, and
+// refuses it should it resolve to an excluded address by then.
+func excludeHosts(hosts []string, ex *targets.Exclusion, lookup func(string) ([]netip.Addr, error)) []string {
+	drop := make([]bool, len(hosts))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 32)
+	for i, h := range hosts {
+		if drop[i] = ex.ContainsHost(h); drop[i] {
+			continue
+		}
+		if _, err := netip.ParseAddr(h); err == nil {
+			continue
+		}
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			addrs, _ := lookup(h)
+			drop[i] = slices.ContainsFunc(addrs, ex.ContainsAddr)
+		}()
+	}
+	wg.Wait()
+	kept := make([]string, 0, len(hosts))
+	for i, h := range hosts {
+		if !drop[i] {
+			kept = append(kept, h)
+		}
+	}
+	return kept
+}
+
 func runScan(cmd *cobra.Command, args []string) error {
-	ctx := context.Background()
+	// The first SIGINT/SIGTERM ends the scan and writes what was found so
+	// far; the second one kills the process as usual.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	context.AfterFunc(ctx, stop)
 	setup, err := prepareScan(cmd, args)
 	if err != nil {
 		return err
@@ -316,6 +387,13 @@ func runScan(cmd *cobra.Command, args []string) error {
 	start := time.Now()
 	allFindings, incomplete := scanTargets(ctx, hosts, checkSet.Checks)
 	duration := time.Since(start)
+	interrupted := ctx.Err() != nil
+	if interrupted {
+		incomplete = true
+		fmt.Fprintln(os.Stderr, "groma: interrupted: writing a partial report (interrupt again to quit now)")
+	}
+	// What is left is short and bounded, and must not fail on the signal.
+	ctx = context.WithoutCancel(ctx)
 	finishAutopilot(os.Stderr)
 	reportCredentialStats(os.Stderr)
 	finishCheckpoint(cp, incomplete, os.Stderr)
@@ -324,10 +402,12 @@ func runScan(cmd *cobra.Command, args []string) error {
 	// outage only costs ranking, not findings (see internal/intel).
 	var intelResult intel.Result
 	if scanIntel {
-		intelResult = enrichWithIntel(ctx, allFindings)
+		client := newIntelClient()
+		client.Offline = client.Offline || interrupted // no downloads on the way out
+		intelResult = enrichWithIntelFrom(ctx, client, allFindings)
 	}
 
-	if haruspexEnabled() {
+	if haruspexEnabled() && !interrupted {
 		// Fail-open: a single /health probe decides whether to spend any
 		// further network calls at all (internal/haruspex.Ping) — an absent
 		// server costs one short probe, not a timeout per finding, and never
@@ -338,7 +418,18 @@ func runScan(cmd *cobra.Command, args []string) error {
 	report := reporting.NewReport(setup.specs, allFindings, duration)
 	report.KEVChecked = scanIntel && intelResult.KEVComplete
 	report.CoverageGaps = scanCoverageGaps
+	if !intelResult.KEVFetchedAt.IsZero() {
+		at := intelResult.KEVFetchedAt.UTC()
+		report.KEVFetchedAt = &at
+	}
+	report.Incomplete = incomplete
+	report.Hosts = scanHosts
+	report.Excluded = scanExclusion.Specs()
 	report.ToolVersion = currentVersion()
+	report.CheckSet = &reporting.CheckSetInfo{Version: checkSet.UserVersion, SHA256: checkSet.Hash, Checks: len(checkSet.Checks)}
+	if report.CheckSet.Version == "" {
+		report.CheckSet.Version = report.ToolVersion
+	}
 	if err := writeReport(report, setup.format); err != nil {
 		return err
 	}
@@ -356,10 +447,17 @@ func runScan(cmd *cobra.Command, args []string) error {
 		fmt.Fprintln(os.Stderr, "groma: WARNING: scan did not complete — results may be partial. A host exceeded its time budget, did not resolve or answer, or the target rate-limited/dropped probes; treat an empty or small result as unverified. Re-run the same command to retry the unfinished hosts.")
 	}
 
-	return gateOutcome(setup.gate, allFindings, incomplete, intelStatus{
+	err = gateOutcome(setup.gate, allFindings, incomplete, intelStatus{
 		kevComplete:  intelResult.KEVComplete,
 		epssComplete: intelResult.EPSSComplete,
 	})
+	if n := setup.gate.unprovenOnly(allFindings); n > 0 {
+		fmt.Fprintf(os.Stderr, "groma: --fail-on: %d matching finding(s) not counted because they are unproven (version-based); add the token unproven to count them\n", n)
+	}
+	if err == nil && interrupted {
+		err = errors.New("scan interrupted: the report is partial")
+	}
+	return err
 }
 
 // safeModeSkips names what --safe turns off, in the order it is reported.
@@ -370,6 +468,7 @@ var safeModeSkips = []string{
 	"client-first service probes (Redis, PostgreSQL, RDP, MongoDB, AMQP, ZooKeeper, memcached)",
 	"SMB negotiate",
 	"FTP anonymous-login check",
+	"every probe on industrial-control ports (102, 502, 20000, 44818)",
 }
 
 // applySafeMode implements --safe by switching the existing toggles off.
@@ -483,15 +582,68 @@ func useColor(outPath string, getenv func(string) string, stdoutIsTTY bool) bool
 }
 
 func writeReport(report *reporting.Report, format string) error {
-	w := os.Stdout
-	if output != "" {
-		f, err := os.Create(output)
-		if err != nil {
-			return fmt.Errorf("creating output file %s: %w", output, err)
-		}
-		defer f.Close()
-		w = f
+	if output == "" {
+		return writeReportTo(os.Stdout, report, format)
 	}
+	return replaceFile(output, func(w io.Writer) error { return writeReportTo(w, report, format) })
+}
+
+// replaceFile writes path through a temporary file next to it, so an error or
+// a kill while writing leaves the old file, never half a new one. Where that
+// cannot work (a device or pipe, a directory that takes no new files) it
+// writes in place.
+func replaceFile(path string, write func(io.Writer) error) error {
+	inPlace := func() error {
+		f, err := os.Create(path)
+		if err != nil {
+			return fmt.Errorf("creating output file %s: %w", path, err)
+		}
+		if err := write(f); err != nil {
+			f.Close()
+			return err
+		}
+		return f.Close()
+	}
+	target := path
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		target = resolved
+	} else if _, err := os.Lstat(path); err == nil {
+		return inPlace() // a dangling link: create what it points to
+	}
+	info, statErr := os.Stat(target)
+	if statErr == nil {
+		if !info.Mode().IsRegular() {
+			return inPlace()
+		}
+		f, err := os.OpenFile(target, os.O_WRONLY, 0) // a read-only file stays an error
+		if err != nil {
+			return fmt.Errorf("creating output file %s: %w", path, err)
+		}
+		f.Close()
+	}
+	tmp := fmt.Sprintf("%s.%d.tmp", target, os.Getpid())
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
+	if err != nil {
+		return inPlace()
+	}
+	defer os.Remove(tmp) // gone after the rename
+	if statErr == nil {
+		_ = f.Chmod(info.Mode().Perm())
+	}
+	err = write(f)
+	if cerr := f.Close(); err == nil && cerr != nil {
+		err = fmt.Errorf("writing report: %w", cerr)
+	}
+	if err != nil {
+		return err
+	}
+	if os.Rename(tmp, target) != nil {
+		return inPlace()
+	}
+	return nil
+}
+
+func writeReportTo(w io.Writer, report *reporting.Report, format string) error {
 	report.Color = useColor(output, os.Getenv, isTerminal(os.Stdout))
 
 	var writeErr error

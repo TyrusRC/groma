@@ -31,8 +31,16 @@ type Finding struct {
 	Port     int    `json:"port,omitempty"`
 	Protocol string `json:"protocol,omitempty"` // tcp | udp
 	Service  string `json:"service,omitempty"`  // e.g. "ftp", "telnet" (from banner/port)
-	Product  string `json:"product,omitempty"`  // e.g. "vsftpd" (fingerprinted product; empty if unidentified)
-	Version  string `json:"version,omitempty"`
+	// ServiceSource says how Service was learned, on open_port findings:
+	// ServiceSourceBanner, ServiceSourceProbe or ServiceSourcePort (a guess
+	// from the port number alone: the service is NOT identified).
+	ServiceSource string `json:"service_source,omitempty"`
+	Product       string `json:"product,omitempty"` // e.g. "vsftpd" (fingerprinted product; empty if unidentified)
+	Version       string `json:"version,omitempty"`
+
+	// NotProbed marks an open port groma deliberately sent nothing to
+	// (printer and industrial-control ports).
+	NotProbed bool `json:"not_probed,omitempty"`
 
 	Evidence string `json:"evidence,omitempty"` // what was actually observed, never destructive proof
 
@@ -76,6 +84,13 @@ type Finding struct {
 
 	Timestamp time.Time `json:"timestamp"`
 }
+
+// Values of Finding.ServiceSource.
+const (
+	ServiceSourceBanner = "banner" // the service's own unprompted greeting
+	ServiceSourceProbe  = "probe"  // its answer to a probe
+	ServiceSourcePort   = "port"   // the port number only
+)
 
 // CVSSScore is one CVSS score published for a finding's vulnerability.
 type CVSSScore struct {

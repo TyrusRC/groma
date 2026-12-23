@@ -40,6 +40,10 @@ type PortResult struct {
 	// Filtered is true when every dial attempt timed out: the port is
 	// dropped/filtered rather than refused. Open=false, Checked=true.
 	Filtered bool
+	// Rejected is set (with Filtered) when a firewall answered for the port
+	// with an ICMP unreachable while the host itself kept answering on another
+	// port: filtered by policy, not a lost probe.
+	Rejected bool `json:",omitempty"`
 	// Err is set (with Checked=false) when the dial failed for a reason that
 	// says nothing about the port — DNS failure, unreachable network,
 	// exhausted file descriptors or local ports. Status is unknown.
@@ -257,7 +261,8 @@ const retryReserveFraction = 4 // reserve 1/4
 // run keeps its pass-1 outcome (filtered); it never turns a result into
 // "unknown". Attempts and Recovered record what the re-probes did (see
 // SummarizeSweep). On a host that stays silent on most ports, ports known to
-// answer are re-dialed alongside the re-probes (see watchAnswering).
+// answer are re-dialed alongside the re-probes (see watchAnswering). Ports an
+// ICMP unreachable came back for are settled last (see settleRejected).
 //
 // A non-nil error means ctx ended before pass 1 dialed every port, or a
 // dial failed for a reason that says nothing about the port (DNS failure,
@@ -285,6 +290,7 @@ func (s *Scanner) Scan(ctx context.Context, host string, ports []int) ([]PortRes
 
 	for round := 0; round < s.Retries; round++ {
 		var pending, pressured []int
+		answers := round == 0 && len(answeringPorts(order, results)) > 0
 		for _, i := range order {
 			switch {
 			// The first retry covers the timed-out ports (up to the cap);
@@ -297,6 +303,10 @@ func (s *Scanner) Scan(ctx context.Context, host string, ports []int) ([]PortRes
 			// port) was never asked at all: retry it in every round.
 			case !results[i].Checked && IsLocalPressure(results[i].Err):
 				pressured = append(pressured, i)
+			// An ICMP unreachable may have been a passing route or ARP failure:
+			// one more look, if the host answers at all.
+			case answers && !results[i].Checked && IsUnreachable(results[i].Err):
+				pending = append(pending, i)
 			}
 		}
 		if limit := s.reprobeCap(); len(pending) > limit {
@@ -323,6 +333,7 @@ func (s *Scanner) Scan(ctx context.Context, host string, ports []int) ([]PortRes
 		s.runPass(retryCtx, host, pending, results, sem, make(chan struct{}, reprobeConc), reprobeTimeout, true)
 		stopWatch()
 	}
+	s.settleRejected(ctx, host, order, results, sem)
 
 	unchecked := 0
 	var firstErr error
@@ -343,6 +354,27 @@ func (s *Scanner) Scan(ctx context.Context, host string, ports []int) ([]PortRes
 			unchecked, len(results))
 	}
 	return results, nil
+}
+
+// settleRejected turns the ports an ICMP unreachable came back for into
+// filtered ones (Rejected). The same error comes from a failed ARP or a lost
+// route, so it is a verdict about the port only when the host answers on
+// another port, checked once more after the last of them; otherwise the ports
+// stay unknown.
+func (s *Scanner) settleRejected(ctx context.Context, host string, order []int, results []PortResult, gate chan struct{}) {
+	var rejected []int
+	for i, r := range results {
+		if !r.Checked && IsUnreachable(r.Err) {
+			rejected = append(rejected, i)
+		}
+	}
+	known := answeringPorts(order, results)
+	if len(rejected) == 0 || len(known) == 0 || !s.recheckAnswering(ctx, host, &results[known[0]], gate, ReprobeTimeout(s.DialTimeout)) {
+		return
+	}
+	for _, i := range rejected {
+		results[i] = PortResult{Port: results[i].Port, Checked: true, Filtered: true, Rejected: true, Attempts: results[i].Attempts + 1}
+	}
 }
 
 // watchAnswering re-dials ports that already answered (see answeringPorts), one
@@ -408,20 +440,22 @@ func answeringPorts(order []int, results []PortResult) []int {
 // whether it still does (Rechecked) or not (Relapsed). One failure can be
 // ordinary packet loss, so only a second one right after it counts: that means
 // the path is dropping this source's probes and other timeouts prove nothing.
-func (s *Scanner) recheckAnswering(ctx context.Context, host string, known *PortResult, gate chan struct{}, timeout time.Duration) {
+// It returns whether the port answered this time.
+func (s *Scanner) recheckAnswering(ctx context.Context, host string, known *PortResult, gate chan struct{}, timeout time.Duration) bool {
 	for attempt := 0; attempt < 2; attempt++ {
 		again := []PortResult{{Port: known.Port}}
 		s.runPass(ctx, host, []int{0}, again, gate, nil, timeout, true)
 		r := again[0]
 		if !r.Checked {
-			return // the budget ended or a local error: says nothing
+			return false // the budget ended or a local error: says nothing
 		}
 		if !r.Filtered && (r.Open || !known.Open) {
 			known.Rechecked = true
-			return
+			return true
 		}
 	}
 	known.Relapsed = true
+	return false
 }
 
 func (s *Scanner) reprobeCap() int {
@@ -489,7 +523,12 @@ func (s *Scanner) runPass(ctx context.Context, host string, indices []int, resul
 			if o, ok := outcomeOf(r, retry && prev.Filtered); ok {
 				s.Limiter.Observe(host, o)
 			}
-			if retry && !r.Checked {
+			if retry && !r.Checked && !IsUnreachable(r.Err) {
+				return
+			}
+			// Firewalls rate-limit their ICMP answers, so silence after one is
+			// no news, while one after silence is an answer.
+			if retry && r.Filtered && IsUnreachable(prev.Err) {
 				return
 			}
 			r.Attempts = prev.Attempts

@@ -116,10 +116,15 @@ func TestKEVOffline(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.Offline = true
+	fetched := *now
 	*now = now.Add(30 * 24 * time.Hour)
 	kev, stale, err := c.KEV(context.Background())
 	if err != nil || !stale || len(kev) != 2 || hits.Load() != 1 {
 		t.Fatalf("offline should serve the stale cache: len=%d stale=%v err=%v hits=%d", len(kev), stale, err, hits.Load())
+	}
+	f := core.NewFinding("CVE-2024-6387", core.SeverityHigh)
+	if res := Enrich(context.Background(), c, core.Findings{f}); !f.KEV || !res.KEVFetchedAt.Equal(fetched) {
+		t.Errorf("the age of a stale catalog must be reported: fetched at %v, want %v", res.KEVFetchedAt, fetched)
 	}
 }
 

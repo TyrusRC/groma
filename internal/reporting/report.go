@@ -15,7 +15,9 @@ import (
 )
 
 const (
-	reportVersion = "1.0.0"
+	// reportVersion is the JSON report format's version (docs/report-schema.md):
+	// the minor number grows when fields are added.
+	reportVersion = "1.1.0"
 	toolName      = "groma"
 )
 
@@ -44,6 +46,25 @@ type Report struct {
 	// from "the baseline was never checked". False in reports from older
 	// groma versions or scans run with --intel=false.
 	KEVChecked bool `json:"kev_checked,omitempty"`
+	// KEVFetchedAt is when the KEV catalog used was downloaded. Offline, a
+	// cached one of any age is used, so check this before trusting an absent
+	// kev flag. Nil when no catalog was needed or available.
+	KEVFetchedAt *time.Time `json:"kev_fetched_at,omitempty"`
+
+	// Incomplete is true when any part of the scan did not finish, for any
+	// reason: absence of a finding then proves nothing for the hosts marked
+	// incomplete. Always present, so a consumer can tell false from unknown.
+	Incomplete bool `json:"incomplete"`
+
+	// Hosts is every target host after expansion and exclusion, with what
+	// the port sweep found. Empty in reports rebuilt from the history.
+	Hosts []HostResult `json:"hosts,omitempty"`
+
+	// Excluded is the --exclude list the scan ran with.
+	Excluded []string `json:"excluded,omitempty"`
+
+	// CheckSet identifies the checks the scan matched against.
+	CheckSet *CheckSetInfo `json:"check_set,omitempty"`
 
 	// CoverageGaps lists every check or probe that could not complete (a
 	// known-open port that stopped answering, a credential check whose
@@ -52,14 +73,56 @@ type Report struct {
 	// Omitted when empty, so complete reports are unchanged.
 	CoverageGaps []CoverageGap `json:"coverage_gaps,omitempty"`
 
-	// ToolVersion is the groma build version, recorded in the CycloneDX
-	// SBOM. Not serialized: the JSON report schema is unchanged.
-	ToolVersion string `json:"-"`
+	// ToolVersion is the groma build version.
+	ToolVersion string `json:"tool_version,omitempty"`
 
 	// Color enables ANSI color in WriteText. The caller sets it only when
 	// the destination is an interactive terminal (never a file or a pipe),
 	// so colour codes never leak into redirected output. Not serialized.
 	Color bool `json:"-"`
+}
+
+// CheckSetInfo identifies a loaded check set.
+type CheckSetInfo struct {
+	// Version is the installed check bundle's version, or the groma version
+	// when only the checks built into it were loaded.
+	Version string `json:"version"`
+	SHA256  string `json:"sha256"`
+	Checks  int    `json:"checks"`
+}
+
+// Host states.
+const (
+	HostUp         = "up"          // answered at least one probe
+	HostNoResponse = "no-response" // scanned, but nothing answered
+	HostNotScanned = "not-scanned" // name not resolved, or skipped by --ping
+)
+
+// HostResult is one target host's scan status.
+type HostResult struct {
+	Host       string `json:"host"`
+	Address    string `json:"address,omitempty"` // the address scanned
+	State      string `json:"state"`
+	Incomplete bool   `json:"incomplete"`
+	// Ports counts the TCP ports swept, by result.
+	Ports PortCounts `json:"tcp_ports"`
+	OS    *HostOS    `json:"os,omitempty"`
+}
+
+// PortCounts tallies a host's swept TCP ports.
+type PortCounts struct {
+	Open     int `json:"open"`
+	Closed   int `json:"closed"`   // refused
+	Filtered int `json:"filtered"` // no answer
+	Rejected int `json:"rejected"` // a firewall answered with an ICMP unreachable
+	// Unchecked ports have no result: not reached, or a local or path error.
+	Unchecked int `json:"unchecked"`
+}
+
+// HostOS is the best-effort OS guess of the os-detected finding.
+type HostOS struct {
+	Name       string `json:"name"`
+	Confidence int    `json:"confidence"` // 0-100
 }
 
 // CoverageGap is one check or probe that could not complete.
@@ -69,8 +132,9 @@ type CoverageGap struct {
 	Protocol string `json:"protocol,omitempty"`
 	Service  string `json:"service,omitempty"`
 	// Module names the check: default-credentials, service-probe,
-	// tls-inspection, ssh-inspection, smb-negotiate,
-	// snmp-device-identification or host-reachability.
+	// tls-inspection, ssh-inspection, smb-negotiate, port-sweep,
+	// probe-budget, host-discovery, host-reachability, interrupted,
+	// snmp-device-identification, ssh-audit, winrm-audit or compliance.
 	Module string `json:"module"`
 	Reason string `json:"reason"`
 	// Attempts is how many connection attempts were made, when known.
@@ -101,6 +165,9 @@ func (g CoverageGap) String() string {
 // NewReport builds a Report from a scan's findings in remediation order:
 // known-exploited (KEV) first, then worst severity, then highest EPSS.
 func NewReport(targets []string, findings core.Findings, duration time.Duration) *Report {
+	if findings == nil {
+		findings = core.Findings{} // "findings": [], never null
+	}
 	findings.SortByPriority()
 	return &Report{
 		Version:     reportVersion,

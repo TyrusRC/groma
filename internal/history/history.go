@@ -209,6 +209,7 @@ func (e *Entry) Report() *reporting.Report {
 	r := reporting.NewReport(e.Targets, fs, time.Duration(e.DurationMS)*time.Millisecond)
 	r.GeneratedAt = e.Timestamp
 	r.KEVChecked = e.KEVChecked
+	r.Incomplete = e.Incomplete
 	return r
 }
 

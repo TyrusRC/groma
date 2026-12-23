@@ -170,42 +170,10 @@ func expandCIDR(spec string, add func(string) error) error {
 }
 
 func expandRange(spec string, add func(string) error) error {
-	loStr, hiStr, _ := strings.Cut(spec, "-")
-	loStr, hiStr = strings.TrimSpace(loStr), strings.TrimSpace(hiStr)
-
-	lo, err := netip.ParseAddr(loStr)
+	lo, hi, err := parseRange(spec)
 	if err != nil {
-		return fmt.Errorf("invalid range start %q: %w", loStr, err)
+		return err
 	}
-
-	// A bare number after the hyphen ("10.0.0.1-50") is a last-octet
-	// shorthand: reuse the start address's high bytes and swap the final
-	// octet. Only meaningful for IPv4.
-	var hi netip.Addr
-	if n, numErr := strconv.Atoi(hiStr); numErr == nil {
-		if !lo.Is4() {
-			return fmt.Errorf("last-octet range %q requires an IPv4 start address", spec)
-		}
-		if n < 0 || n > 255 {
-			return fmt.Errorf("invalid last-octet range %q: %d is out of 0-255", spec, n)
-		}
-		b := lo.As4()
-		b[3] = byte(n)
-		hi = netip.AddrFrom4(b)
-	} else {
-		hi, err = netip.ParseAddr(hiStr)
-		if err != nil {
-			return fmt.Errorf("invalid range end %q: %w", hiStr, err)
-		}
-	}
-
-	if lo.BitLen() != hi.BitLen() {
-		return fmt.Errorf("range %q mixes IPv4 and IPv6 addresses", spec)
-	}
-	if lo.Compare(hi) > 0 {
-		return fmt.Errorf("range %q is descending: start must be <= end", spec)
-	}
-
 	for addr := lo; addr.Compare(hi) <= 0; addr = addr.Next() {
 		if err := add(addr.String()); err != nil {
 			return err
@@ -215,4 +183,46 @@ func expandRange(spec string, add func(string) error) error {
 		}
 	}
 	return nil
+}
+
+// parseRange parses "A-B" (see Expand) into its first and last address.
+func parseRange(spec string) (lo, hi netip.Addr, err error) {
+	fail := func(format string, a ...any) (netip.Addr, netip.Addr, error) {
+		return netip.Addr{}, netip.Addr{}, fmt.Errorf(format, a...)
+	}
+	loStr, hiStr, _ := strings.Cut(spec, "-")
+	loStr, hiStr = strings.TrimSpace(loStr), strings.TrimSpace(hiStr)
+
+	lo, err = netip.ParseAddr(loStr)
+	if err != nil {
+		return fail("invalid range start %q: %w", loStr, err)
+	}
+
+	// A bare number after the hyphen ("10.0.0.1-50") is a last-octet
+	// shorthand: reuse the start address's high bytes and swap the final
+	// octet. Only meaningful for IPv4.
+	if n, numErr := strconv.Atoi(hiStr); numErr == nil {
+		if !lo.Is4() {
+			return fail("last-octet range %q requires an IPv4 start address", spec)
+		}
+		if n < 0 || n > 255 {
+			return fail("invalid last-octet range %q: %d is out of 0-255", spec, n)
+		}
+		b := lo.As4()
+		b[3] = byte(n)
+		hi = netip.AddrFrom4(b)
+	} else {
+		hi, err = netip.ParseAddr(hiStr)
+		if err != nil {
+			return fail("invalid range end %q: %w", hiStr, err)
+		}
+	}
+
+	if lo.BitLen() != hi.BitLen() {
+		return fail("range %q mixes IPv4 and IPv6 addresses", spec)
+	}
+	if lo.Compare(hi) > 0 {
+		return fail("range %q is descending: start must be <= end", spec)
+	}
+	return lo, hi, nil
 }

@@ -37,6 +37,9 @@ type hostRecord struct {
 	// host still contributes to a CycloneDX SBOM. Absent in older
 	// checkpoints and for hosts that were not audited.
 	Inventory []checks.Observation `json:"inventory,omitempty"`
+	// Address and OS are the report's host details (format v5).
+	Address string             `json:"address,omitempty"`
+	OS      *discovery.OSGuess `json:"os,omitempty"`
 }
 
 // Content hashes of the loaded check set and compliance policy, set by
@@ -80,7 +83,7 @@ func hashBytes(data []byte) string {
 // and the operator's SNMP communities only as a salted hash: a different
 // rule set or community list identifies services differently.
 func scanSignature() string {
-	return fmt.Sprintf("v4|ports=%s|fast=%t|type=%s|udp=%t|creds=%t|tls=%t|sshalgos=%t"+
+	return fmt.Sprintf("v5|ports=%s|fast=%t|type=%s|udp=%t|creds=%t|tls=%t|sshalgos=%t"+
 		"|checks=%s|checkset=%s|compliance=%s|policy=%s"+
 		"|sshaudit=%t|sshport=%d|sshkh=%s|sshinsecure=%t"+
 		"|winrm=%t|winrmhttp=%t|winrminsecure=%t|winrmport=%d|credscope=%s|appprobe=%t"+
@@ -331,7 +334,7 @@ func readCheckpoint(path, sig string) (map[string]*hostRecord, int, error) {
 // losing a checkpoint costs only a re-scan of that host.
 func (cp *checkpoint) add(host string, findings core.Findings, hd *hostDiscovery) {
 	counts := hd.counts
-	rec := hostRecord{Signature: cp.sig, Host: host, Findings: findings, Observations: hd.observations, PortResults: openPortsOnly(hd.portResults), PortCounts: &counts, Inventory: hd.inventory}
+	rec := hostRecord{Signature: cp.sig, Host: host, Findings: findings, Observations: hd.observations, PortResults: openPortsOnly(hd.portResults), PortCounts: &counts, Inventory: hd.inventory, Address: hd.address, OS: hd.osGuess}
 	line, err := json.Marshal(rec)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "groma: --resume: cannot record %s: %v\n", host, err)
