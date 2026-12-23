@@ -293,6 +293,9 @@ func scanTargets(ctx context.Context, hosts []string, checkList []*checks.Check)
 	for i, host := range hosts {
 		hd := discovered[host]
 		if hd == nil {
+			gap := reporting.CoverageGap{Host: host, Module: sweepGapModule, Reason: "host was not scanned (its name did not resolve, or discovery could not start)"}
+			scanCoverageGaps = append(scanCoverageGaps, gap)
+			perHost[i] = coverageGapFindings([]reporting.CoverageGap{gap})
 			continue
 		}
 		if rec, ok := resumed[host]; ok {
@@ -736,27 +739,26 @@ func hasOpenPort(hd *hostDiscovery, port int) bool {
 const sweepGapModule = "port-sweep"
 
 // reportSweepReliability logs what the sweep's re-probes found (-v) and
-// records a coverage gap when ports stayed silent on a host that otherwise
-// answers: those may be open services whose every probe was dropped, so the
-// report cannot vouch for them. A host that drops most probes by policy is
-// not a gap (its silent ports are filtered, as nmap reports them).
+// records a coverage gap when it left ports the report cannot call closed:
+// never probed, or silent and possibly open behind a path that dropped every
+// probe. The one exception is a host shown to drop probes by steady policy
+// (see discovery.SweepSummary.SteadyFilter): its silent ports are filtered, as
+// nmap reports them.
 func reportSweepReliability(host string, results []discovery.PortResult, cov *hostCoverage) {
 	s := discovery.SummarizeSweep(results)
 	if verbose && s.Recovered > 0 {
 		fmt.Fprintf(os.Stderr, "groma: %s: sweep: re-probe found %d additional port(s) (%s)\n", host, s.Recovered, joinPorts(s.RecoveredPorts, s.Recovered))
 	}
 	if s.NotReprobed > 0 && sweepFoundOpen(results) {
-		// Not a gap (a host that drops by default would always be
-		// incomplete), but worth saying: a port whose only SYN was lost and
-		// that the time budget left unchecked is invisible to this scan.
+		// Also part of the gap below; the note adds what to do about it.
 		fmt.Fprintf(os.Stderr, "groma: %s: note: %d port(s) timed out and %d of them were never re-probed (time budget); an open port among them can be missed. Raise --timeout or re-run\n", host, s.TimedOut, s.NotReprobed)
 	}
-	if s.Undetermined == 0 {
+	if len(results) > 0 && s.Undetermined == 0 && s.Unchecked == 0 {
 		return
 	}
-	if s.DropsByDefault() {
+	if s.SteadyFilter() {
 		if verbose {
-			fmt.Fprintf(os.Stderr, "groma: %s: sweep: %d of %d port(s) filtered (the host drops most probes; reported as filtered, not as a coverage gap)\n", host, s.Undetermined, s.Checked)
+			fmt.Fprintf(os.Stderr, "groma: %s: sweep: %d of %d port(s) filtered (the host drops most probes and its answering ports kept answering; reported as filtered, not as a coverage gap)\n", host, s.Undetermined, s.Checked)
 		}
 		return
 	}
@@ -765,10 +767,29 @@ func reportSweepReliability(host string, results []discovery.PortResult, cov *ho
 
 // sweepGapReason renders a sweep's undetermined ports for its coverage gap.
 func sweepGapReason(s discovery.SweepSummary) string {
+	if s.Undetermined == 0 {
+		if s.Unchecked == 0 {
+			return "the port sweep could not run; no port was probed"
+		}
+		return fmt.Sprintf("%d port(s) could not be probed (status unknown)", s.Unchecked)
+	}
 	reason := fmt.Sprintf("%d port(s) timed out and %d were re-probed; %d still undetermined (%s)",
 		s.TimedOut, s.Reprobed, s.Undetermined, joinPorts(s.UndeterminedPorts, s.Undetermined))
 	if s.NotReprobed > 0 {
 		reason += fmt.Sprintf("; %d probed only once (time budget)", s.NotReprobed)
+	}
+	if s.Unchecked > 0 {
+		reason += fmt.Sprintf("; %d could not be probed", s.Unchecked)
+	}
+	if s.DropsByDefault() {
+		switch {
+		case s.Relapsed > 0:
+			reason += fmt.Sprintf("; %d port(s) known to answer stopped answering (rate limit or block suspected)", s.Relapsed)
+		case s.LateAnswers > 0:
+			reason += fmt.Sprintf("; %d port(s) answered only when re-probed (probes are being dropped)", s.LateAnswers)
+		case s.Rechecked == 0:
+			reason += "; no answering port confirmed that this is steady filtering"
+		}
 	}
 	return reason
 }

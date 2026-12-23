@@ -431,20 +431,23 @@ func (s *Scanner) confirmOpen(ctx context.Context, host string, results []PortRe
 			defer wg.Done()
 			defer func() { <-sem }()
 			var r PortResult
+			relapsed := false
 			for attempt := 0; attempt <= s.Retries; attempt++ {
 				r = s.scanOnce(ctx, host, results[i].Port, s.DialTimeout)
 				if r.Open {
 					break
 				}
+				relapsed = true
 			}
 			if r.Open {
 				r.Stack = results[i].Stack // the confirming connect cannot see the SYN+ACK
 				r.Attempts, r.Recovered = results[i].Attempts, results[i].Recovered
+				r.Rechecked, r.Relapsed = true, relapsed
 				results[i] = r
 				return
 			}
 			if ctx.Err() == nil {
-				results[i] = PortResult{Port: results[i].Port, Checked: true, Filtered: true, Attempts: results[i].Attempts}
+				results[i] = PortResult{Port: results[i].Port, Checked: true, Filtered: true, Attempts: results[i].Attempts, Relapsed: true}
 			}
 		}(i)
 	}

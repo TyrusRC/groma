@@ -52,6 +52,11 @@ type PortResult struct {
 	// Recovered is set when a re-probe found the port open after an earlier
 	// probe timed out: the first pass alone would have missed it.
 	Recovered bool `json:"-"`
+	// Rechecked is set when a port that had answered was dialed again during
+	// or after the re-probes and answered again; Relapsed when it did not.
+	// They tell steady filtering from throttling (see SweepSummary.SteadyFilter).
+	Rechecked bool `json:"-"`
+	Relapsed  bool `json:"-"`
 	// Stack is the SYN+ACK's IP/TCP features, for OS fingerprinting. Only
 	// the raw-socket SYN scanner sees the SYN+ACK; nil from a connect scan.
 	Stack *TCPStack `json:"-"`
@@ -159,6 +164,10 @@ const (
 	// sweep's concurrency, so a target that dropped SYNs under the burst
 	// sees a gentler second look.
 	reprobeConcurrencyDivisor = 4
+	// answerWatchInterval and maxWatchedPorts pace the re-dials of ports
+	// known to answer while a mostly silent host is re-probed.
+	answerWatchInterval = 5 * time.Second
+	maxWatchedPorts     = 4
 )
 
 // DialTimeoutForRTT derives the sweep's connect timeout from a measured RTT:
@@ -246,7 +255,8 @@ const retryReserveFraction = 4 // reserve 1/4
 // leaves part of the budget for post-scan work. A retry that does not get to
 // run keeps its pass-1 outcome (filtered); it never turns a result into
 // "unknown". Attempts and Recovered record what the re-probes did (see
-// SummarizeSweep).
+// SummarizeSweep). On a host that stays silent on most ports, ports known to
+// answer are re-dialed alongside the re-probes (see watchAnswering).
 //
 // A non-nil error means ctx ended before pass 1 dialed every port, or a
 // dial failed for a reason that says nothing about the port (DNS failure,
@@ -305,7 +315,12 @@ func (s *Scanner) Scan(ctx context.Context, host string, ports []int) ([]PortRes
 		if len(pending) > bulkReprobeThreshold {
 			reprobeConc, reprobeTimeout = s.sweepConcurrency(sem), s.DialTimeout
 		}
+		stopWatch := func() {}
+		if SummarizeSweep(results).DropsByDefault() {
+			stopWatch = s.watchAnswering(retryCtx, host, order, results, sem, reprobeTimeout)
+		}
 		s.runPass(retryCtx, host, pending, results, sem, make(chan struct{}, reprobeConc), reprobeTimeout, true)
+		stopWatch()
 	}
 
 	unchecked := 0
@@ -327,6 +342,65 @@ func (s *Scanner) Scan(ctx context.Context, host string, ports []int) ([]PortRes
 			unchecked, len(results))
 	}
 	return results, nil
+}
+
+// watchAnswering re-dials ports that already answered (open ones, or refused
+// ones when none is open) while a re-probe pass runs: at its start, every
+// answerWatchInterval, and once more when the returned stop is called. Silence
+// from a port known to answer means the path is dropping this source's
+// probes, so the pass's other timeouts prove nothing. stop records the outcome
+// in results (Rechecked, Relapsed) and must be called after the pass; the
+// watched ports answered, so the pass itself never re-dials them.
+func (s *Scanner) watchAnswering(ctx context.Context, host string, order []int, results []PortResult, gate chan struct{}, timeout time.Duration) (stop func()) {
+	var watched, refused []int
+	for _, i := range order {
+		switch r := results[i]; {
+		case r.Open && len(watched) < maxWatchedPorts:
+			watched = append(watched, i)
+		case r.Checked && !r.Open && !r.Filtered && len(refused) < maxWatchedPorts:
+			refused = append(refused, i)
+		}
+	}
+	if len(watched) == 0 {
+		watched = refused
+	}
+	if len(watched) == 0 {
+		return func() {}
+	}
+	next := 0
+	redial := func() {
+		known := &results[watched[next%len(watched)]]
+		next++
+		again := []PortResult{{Port: known.Port}}
+		s.runPass(ctx, host, []int{0}, again, gate, nil, timeout, true)
+		switch r := again[0]; {
+		case !r.Checked: // the budget ended or a local error: says nothing
+		case r.Filtered || (known.Open && !r.Open):
+			known.Relapsed = true
+		default:
+			known.Rechecked = true
+		}
+	}
+	passDone, finished := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(finished)
+		tick := time.NewTicker(answerWatchInterval)
+		defer tick.Stop()
+		redial()
+		for {
+			select {
+			case <-tick.C:
+				redial()
+			case <-passDone:
+				redial()
+				return
+			}
+		}
+	}()
+	return func() {
+		close(passDone)
+		<-finished
+	}
 }
 
 func (s *Scanner) reprobeCap() int {

@@ -78,10 +78,53 @@ func TestSweepWithoutUndeterminedPortsOrOnADroppingHostIsNoGap(t *testing.T) {
 	for i := range dropping {
 		dropping[i] = discovery.PortResult{Port: i + 1, Checked: true, Filtered: true, Attempts: 2}
 	}
-	dropping[442] = discovery.PortResult{Port: 443, Open: true, Checked: true, Attempts: 1}
+	dropping[442] = discovery.PortResult{Port: 443, Open: true, Checked: true, Attempts: 1, Rechecked: true}
 	reportSweepReliability("firewalled", dropping, &cov)
 	if gaps := cov.list(); len(gaps) != 0 {
 		t.Errorf("no gap expected: %+v", gaps)
+	}
+}
+
+// TestMostlySilentHostWithoutSteadyEvidenceIsACoverageGap: a mostly silent
+// host is only "filtered" when nothing suggests its probes were throttled.
+func TestMostlySilentHostWithoutSteadyEvidenceIsACoverageGap(t *testing.T) {
+	cases := []struct {
+		name   string
+		change func(rs []discovery.PortResult)
+		want   string
+	}{
+		{"open port stopped answering", func(rs []discovery.PortResult) { rs[21].Relapsed = true }, "1 port(s) known to answer stopped answering"},
+		{"never re-probed", func(rs []discovery.PortResult) { rs[442].Attempts = 1 }, "1 probed only once (time budget)"},
+		{"never probed", func(rs []discovery.PortResult) { rs[900] = discovery.PortResult{Port: 901} }, "1 could not be probed"},
+		{"answered only on a re-probe", func(rs []discovery.PortResult) {
+			rs[79] = discovery.PortResult{Port: 80, Open: true, Checked: true, Recovered: true, Attempts: 2}
+		}, "1 port(s) answered only when re-probed"},
+		{"nothing answered", func(rs []discovery.PortResult) { rs[21] = rs[0]; rs[21].Port = 22 }, "no answering port confirmed"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			rs := make([]discovery.PortResult, 1000)
+			for i := range rs {
+				rs[i] = discovery.PortResult{Port: i + 1, Checked: true, Filtered: true, Attempts: 2}
+			}
+			rs[21] = discovery.PortResult{Port: 22, Open: true, Checked: true, Attempts: 1, Rechecked: true}
+			c.change(rs)
+			var cov hostCoverage
+			captureStderr(t, func() { reportSweepReliability("h", rs, &cov) })
+			if gaps := cov.list(); len(gaps) != 1 || gaps[0].Host != "h" || !strings.Contains(gaps[0].Reason, c.want) {
+				t.Errorf("gaps = %+v, want one containing %q", gaps, c.want)
+			}
+		})
+	}
+}
+
+func TestSweepThatProbedNothingIsACoverageGap(t *testing.T) {
+	for name, rs := range map[string][]discovery.PortResult{"no results": nil, "unchecked": {{Port: 80}, {Port: 443}}} {
+		var cov hostCoverage
+		reportSweepReliability("h", rs, &cov)
+		if gaps := cov.list(); len(gaps) != 1 {
+			t.Errorf("%s: gaps = %+v", name, gaps)
+		}
 	}
 }
 

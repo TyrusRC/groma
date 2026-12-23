@@ -122,9 +122,13 @@ behind every choice. The rules:
   timeout, a quarter of the concurrency); beyond that, as on a host that drops
   most probes, it reuses the sweep's own timeout and concurrency. `-v` reports
   ports a re-probe found. If the time budget ends first, groma prints a
-  `note:` and the unprobed ports are a `port-sweep` coverage gap on a host
-  that refuses most ports; on a host that drops most probes by policy they are
-  simply filtered. A target that drops packets at random can still hide a
+  `note:`. Ports still silent, or never probed, are a `port-sweep` coverage
+  gap. The exception is a host that drops most probes as steady policy: its
+  silent ports are simply filtered. That needs evidence: every silent port was
+  probed at least twice, no port answered only on a re-probe, and ports known
+  to answer were re-dialed and kept answering. A
+  throttled host, or one that never answered at all, is a gap. A target that
+  drops packets at random, or only on some ports, can still hide a
   port: 100% cannot be promised on a lossy path.
 - **Coverage gaps.** Any check that could not complete (a credential check
   whose connection failed, a port no service probe could reach, a TLS/SSH/SMB
