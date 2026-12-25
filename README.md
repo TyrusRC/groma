@@ -333,15 +333,23 @@ format is described in [docs/inventory-format.md](docs/inventory-format.md).
   password, ssh-agent or environment variable is used.
 - `--known-hosts` must pin each host's own key. An unknown, changed or revoked
   key is refused before authentication, and no switch turns that off. Host CAs
-  (`@cert-authority`) are not supported.
+  (`@cert-authority`) are not supported. A file with any line that cannot be
+  parsed is rejected.
+- Pin each host in `known_hosts` by IP address, as listed in the hosts file, not
+  by name. An entry without a port means port 22.
 - Hosts are visited one at a time, with one login attempt each. After 3 hosts in
   a row refuse the key, the rest are skipped.
 - The script gets 60 seconds and 8 MiB of output. Anything cut off, failed or
   malformed is reported as `incomplete`, never as a clean host.
 - The exit code is 0 when the report was written, even if hosts failed: read
-  each host's `status`. A new output file is created with mode 0600.
+  each host's `status`. The output file is set to mode 0600, also when it
+  already exists.
+- One report holds at most 1,000,000 packages. A host that would pass that is
+  `incomplete` and its packages are dropped.
 
-The account needs no root and no sudo. To let the key do nothing else, install
+The account needs no root and no sudo. The script runs under the account's login
+shell, so that shell must be a POSIX shell (not csh or fish) unless the script
+is the key's forced command. To let the key do nothing else, install
 the script ([inventory/groma-inventory.sh](inventory/groma-inventory.sh), or
 `groma inventory --print-script`) on the host, root-owned and mode 0755, and
 force it in `authorized_keys`:

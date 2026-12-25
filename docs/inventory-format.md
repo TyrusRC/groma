@@ -36,7 +36,7 @@ package list arrived.
 | `unreachable` | No connection, or the SSH handshake failed before the host key was checked |
 | `host_key_mismatch` | The key is unknown, changed or revoked, or no usable key is pinned. No authentication was attempted |
 | `auth_failed` | The host key was right but the login did not succeed (a connection lost during login included) |
-| `incomplete` | Logged in, but the inventory is cut off, timed out, too large or malformed; or the run was interrupted on this host |
+| `incomplete` | Logged in, but the inventory is cut off, timed out, too large or malformed; the report's package limit was reached; or the run was interrupted on this host |
 | `skipped` | Never contacted: three hosts in a row had refused the key, or the run was interrupted |
 
 ## `inventory`
@@ -52,7 +52,7 @@ package list arrived.
 | `reboot_packages` | array | Packages that asked for the restart; optional, at most 200 |
 | `sections` | array | `name`, `status` (`ok`, `failed`, `truncated`, `malformed`, `missing`) and an optional `detail` for each part of the script output |
 | `package_manager` | string | `dpkg`, `rpm` or `apk`; decides how versions are ordered |
-| `packages` | array | A list, not a map: a name repeats for several versions or architectures. At most 20,000 |
+| `packages` | array | A list, not a map: a name repeats for several versions or architectures. At most 20,000 per host and 1,000,000 per report |
 
 ## `packages[]`
 

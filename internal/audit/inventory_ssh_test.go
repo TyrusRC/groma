@@ -251,6 +251,36 @@ func TestCollectRefusesHostKeyBeforeAuthentication(t *testing.T) {
 	}
 }
 
+func TestLoadKnownHostsRejectsUnparsableLines(t *testing.T) {
+	good := knownhosts.Line([]string{"192.0.2.1"}, testSigner(t).PublicKey())
+	fields := strings.Fields(good)
+	path := filepath.Join(t.TempDir(), "known_hosts")
+	load := func(line string) error {
+		if err := os.WriteFile(path, []byte("# pins\n\n"+good+"\n"+line+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := LoadKnownHosts(path)
+		return err
+	}
+	for name, line := range map[string]string{
+		"truncated revoked key": "@revoked * " + fields[1] + " " + fields[2][:20],
+		"revoked without a key": "@revoked * " + fields[1],
+		"mistyped marker":       "@revoke * " + fields[1] + " " + fields[2],
+		"two markers":           "@revoked @cert-authority " + good,
+		"one word":              "garbage",
+		"wrong key type":        "192.0.2.2 ssh-rsa " + fields[2],
+	} {
+		if err := load(line); err == nil || !strings.Contains(err.Error(), "line 4") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	for _, line := range []string{"  # comment", "@revoked * " + fields[1] + " " + fields[2] + " old key\r"} {
+		if err := load(line); err != nil {
+			t.Errorf("%q: %v", line, err)
+		}
+	}
+}
+
 func TestCollectPicksThePinnedKeyType(t *testing.T) {
 	ed, ec := testSigner(t), testECDSASigner(t)
 	s := startInventoryServer(t, "127.0.0.1:0", &inventoryServer{serve: sendText(inventoryFixture(t, "alpine319"))}, ed, ec)

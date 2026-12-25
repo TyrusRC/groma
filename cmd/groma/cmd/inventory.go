@@ -26,6 +26,10 @@ var (
 	inventoryPrintScript bool
 
 	inventoryPort = 22 // changed only by tests
+
+	// maxReportPackages bounds the packages held for one report, and so the
+	// memory a run of many hosts can take. Changed only by tests.
+	maxReportPackages = 1_000_000
 )
 
 var inventoryCmd = &cobra.Command{
@@ -38,6 +42,9 @@ running kernel as JSON. It scans no ports and matches no CVEs.
 A host whose key is not in the known_hosts file, or differs from it, is
 refused before authentication. Each host gets one login attempt, and the key
 is not used again after 3 hosts in a row refuse it.
+
+The script runs under the account's login shell: it must be a POSIX shell, or
+the key must have the script as its forced command (see --print-script).
 
 The JSON has a status per host; the exit code is 0 even if some hosts failed.`,
 	Args: cobra.NoArgs,
@@ -98,12 +105,10 @@ func runInventory(cmd *cobra.Command, _ []string) error {
 	}
 	if output != "" {
 		// Before the first login: find out that the file cannot be written,
-		// and make a new one private. replaceFile keeps the mode.
-		f, err := os.OpenFile(output, os.O_WRONLY|os.O_CREATE, 0o600)
-		if err != nil {
+		// and make it private, new or not. replaceFile keeps the mode.
+		if err := preparePrivate(output); err != nil {
 			return fmt.Errorf("creating output file %s: %w", output, err)
 		}
-		f.Close()
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -116,9 +121,10 @@ func runInventory(cmd *cobra.Command, _ []string) error {
 		Generator: "groma " + currentVersion(),
 		StartedAt: time.Now().UTC().Truncate(time.Second),
 	}
-	ok := 0
+	ok, kept := 0, 0
 	collector := audit.InventoryCollector{User: inventoryUser, Key: key, Known: known, Port: inventoryPort}
 	collector.Collect(ctx, hosts, func(h audit.HostInventory) {
+		retainPackages(&h, &kept)
 		report.Hosts = append(report.Hosts, h)
 		if h.Status == audit.HostOK {
 			ok++
@@ -145,4 +151,36 @@ func runInventory(cmd *cobra.Command, _ []string) error {
 		return errors.New("interrupted: the inventory covers only part of the hosts")
 	}
 	return nil
+}
+
+// preparePrivate creates path, or opens the existing file, and sets a regular
+// file to mode 0600. A device or pipe keeps its mode.
+func preparePrivate(path string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return err
+	}
+	return os.Chmod(path, 0o600)
+}
+
+// retainPackages adds h's packages to kept. A list that would pass
+// maxReportPackages is dropped whole and its host marked incomplete.
+func retainPackages(h *audit.HostInventory, kept *int) {
+	if h.Inventory == nil {
+		return
+	}
+	if n := len(h.Inventory.Packages); *kept+n <= maxReportPackages {
+		*kept += n
+		return
+	}
+	reason := fmt.Sprintf("packages dropped: the report is limited to %d in total; run fewer hosts at a time", maxReportPackages)
+	h.Inventory.Packages = []audit.InventoryPackage{}
+	h.Inventory.Complete = false
+	h.Inventory.Problems = append([]string{reason}, h.Inventory.Problems...)
+	h.Status, h.Reason = audit.HostIncomplete, reason
 }

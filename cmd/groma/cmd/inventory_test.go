@@ -16,6 +16,7 @@ import (
 	"github.com/spf13/pflag"
 	"golang.org/x/crypto/ssh"
 
+	"github.com/TyrusRC/groma/internal/audit"
 	"github.com/TyrusRC/groma/inventory"
 )
 
@@ -79,6 +80,50 @@ func TestInventoryWritesReport(t *testing.T) {
 	}
 	if info, err := os.Stat(output); err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0o600) {
 		t.Errorf("a new report must be private: %v, %v", info.Mode(), err)
+	}
+}
+
+func TestInventoryMakesExistingReportPrivate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no mode bits")
+	}
+	inventoryArgs(t)
+	if err := os.WriteFile(output, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(output, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := runInventory(inventoryCmd, nil); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(output); err != nil || info.Mode().Perm() != 0o600 {
+		t.Errorf("mode = %v, %v", info.Mode(), err)
+	}
+}
+
+func TestRetainPackagesCapsTheReport(t *testing.T) {
+	old := maxReportPackages
+	t.Cleanup(func() { maxReportPackages = old })
+	maxReportPackages = 3
+	host := func(n int) audit.HostInventory {
+		return audit.HostInventory{Status: audit.HostOK, Inventory: &audit.Inventory{Complete: true, Packages: make([]audit.InventoryPackage, n)}}
+	}
+	kept := 0
+	for i, tt := range []struct {
+		packages, want int
+		status         string
+	}{{2, 2, audit.HostOK}, {2, 0, audit.HostIncomplete}, {1, 1, audit.HostOK}, {1, 0, audit.HostIncomplete}} {
+		h := host(tt.packages)
+		retainPackages(&h, &kept)
+		if h.Status != tt.status || len(h.Inventory.Packages) != tt.want || h.Inventory.Complete != (tt.status == audit.HostOK) ||
+			(h.Reason == "") != (tt.status == audit.HostOK) {
+			t.Errorf("host %d: %q, %d packages, reason %q", i, h.Status, len(h.Inventory.Packages), h.Reason)
+		}
+	}
+	retainPackages(&audit.HostInventory{}, &kept) // a host without an inventory
+	if kept != 3 {
+		t.Errorf("kept = %d", kept)
 	}
 }
 

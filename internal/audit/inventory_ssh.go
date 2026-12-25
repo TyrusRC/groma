@@ -321,6 +321,15 @@ func LoadKnownHosts(path string) (*KnownHosts, error) {
 	if err != nil {
 		return nil, err
 	}
+	// knownhosts.New silently skips a line it cannot parse, which would
+	// lose a mistyped @revoked. Refuse the whole file instead.
+	n := 0
+	for line := range bytes.Lines(raw) {
+		n++
+		if err := checkKnownHostsLine(line); err != nil {
+			return nil, fmt.Errorf("known_hosts file %s line %d: %w", path, n, err)
+		}
+	}
 	cb, err := knownhosts.New(path)
 	if err != nil {
 		return nil, fmt.Errorf("known_hosts file %s: %w", path, err)
@@ -341,6 +350,25 @@ func LoadKnownHosts(path string) (*KnownHosts, error) {
 		return nil, err
 	}
 	return k, nil
+}
+
+// checkKnownHostsLine accepts a blank line, a comment or a valid entry.
+func checkKnownHostsLine(line []byte) error {
+	line = bytes.TrimSpace(line)
+	if len(line) == 0 || line[0] == '#' {
+		return nil
+	}
+	// ssh.ParseKnownHosts takes any marker, knownhosts only these two.
+	if line[0] == '@' {
+		if m := string(bytes.Fields(line)[0]); m != "@revoked" && m != "@cert-authority" {
+			return errors.New("unknown marker")
+		}
+	}
+	_, hosts, _, _, _, err := ssh.ParseKnownHosts(line)
+	if err != nil || strings.HasPrefix(hosts[0], "@") {
+		return errors.New("not a valid known_hosts entry")
+	}
+	return nil
 }
 
 // pins returns the host keys pinned for addr; none means the host is unknown.

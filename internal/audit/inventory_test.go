@@ -214,3 +214,37 @@ func TestInventoryScriptRunsLocally(t *testing.T) {
 		t.Errorf("a dpkg host must be complete, problems = %q", inv.Problems)
 	}
 }
+
+// The rpm branch of the real script, against an rpm that is a shell function.
+func TestInventoryScriptFailedQuerytags(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("no sh")
+	}
+	script := inventory.Script
+	for old, repl := range map[string]string{
+		"-s /var/lib/dpkg/status":    "-z x",
+		"-e /var/lib/rpm/Packages ]": "-d / ]",
+	} {
+		if strings.Count(script, old) != 1 {
+			t.Fatalf("the script no longer has %q", old)
+		}
+		script = strings.Replace(script, old, repl, 1)
+	}
+	for querytags, want := range map[string]string{
+		"return 1":                       SectionFailed,
+		"echo MODULARITYLABEL; return 1": SectionFailed,
+		"echo NAME":                      SectionOK,
+	} {
+		fake := "rpm() { if [ \"$1\" = --querytags ]; then " + querytags + "; fi; }\n"
+		out, err := exec.Command(sh, "-c", fake+script).Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		inv := parseInventory(string(out))
+		i := slices.IndexFunc(inv.Sections, func(s InventorySection) bool { return s.Name == "rpm-modules" })
+		if i < 0 || inv.Sections[i].Status != want {
+			t.Errorf("querytags %q: sections = %+v", querytags, inv.Sections)
+		}
+	}
+}

@@ -2,7 +2,9 @@
 # groma host inventory. Prints the OS release, running kernel, installed
 # packages and the reboot-required flag. It only reads: it needs no root and
 # no network, takes no input and writes no file. "groma inventory" sends
-# exactly this text over SSH. To limit a key to it, install it root-owned,
+# exactly this text over SSH, where the account's login shell runs it, so
+# that shell must be a POSIX shell (not csh or fish) unless this script is the
+# forced command. To limit a key to it, install it root-owned,
 # mode 0755, as the forced command in the audit account's authorized_keys:
 #
 #   from="<worker ip>",restrict,command="/usr/local/libexec/groma-inventory" ssh-ed25519 AAAA...
@@ -52,11 +54,13 @@ elif [ -e /var/lib/rpm/Packages ] || [ -e /var/lib/rpm/Packages.db ] || [ -e /va
 
   # An rpm too old to know module labels rejects the tag.
   section_begin rpm-modules
-  if rpm --querytags | grep '^MODULARITYLABEL$' >/dev/null; then
-    rpm -qa --qf '%{NAME}\t%{EPOCH}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\t%{MODULARITYLABEL}\n'
-  else
-    echo unsupported
-  fi
+  # If the tags cannot be listed, the section fails: that is not "unsupported".
+  tags=$(rpm --querytags) &&
+    if printf '%s\n' "$tags" | grep '^MODULARITYLABEL$' >/dev/null; then
+      rpm -qa --qf '%{NAME}\t%{EPOCH}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\t%{MODULARITYLABEL}\n'
+    else
+      echo unsupported
+    fi
   section_end rpm-modules $?
 else
   # Only the name, version, architecture and origin lines: the rest of the
