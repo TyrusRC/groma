@@ -10,16 +10,18 @@ Network vulnerability scanner. Discovers open ports, fingerprints services, chec
 - **Accurate, not sprayed** — every open port is confirmed with a real handshake; the connect timeout adapts to the target's measured RTT, so slow hosts aren't missed and fast ones aren't slowed; a full-range sweep dials every port once (common ports first), then re-dials only the timed-out ones within the remaining time budget, so a firewall that drops unused ports neither stalls the scan nor hides open ports behind a lost SYN; duplicates are collapsed. A scan that can't finish in its budget, a hostname that doesn't resolve, or a host that never answers on any port is flagged **incomplete** with a warning rather than reported as a clean host.
 - **Gentle when it needs to be** — adaptive pacing backs off when timeouts or RSTs spike, and `--safe` limits the scan to banner reads, HTTP GETs and TLS handshakes for production systems.
 - **OS detection** — best-effort guess from the SYN-ACK TCP/IP stack (TTL, window, option order), banners and Windows/Linux port hints, reported as an informational `os-detected` finding with an honest confidence (TTL alone is low). A load balancer or NAT can make it describe the wrong device. `GROMA_SERVICES_FILE` adds operator-defined banner rules (validated; an invalid file stops the scan).
-- **Service fingerprinting** — active NULL → port-guided (Redis, memcached, PostgreSQL, RDP) → HTTP → TLS probing with nmap-style banner matching, including binary MySQL/MariaDB greetings. A TLS mail port (SMTPS/IMAPS/POP3S) is identified by its greeting, not mislabelled `https`; one identified port never stops its neighbours from being probed. Each open port's `service` is recorded on its `open_port` finding; for web ports the evidence also carries the sanitized `Server` header, page `<title>` and redirect host (never a path or query). A web server with no `Server` header is still `http`/`https`; a TLS port that refuses a handshake without SNI, answers cleartext with "speak HTTPS", or speaks only HTTP/2 (ALPN `h2`) is still identified as TLS/https.
-- **Application versions** — on ports identified as HTTP(S), a bounded app probe (at most 4 GETs per port, unauthenticated, same-origin only, 256 KiB per response) reads versions from documented public endpoints so version-range CVE checks can fire: Jenkins (`X-Jenkins`), Elasticsearch (`/`), Kibana (`/api/status`), Grafana (`/api/health`), Gitea, Prometheus, Consul, Vault, etcd, Kubernetes, Docker, SonarQube, Argo CD and Tomcat's default pages. Signatures live in `internal/discovery/data/apps.yaml` and only run when the port, product, headers or root page point at the application.
+- **Service fingerprinting** — active NULL → port-guided (Redis, memcached, PostgreSQL, RDP) → HTTP → TLS probing with nmap-style banner matching, including binary MySQL/MariaDB greetings. SQL Server, LDAP, Cassandra, MQTT, AJP, Java RMI, Kafka and PPTP are asked on their well-known ports only. Admin interfaces that name themselves only in the page title are identified without a version. A TLS mail port (SMTPS/IMAPS/POP3S) is identified by its greeting, not mislabelled `https`; one identified port never stops its neighbours from being probed. Each open port's `service` is recorded on its `open_port` finding; for web ports the evidence also carries the sanitized `Server` header, page `<title>` and redirect host (never a path or query). A web server with no `Server` header is still `http`/`https`; a TLS port that refuses a handshake without SNI, answers cleartext with "speak HTTPS", or speaks only HTTP/2 (ALPN `h2`) is still identified as TLS/https.
+- **Application versions** — on ports identified as HTTP(S), a bounded app probe (at most 4 GETs per port, unauthenticated, same-origin only, 256 KiB per response) reads versions from documented public endpoints so version-range CVE checks can fire: Jenkins (`X-Jenkins`), Elasticsearch (`/`), Kibana (`/api/status`), Grafana (`/api/health`), Gitea, Prometheus, Consul, Vault, etcd, Kubernetes, Docker, SonarQube, Argo CD, Tomcat's default pages, OpenSearch, Solr, Loki, Alertmanager, NATS, Traefik, Jupyter, Neo4j, Couchbase, Flink, Kafka Connect, Portainer, Rancher, Hadoop YARN, Weaviate and Ollama. Signatures live in `internal/discovery/data/apps.yaml` and only run when the port, product, headers or root page point at the application.
 - **Transport security** — TLS ports and services that upgrade in cleartext (SMTP, IMAP, POP3, FTP via STARTTLS / `AUTH TLS`; no credential, sender or recipient is sent; skipped under `--safe`) get certificate, protocol and cipher checks; SSH servers get key-exchange, host-key, cipher and MAC checks; RDP gets a negotiation-only check for whether Network Level Authentication is required (skipped under `--safe`).
 - **SMB** — an unauthenticated SMB2/SMB1 negotiate on 445 reports the dialect, `smb-signing-not-required` and `smb1-enabled`.
 - **UDP** — protocol-specific probes for DNS, NTP, SNMP, TFTP, NetBIOS, IPMI/RMCP, OpenVPN, SSDP, SIP, mDNS and memcached ; a port is reported only on a valid, protocol-correct reply (an echo of the probe is rejected), never a blind UDP sweep.
-- **CVE matching** — built-in YAML checks plus live NVD lookup with CPE matching and on-disk caching. Fewer false positives: a CVE is never emitted without a concrete version, duplicates across sources are collapsed, and version-based matches on distro-packaged hosts are flagged *unproven* (distros backport fixes) — a credentialed audit (`--auth`) confirms against real package versions.
+- **Anonymous access** — asks rpcbind/NFS, DNS, MQTT, NTP, rsync and etcd what they give a client with no credentials; skipped under `--safe` (see [Anonymous-access checks](#anonymous-access-checks)).
+- **CVE matching** — built-in YAML checks plus live NVD lookup with CPE matching and on-disk caching. Fewer false positives: a CVE is never emitted without a concrete version, duplicates across sources are collapsed, and version-based matches on distro-packaged hosts are flagged *unproven* (distros backport fixes). A credentialed audit (`--auth`) reads the exact installed versions, but does not settle those matches either (see [Credentialed audits](#credentialed-audits---auth)).
 - **Default credentials** — wire protocols and common HTTP services, vendor defaults only ([SecLists](https://github.com/danielmiessler/SecLists)). Each check first tries a random credential as a negative control and reports nothing if the service accepts it (catch-all web apps, honeypots, accept-anything servers); HTTP checks do not follow redirects. A service that answers with no credential at all is reported as its own finding (`redis-no-auth`, `mongodb-no-auth`, `memcached-no-auth`, `elasticsearch-no-auth`; critical, CWE-306): for Redis that is an unauthenticated `PING` answered `+PONG` (or `INFO` answered), and the evidence is the `redis_version` line only. Only `PING`, `INFO server` and `AUTH` are ever sent to Redis.
 - **Network devices (SNMP)** — when the default-credential check finds an SNMP community, or you supply communities in `GROMA_SNMP_COMMUNITY` (comma-separated, at most 3; also tried on udp/161 when discovery saw no agent), one read-only SNMPv2c GetRequest (plus one retry) reads `sysDescr`, `sysObjectID`, `sysName` and `sysUpTime` — no SET, no walk. Signatures in `internal/devices/data/signatures.yaml` identify Cisco IOS / IOS XE / NX-OS, Junos, MikroTik, HPE ProCurve, APC, Windows, Linux and ~30 vendors by enterprise OID; the result is an informational `snmp-device-identified` finding (community masked to first character and length), and a version-bearing CPE identity feeds the check engine and NVD. Cisco train-notation versions (`15.2(4)M`) are matched by bundled checks only; NVD is skipped for them.
 - **Credentialed audit** — SSH in and match installed `dpkg`/`rpm` versions through the same CVE engine.
 - **Windows credentialed audit** — WinRM (NTLM; HTTPS by default, or NTLM-sealed HTTP) inventories the OS build and installed products and matches them through the same check engine. It runs on hosts an `--auth` profile with a `winrm` section matches, when the transport's port (5986 or 5985) is open. Verified against fixed-script parsing and an unreachable endpoint; not yet exercised against a live Windows host.
+- **Host inventory** — `groma inventory` logs in to approved Linux hosts with an SSH key and writes their package lists as JSON, for a system that matches vendor advisories (see [Host inventory](#host-inventory-groma-inventory)).
 - **Compliance** — Tenable `.audit` CIS/DISA-STIG policies over SSH.
 - **Triage** — optional, **off by default**: `GROMA_HARUSPEX=1` (or `GROMA_HARUSPEX_URL`, or the hidden `--haruspex`) sends findings to a [Haruspex](https://github.com/TyrusRC/haruspex) decision server for confidence scoring, fail-open. Nothing is sent to it unless you opt in.
 - **Exploit intelligence** — CVE findings are enriched with the [CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) catalog (known exploited in the wild, with CISA's due date) and [FIRST EPSS](https://www.first.org/epss/) (probability of exploitation in the next 30 days). Reports rank KEV first, then severity, then EPSS. Severity is never changed: a KEV finding rated below high gets a remediation note instead. On by default; data is cached for 24h under `~/.cache/groma/intel`, fetched over HTTPS only, and fail-open — an outage prints a warning and never drops a finding or marks the scan incomplete. `--offline` uses only the cache (any age).
@@ -237,8 +239,11 @@ every version with its own method.
 - SNMP community guessing and the other UDP probes (DNS, NTP, SNMP, ...);
 - active YAML `probe:` checks;
 - client-first service probes that send a protocol hello (Redis `INFO`,
-  PostgreSQL SSLRequest, RDP X.224, MongoDB, AMQP, ZooKeeper, memcached);
+  PostgreSQL SSLRequest, RDP X.224, MongoDB, AMQP, ZooKeeper, memcached, SQL
+  Server, LDAP, Cassandra, MQTT, AJP, Java RMI, Kafka, PPTP);
 - the SMB negotiate on 445 and the FTP anonymous-login check;
+- the [anonymous-access checks](#anonymous-access-checks) (rpcbind/NFS, DNS
+  zone transfer and recursion, MQTT, NTP mode 6, rsync, etcd);
 - STARTTLS / `AUTH TLS` upgrades on SMTP, IMAP, POP3 and FTP (they send
   protocol commands), so those certificates are not inspected;
 - the UDP liveness check of staged scans;
@@ -253,13 +258,39 @@ performs (algorithm inspection, no login), SNMP communities you supply in
 (they are authorised reads). The scan prints one line listing what it
 skipped, and `--safe` is part of the resume signature.
 
+### Anonymous-access checks
+
+Without `--safe`, groma asks these services what they give a client with no
+credentials. Nothing is written, subscribed, transferred or guessed. A
+refusal is a clean result; silence, a temporary refusal (SERVFAIL, "server
+unavailable", a connection limit) or a reply that does not parse is a
+coverage gap.
+
+| Service | Request | Finding |
+|---|---|---|
+| rpcbind (111/tcp) | portmapper `DUMP`, then `EXPORT` on the mount daemon's TCP port | registrations, export list, exports open to any client |
+| DNS | a recursive query for `example.com` (the server may forward it); `AXFR` of zones derived from the target's name and its own PTR record, plus `GROMA_DNS_ZONES` (comma-separated); only the first transfer message is read | open recursion, zone transfer |
+| MQTT (1883, 8883) | `CONNECT` without credentials, then `DISCONNECT` | anonymous clients accepted |
+| NTP (123/udp) | mode 6 `readvar` of association 0 | control queries answered; the ntpd version feeds CVE matching |
+| rsync (873) | module list, then each of the first 10 modules by name, disconnecting at the server's verdict | listed modules, modules with no password |
+| etcd (2379) | a count-only range over the v3 gateway (returns no key or value) | reads without authentication |
+
+A zone transfer is only tried for a zone name groma can derive or was given,
+so a clean result does not cover other zones. rsync and MQTT servers log
+these connections.
+
+These checks and the newer service probes are tested against loopback test
+servers only; they have not been tried against real services.
+
 ### Credentialed audits (`--auth`)
 
 A credentialed audit logs in and matches the real installed package
 versions (SSH: `dpkg`/`rpm`/`apk`/`pacman`; WinRM: the Windows uninstall
-registry) through the same check engine, which confirms or clears the
-version-based *unproven* findings. Credentials are bound to hosts by a
-profile file:
+registry) through the same check engine and its built-in checks. It does not
+confirm or clear the version-based *unproven* findings of the network scan:
+the Debian and Ubuntu tracker lookup skips package inventories, so a match on
+a distribution package against an upstream version range stays *unproven*.
+Credentials are bound to hosts by a profile file:
 
 ```yaml
 # groma-auth.yaml  (chmod 600: groma refuses a file group or others can read)
@@ -312,6 +343,51 @@ Without `--auth`, `GROMA_SSH_*` / `GROMA_WINRM_*` credentials in the
 environment are used only when the scan has exactly one target host; for a
 multi-host scan groma ignores them and says so.
 
+### Host inventory (`groma inventory`)
+
+```sh
+groma inventory --hosts-file hosts.txt --key-file audit_key \
+  --known-hosts known_hosts --user limes-audit -o inventory.json
+```
+
+It logs in to each listed Linux host over SSH (port 22), runs one fixed read-only
+script and writes the OS release, running kernel, reboot flag and every
+installed `dpkg`, `rpm` or `apk` package. No port scan, no CVE matching. The
+format is described in [docs/inventory-format.md](docs/inventory-format.md).
+It is tested against a loopback SSH server and recorded script output; it has
+not been tried against real hosts.
+
+- `--hosts-file` holds one exact IP address per line (`#` starts a comment, at
+  most 1024 hosts). Names, ranges and ports are errors.
+- `--key-file` must be mode 0600 or stricter and have no passphrase. No
+  password, ssh-agent or environment variable is used.
+- `--known-hosts` must pin each host's own key. An unknown, changed or revoked
+  key is refused before authentication, and no switch turns that off. Host CAs
+  (`@cert-authority`) are not supported. A file with any line that cannot be
+  parsed is rejected.
+- Pin each host in `known_hosts` by IP address, as listed in the hosts file, not
+  by name. An entry without a port means port 22.
+- Hosts are visited one at a time, with one login attempt each. After 3 hosts in
+  a row refuse the key, the rest are skipped.
+- The script gets 60 seconds and 8 MiB of output. Anything cut off, failed or
+  malformed is reported as `incomplete`, never as a clean host.
+- The exit code is 0 when the report was written, even if hosts failed: read
+  each host's `status`. The output file is set to mode 0600, also when it
+  already exists.
+- One report holds at most 1,000,000 packages. A host that would pass that is
+  `incomplete` and its packages are dropped.
+
+The account needs no root and no sudo. The script runs under the account's login
+shell, so that shell must be a POSIX shell (not csh or fish) unless the script
+is the key's forced command. To let the key do nothing else, install
+the script ([inventory/groma-inventory.sh](inventory/groma-inventory.sh), or
+`groma inventory --print-script`) on the host, root-owned and mode 0755, and
+force it in `authorized_keys`:
+
+```
+from="<worker ip>",restrict,command="/usr/local/libexec/groma-inventory" ssh-ed25519 AAAA...
+```
+
 ### Environment variables
 
 | Variable | Purpose |
@@ -319,6 +395,7 @@ multi-host scan groma ignores them and says so.
 | `GROMA_SSH_USER`, `GROMA_SSH_KEY`, `GROMA_SSH_PASSWORD`, `GROMA_SSH_KEY_PASSPHRASE` | SSH credentials for a single-target scan (or the legacy `--ssh-audit`); an ssh-agent (`SSH_AUTH_SOCK`) is also offered |
 | `GROMA_WINRM_USER`, `GROMA_WINRM_PASSWORD` | WinRM credentials for a single-target scan (or the legacy `--winrm-audit`) |
 | `GROMA_SNMP_COMMUNITY` | up to 3 SNMP communities (comma-separated) for read-only device identification |
+| `GROMA_DNS_ZONES` | zones (comma-separated) to request a transfer of, see [anonymous-access checks](#anonymous-access-checks) |
 | `NVD_API_KEY` | NVD API key for higher rate limits (never a flag) |
 | `GROMA_WEBHOOK_URL`, `GROMA_WEBHOOK_SECRET` | a webhook URL; the HMAC-SHA256 signing secret |
 | `GROMA_NO_HISTORY=1` | do not save scans to the local history |
@@ -578,7 +655,8 @@ guardrail, not a proof — review third-party probe checks before
 installing them.
 
 Bundled probe checks: Docker Engine API without auth (2375), Kubernetes
-kubelet read-only port (10255), Hadoop YARN ResourceManager REST API
+kubelet read-only port (10255), anonymous kubelet API (10250), anonymous
+namespace listing on the Kubernetes API (6443), Hadoop YARN ResourceManager REST API
 (8088), etcd client API over plaintext HTTP (2379), ZooKeeper `srvr`
 (2181) and Apache Solr admin API (8983). Redis, MongoDB, memcached,
 Elasticsearch and Consul unauthenticated access are already covered by the
@@ -696,13 +774,14 @@ cmd/groma/              CLI (Cobra)
 internal/
   core/                 Finding, Severity, Target
   discovery/            TCP-connect scanner, active service prober, banner fingerprinting
+  exposure/             anonymous-access checks (rpcbind/NFS, DNS, MQTT, NTP, rsync, etcd)
   detection/            legacy protocol checks (Telnet, FTP anon)
   checks/               YAML CVE check engine + observation bridges
   creds/                default-credential checkers (wire + HTTP), read-only SNMP system query
   devices/              SNMP device signatures (sysDescr / sysObjectID → vendor, product, version, CPE)
   nvd/                  NVD API client with CPE 2.2→2.3 conversion + caching, client-side CVE classifier
   distro/               Debian and Ubuntu tracker verdicts for banner-identified distro packages
-  audit/                SSH/WinRM credentialed audits
+  audit/                SSH/WinRM credentialed audits, host inventory collector
   authprofile/          --auth credential profile file (scopes, env-var secret references)
   plan/                 the autopilot: scan plan from context
   compliance/           .audit CIS/DISA-STIG parser + evaluator
@@ -711,6 +790,7 @@ internal/
   reporting/            text / JSON / SARIF / CSV / HTML / CycloneDX output, report diff
   sysnet/               ulimit-aware concurrency
 checks/examples/        example CVE YAML checks
+inventory/              the script `groma inventory` runs on hosts
 ```
 
 ## License

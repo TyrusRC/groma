@@ -1,0 +1,33 @@
+
+limes-inventory 1
+== begin os-release
+NAME="Alpine Linux"
+ID=alpine
+VERSION_ID=3.19.1
+PRETTY_NAME="Alpine Linux v3.19"
+
+== end os-release 0
+== begin kernel
+6.6.16-0-lts
+x86_64
+
+== end kernel 0
+== begin apk
+P:musl
+V:1.2.4_git20230717-r4
+A:x86_64
+o:musl
+
+P:libcrypto3
+V:3.1.4-r5
+A:x86_64
+o:openssl
+
+P:libssl3
+V:3.1.4-r5
+A:x86_64
+o:openssl
+
+
+== end apk 0
+== done
