@@ -334,6 +334,8 @@ func TestBundledProbeChecks(t *testing.T) {
 		{"groma-etcd-plaintext-client-api", httpOK(`{"etcdserver":"3.5.9","etcdcluster":"3.5.0"}`), "\x15\x03\x01\x00\x02\x02\x46", "GET /version ", 2379},
 		{"groma-zookeeper-unauth-srvr", "Zookeeper version: 3.8.3-6ad6d364, built on 2023-10-05 10:34 UTC\nLatency min/avg/max: 0/0.0/0\nMode: standalone\nNode count: 5\n", "", "srvr", 2181},
 		{"groma-solr-admin-unauth", httpOK(`{"responseHeader":{"status":0},"lucene":{"solr-spec-version":"9.4.0"}}`), denied, "GET /solr/admin/info/system", 8983},
+		{"groma-kubelet-anonymous-api", httpOK(`{"kind":"PodList","apiVersion":"v1","items":[]}`), denied, "GET /pods ", 10250},
+		{"groma-kubernetes-anonymous-list", httpOK(`{"kind": "NamespaceList","apiVersion":"v1","items":[]}`), "HTTP/1.1 403 Forbidden\r\n\r\n{\"kind\":\"Status\"}", "GET /api/v1/namespaces?limit=1 ", 6443},
 	}
 	if len(byID) != len(cases) {
 		t.Errorf("bundled probe checks: %d loaded, %d covered by this test", len(byID), len(cases))
@@ -347,6 +349,12 @@ func TestBundledProbeChecks(t *testing.T) {
 		if !c.Info.Safe {
 			t.Errorf("%s: must be declared safe", tc.id)
 		}
+		// The fake connection cannot do a handshake: note which checks use
+		// TLS, then exercise request and matchers over it in cleartext.
+		if wantTLS := tc.port == 10250 || tc.port == 6443; c.Probe.TLS != wantTLS {
+			t.Errorf("%s: tls = %v, want %v", tc.id, c.Probe.TLS, wantTLS)
+		}
+		c.Probe.TLS = false
 		for _, variant := range []struct {
 			reply string
 			want  int

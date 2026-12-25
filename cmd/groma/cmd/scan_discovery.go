@@ -1249,3 +1249,8 @@ func parsePortSpec(spec string) ([]int, error) {
 	sort.Ints(ports)
 	return slices.Compact(ports), nil
 }
+
+// openPort is port as a sweep result, for the filters that take results.
+func openPort(port int) []discovery.PortResult {
+	return []discovery.PortResult{{Port: port, Open: true}}
+}

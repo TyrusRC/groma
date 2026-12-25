@@ -52,6 +52,8 @@ func analyzeHost(ctx context.Context, host string, hd *hostDiscovery, checkList 
 		findings = append(findings, checks.RunProbes(scanCtx, host, checks.ProbeTargetsFromPorts(probeable(hd.portResults), serviceByPort), hd.observations, checkList)...)
 	}
 
+	findings = append(findings, checkExposures(scanCtx, host, hd, checkList)...)
+
 	// NVD is deliberately NOT run here — it runs once for the whole scan
 	// in scanTargets so one rate-limit budget covers every host.
 

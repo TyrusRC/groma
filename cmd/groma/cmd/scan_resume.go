@@ -87,12 +87,12 @@ func scanSignature() string {
 		"|checks=%s|checkset=%s|compliance=%s|policy=%s"+
 		"|sshaudit=%t|sshport=%d|sshkh=%s|sshinsecure=%t"+
 		"|winrm=%t|winrmhttp=%t|winrminsecure=%t|winrmport=%d|credscope=%s|appprobe=%t"+
-		"|safe=%t|auth=%s|rules=%s|snmp=%s",
+		"|safe=%t|auth=%s|rules=%s|snmp=%s|zones=%s",
 		scanPorts, scanFast, scanScanType, scanUDP, scanCheckDefaultCreds, scanTLSCheck, scanSSHAlgos,
 		scanChecksDir, scanCheckSetHash, scanCompliancePath, scanPolicyHash,
 		scanSSHAudit, scanSSHPort, scanSSHKnownHosts, scanSSHInsecureHostKey,
 		scanWinRM, scanWinRMHTTP, scanWinRMInsecure, scanWinRMPort, scanCredScope, appProbeEnabled(),
-		scanSafe, activeCreds.fingerprint(), discovery.RuleDataHash(), snmpCommunityHash(os.Getenv(creds.SNMPCommunityEnv)))
+		scanSafe, activeCreds.fingerprint(), discovery.RuleDataHash(), snmpCommunityHash(os.Getenv(creds.SNMPCommunityEnv)), os.Getenv(envDNSZones))
 }
 
 // snmpCommunityHash identifies the operator's SNMP community setting in the

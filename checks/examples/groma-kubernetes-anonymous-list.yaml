@@ -1,0 +1,32 @@
+id: groma-kubernetes-anonymous-list
+info:
+  name: "Kubernetes API lets anonymous clients list namespaces"
+  author: groma
+  severity: critical
+  safe: true
+  description: >
+    The Kubernetes API server lists namespaces for a client with no
+    credentials, so a role is bound to system:anonymous or
+    system:unauthenticated beyond the default discovery endpoints. Detected
+    with a read-only GET /api/v1/namespaces?limit=1.
+  reference:
+    - https://kubernetes.io/docs/reference/access-authn-authz/authentication/#anonymous-requests
+    - https://kubernetes.io/docs/reference/access-authn-authz/rbac/
+  remediation: >
+    Remove the role bindings of system:anonymous and system:unauthenticated,
+    or start the API server with --anonymous-auth=false.
+  classification:
+    cwe-id: CWE-306
+probe:
+  ports: [6443]
+  services: [kubernetes]
+  tls: true
+  timeout: 5s
+  send: "GET /api/v1/namespaces?limit=1 HTTP/1.0\r\nHost: {{Hostname}}\r\nUser-Agent: groma\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+  read_bytes: 8192
+  matchers:
+    - type: status
+      status: [200]
+    - type: regex
+      regex:
+        - '"kind":\s*"NamespaceList"'
