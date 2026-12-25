@@ -14,8 +14,11 @@ import (
 // on any other port it is tried only after the NULL, HTTP and TLS probes
 // all failed to identify a silent port (see probeClientFirstAnyPort).
 type portProbe struct {
-	port    int // well-known port
-	payload []byte
+	port int // well-known port
+	// portOnly keeps the probe off other ports, so that each added protocol
+	// does not add a connection to every unidentified silent port.
+	portOnly bool
+	payload  []byte
 	// identify returns the service for a reply, or nil if the reply is not
 	// from the expected protocol.
 	identify func(reply []byte) *ServiceInfo
@@ -111,6 +114,23 @@ var portProbes = []portProbe{
 		payload:  []byte("srvr"),
 		identify: identifyZooKeeper,
 	},
+	// SQL Server TDS PRELOGIN: sent before any login, answered with the
+	// server version.
+	{port: 1433, portOnly: true, payload: mssqlPrelogin, identify: identifyMSSQL},
+	// LDAP anonymous search of the root DSE (RFC 4512 section 5.1).
+	{port: 389, portOnly: true, payload: ldapRootDSEQuery(), identify: identifyLDAP},
+	// Cassandra native protocol OPTIONS.
+	{port: 9042, portOnly: true, payload: []byte{0x04, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00}, identify: identifyCassandra},
+	// MQTT 3.1.1 CONNECT with a clean session and no credentials.
+	{port: 1883, portOnly: true, payload: MQTTConnectPacket("groma-probe"), identify: identifyMQTT},
+	// AJP13 CPing.
+	{port: 8009, portOnly: true, payload: []byte{0x12, 0x34, 0x00, 0x01, 0x0a}, identify: identifyAJP},
+	// Java RMI (JRMP) stream protocol header.
+	{port: 1099, portOnly: true, payload: []byte("JRMI\x00\x02\x4b"), identify: identifyRMI},
+	// Kafka ApiVersions v0.
+	{port: 9092, portOnly: true, payload: kafkaAPIVersions, identify: identifyKafka},
+	// PPTP Start-Control-Connection-Request (RFC 2637 section 2.1).
+	{port: 1723, portOnly: true, payload: pptpStartRequest(), identify: identifyPPTP},
 }
 
 // redisFork identifies a Redis-compatible server from its INFO reply, or
@@ -160,7 +180,7 @@ func probeByPort(ctx context.Context, addr string, r *PortResult) *ServiceInfo {
 // short connections, each waiting clientFirstAnyPortWait.
 func probeClientFirstAnyPort(ctx context.Context, addr string, r *PortResult) *ServiceInfo {
 	for _, pp := range portProbes {
-		if pp.port == r.Port {
+		if pp.port == r.Port || pp.portOnly {
 			continue
 		}
 		if ctx.Err() != nil {

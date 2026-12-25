@@ -40,12 +40,13 @@ const (
 
 // webTLSPorts are implicit-TLS ports that carry HTTP, where the server never
 // speaks first.
-var webTLSPorts = map[int]bool{443: true, 2376: true, 6443: true, 8443: true, 9443: true}
+var webTLSPorts = map[int]bool{443: true, 2376: true, 6443: true, 8443: true, 9443: true, 10250: true}
 
 // implicitTLSPorts are well-known ports where TLS starts at connect.
 var implicitTLSPorts = map[int]bool{
-	443: true, 465: true, 636: true, 993: true, 995: true,
-	2376: true, 6443: true, 8443: true, 9443: true,
+	443: true, 465: true, 636: true, 990: true, 993: true, 995: true,
+	2376: true, 5671: true, 6443: true, 8443: true, 8883: true, 9443: true,
+	10250: true,
 }
 
 // ProbeResults runs active service probes on already-discovered open ports.
@@ -287,13 +288,14 @@ func probeHTTP(ctx context.Context, addr string, r *PortResult) *ServiceInfo {
 			// a recognised X-Powered-By (PHP/8.1.2, Express) names precisely.
 			si = fingerprintPoweredBy(rep.poweredBy)
 		}
+		si = fingerprintTitle(si, rep.title)
 		if si == nil {
 			// Even without a match, record it.
 			si = &ServiceInfo{Product: rep.server, Service: "http"}
 		}
 	case rep.poweredBy != "":
 		r.Banner = "X-Powered-By: " + rep.poweredBy
-		if si = fingerprintPoweredBy(rep.poweredBy); si == nil {
+		if si = fingerprintTitle(fingerprintPoweredBy(rep.poweredBy), rep.title); si == nil {
 			si = &ServiceInfo{Product: rep.poweredBy, Service: "http"}
 		}
 	case rep.isHTTP:
@@ -303,7 +305,9 @@ func probeHTTP(ctx context.Context, addr string, r *PortResult) *ServiceInfo {
 		if product == "" {
 			product = "http"
 		}
-		si = &ServiceInfo{Product: product, Service: "http"}
+		if si = fingerprintTitle(nil, rep.title); si == nil {
+			si = &ServiceInfo{Product: product, Service: "http"}
+		}
 	default:
 		return nil
 	}
@@ -394,7 +398,7 @@ func probeTLSOnce(ctx context.Context, addr string, r *PortResult) (si *ServiceI
 	switch {
 	case rep.server != "":
 		r.Banner = "Server: " + rep.server
-		if si = FingerprintBanner(r.Banner); si != nil {
+		if si = fingerprintTitle(FingerprintBanner(r.Banner), rep.title); si != nil {
 			if si.Service == "http" {
 				si.Service = "https"
 			}
@@ -402,7 +406,11 @@ func probeTLSOnce(ctx context.Context, addr string, r *PortResult) (si *ServiceI
 			si = &ServiceInfo{Product: rep.server, Service: "https"}
 		}
 	case rep.isHTTP:
-		si = &ServiceInfo{Product: "https", Service: "https"}
+		if si = fingerprintTitle(nil, rep.title); si == nil {
+			si = &ServiceInfo{Product: "https", Service: "https"}
+		} else if si.Service == "http" {
+			si.Service = "https"
+		}
 	default:
 		// No HTTP/1 answer: a server that only speaks HTTP/2 needs ALPN to
 		// say so. Ask once (a separate handshake, so servers that would pick
@@ -562,6 +570,19 @@ func fingerprintPoweredBy(value string) *ServiceInfo {
 		return nil
 	}
 	return FingerprintBanner("X-Powered-By: " + value)
+}
+
+// fingerprintTitle returns the application a page title names when the
+// headers named none, or one without a version (a reverse proxy in front of
+// the application); otherwise header is returned unchanged.
+func fingerprintTitle(header *ServiceInfo, title string) *ServiceInfo {
+	if title == "" || (header != nil && header.Version != "") {
+		return header
+	}
+	if si := FingerprintBanner("Title: " + netutil.SanitizeText(title, maxWebDetail)); si != nil {
+		return si
+	}
+	return header
 }
 
 // httpProbeRequest is the minimal GET every HTTP probe sends. An IPv6

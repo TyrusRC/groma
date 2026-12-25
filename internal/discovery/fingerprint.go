@@ -113,6 +113,9 @@ func FingerprintByPort(port int) string {
 // banner match cannot read. Today that is the MySQL/MariaDB handshake:
 // <3-byte length><seq><protocol 0x0a><NUL-terminated version string>...
 func FingerprintRaw(raw []byte) *ServiceInfo {
+	if si := identifyOpenWire(raw); si != nil {
+		return si
+	}
 	if len(raw) < 7 || raw[4] != 0x0a {
 		return nil
 	}

@@ -163,6 +163,131 @@ var appCases = []appCase{
 		},
 		product: "Tomcat", version: "9.0.97",
 	},
+	{
+		sig: "opensearch", si: ServiceInfo{Product: "elasticsearch", Service: "http"},
+		routes: map[string]func(http.ResponseWriter){
+			"/": jsonRoute(200, `{"version":{"distribution":"opensearch","number":"2.11.0"},"tagline":"The OpenSearch Project: https://opensearch.org/"}`),
+		},
+		product: "OpenSearch", version: "2.11.0",
+	},
+	{
+		sig: "solr", si: ServiceInfo{Product: "solr", Service: "http"},
+		routes: map[string]func(http.ResponseWriter){
+			"/":                       htmlRoute(200, ""),
+			"/solr/admin/info/system": jsonRoute(200, `{"lucene":{"solr-spec-version":"9.4.1","lucene-spec-version":"9.8.0"}}`),
+		},
+		product: "Solr", version: "9.4.1",
+	},
+	{
+		sig: "loki", si: ServiceInfo{Product: "loki", Service: "http"},
+		routes: map[string]func(http.ResponseWriter){
+			"/":                             htmlRoute(200, ""),
+			"/loki/api/v1/status/buildinfo": jsonRoute(200, `{"version":"2.9.4","revision":"x","goVersion":"go1.21"}`),
+		},
+		product: "Loki", version: "2.9.4",
+	},
+	{
+		sig: "alertmanager", si: ServiceInfo{Product: "alertmanager", Service: "http"},
+		routes: map[string]func(http.ResponseWriter){
+			"/":              htmlRoute(200, ""),
+			"/api/v2/status": jsonRoute(200, `{"cluster":{},"versionInfo":{"version":"0.26.0"}}`),
+		},
+		product: "Alertmanager", version: "0.26.0",
+	},
+	{
+		sig: "nats-monitoring", si: ServiceInfo{Product: "nats", Service: "http"},
+		routes: map[string]func(http.ResponseWriter){
+			"/":     htmlRoute(200, ""),
+			"/varz": jsonRoute(200, `{"server_id":"x","version":"2.10.7","max_payload":1048576}`),
+		},
+		product: "NATS Server", version: "2.10.7",
+	},
+	{
+		sig: "traefik", si: ServiceInfo{Product: "traefik", Service: "http"},
+		routes: map[string]func(http.ResponseWriter){
+			"/":            htmlRoute(200, ""),
+			"/api/version": jsonRoute(200, `{"Version":"2.10.5","Codename":"x"}`),
+		},
+		product: "Traefik", version: "2.10.5",
+	},
+	{
+		sig: "jupyter", si: ServiceInfo{Product: "jupyter", Service: "http"},
+		routes: map[string]func(http.ResponseWriter){
+			"/":    htmlRoute(200, ""),
+			"/api": jsonRoute(200, `{"version":"2.12.0"}`),
+		},
+		product: "Jupyter Server", version: "2.12.0",
+	},
+	{
+		sig: "neo4j", si: ServiceInfo{Product: "neo4j", Service: "http"},
+		routes: map[string]func(http.ResponseWriter){
+			"/": jsonRoute(200, `{"neo4j_version":"5.15.0","neo4j_edition":"community"}`),
+		},
+		product: "Neo4j", version: "5.15.0",
+	},
+	{
+		sig: "couchbase", si: ServiceInfo{Product: "couchbase", Service: "http"},
+		routes: map[string]func(http.ResponseWriter){
+			"/":      htmlRoute(200, ""),
+			"/pools": jsonRoute(200, `{"isAdminCreds":false,"implementationVersion":"7.2.3-6705-enterprise"}`),
+		},
+		product: "Couchbase Server", version: "7.2.3",
+	},
+	{
+		sig: "flink", si: ServiceInfo{Product: "flink", Service: "http"},
+		routes: map[string]func(http.ResponseWriter){
+			"/":       htmlRoute(200, ""),
+			"/config": jsonRoute(200, `{"flink-version":"1.17.1","flink-revision":"x"}`),
+		},
+		product: "Apache Flink", version: "1.17.1",
+	},
+	{
+		sig: "kafka-connect", si: ServiceInfo{Product: "kafka", Service: "http"},
+		routes: map[string]func(http.ResponseWriter){
+			"/": jsonRoute(200, `{"version":"3.6.1","commit":"x","kafka_cluster_id":"y"}`),
+		},
+		product: "Apache Kafka", version: "3.6.1",
+	},
+	{
+		sig: "portainer", si: ServiceInfo{Product: "portainer", Service: "http"},
+		routes: map[string]func(http.ResponseWriter){
+			"/":           htmlRoute(200, ""),
+			"/api/status": jsonRoute(200, `{"Version":"2.19.4","InstanceID":"x"}`),
+		},
+		product: "Portainer", version: "2.19.4",
+	},
+	{
+		sig: "rancher", si: ServiceInfo{Product: "rancher", Service: "http"},
+		routes: map[string]func(http.ResponseWriter){
+			"/":               htmlRoute(200, ""),
+			"/rancherversion": jsonRoute(200, `{"Version":"v2.8.0","GitCommit":"x"}`),
+		},
+		product: "Rancher", version: "2.8.0",
+	},
+	{
+		sig: "hadoop-yarn", si: ServiceInfo{Product: "hadoop", Service: "http"},
+		routes: map[string]func(http.ResponseWriter){
+			"/":                   htmlRoute(200, ""),
+			"/ws/v1/cluster/info": jsonRoute(200, `{"clusterInfo":{"hadoopVersion":"3.3.6","resourceManagerVersion":"3.3.6"}}`),
+		},
+		product: "Apache Hadoop", version: "3.3.6",
+	},
+	{
+		sig: "weaviate", si: ServiceInfo{Product: "weaviate", Service: "http"},
+		routes: map[string]func(http.ResponseWriter){
+			"/":        htmlRoute(200, ""),
+			"/v1/meta": jsonRoute(200, `{"hostname":"x","modules":{},"version":"1.23.0"}`),
+		},
+		product: "Weaviate", version: "1.23.0",
+	},
+	{
+		sig: "ollama", si: ServiceInfo{Product: "ollama", Service: "http"},
+		routes: map[string]func(http.ResponseWriter){
+			"/":            htmlRoute(200, ""),
+			"/api/version": jsonRoute(200, `{"version":"0.1.20"}`),
+		},
+		product: "Ollama", version: "0.1.20",
+	},
 }
 
 // appServer serves routes (404 elsewhere) and counts requests; it fails
@@ -239,9 +364,6 @@ func TestProbeAppsLookalikesAreNotMisattributed(t *testing.T) {
 		banner string
 		routes map[string]func(http.ResponseWriter)
 	}{
-		{"opensearch is not elasticsearch", ServiceInfo{Product: "elasticsearch", Service: "http"}, "", map[string]func(http.ResponseWriter){
-			"/": jsonRoute(200, `{"version":{"distribution":"opensearch","number":"2.11.0"},"tagline":"The OpenSearch Project: https://opensearch.org/"}`),
-		}},
 		{"forgejo is not gitea", generic, "", map[string]func(http.ResponseWriter){
 			"/":               htmlRoute(200, "<title>Gitea</title>"),
 			"/api/v1/version": jsonRoute(200, `{"version":"7.0.5+gitea-1.21.11"}`),

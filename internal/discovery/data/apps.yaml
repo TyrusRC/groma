@@ -251,3 +251,213 @@ apps:
         extract: {from: body, regex: 'Apache Tomcat(?: \(TomEE\))?/(?P<version>\d+\.\d+\.\d+)'}
       - path: /groma-version-probe-404
         extract: {from: body, regex: 'Apache Tomcat(?: \(TomEE\))?/(?P<version>\d+\.\d+\.\d+)'}
+
+  # Further public version endpoints.
+
+  - name: opensearch
+    product: OpenSearch
+    service: opensearch
+    cpe: cpe:/a:amazon:opensearch
+    trigger:
+      ports: [9200]
+      identified: '(?i)opensearch|elasticsearch'
+    requests:
+      - path: /
+        extract: {from: json, key: version.number, regex: '^v?(?P<version>\d+\.\d+(?:\.\d+)*)'}
+        confirm:
+          body: '"tagline"\s*:\s*"The OpenSearch Project'
+
+  - name: solr
+    product: Solr
+    service: solr
+    cpe: cpe:/a:apache:solr
+    trigger:
+      ports: [8983]
+      identified: '(?i)solr'
+    requests:
+      - path: /solr/admin/info/system
+        extract: {from: json, key: lucene.solr-spec-version, regex: '^v?(?P<version>\d+\.\d+(?:\.\d+)*)'}
+        confirm:
+          json_keys: [lucene.lucene-spec-version]
+
+  - name: loki
+    product: Loki
+    service: loki
+    cpe: cpe:/a:grafana:loki
+    trigger:
+      ports: [3100]
+      identified: '(?i)loki'
+    requests:
+      - path: /loki/api/v1/status/buildinfo
+        extract: {from: json, key: version, regex: '^v?(?P<version>\d+\.\d+(?:\.\d+)*)'}
+        confirm:
+          json_keys: [revision, goVersion]
+
+  - name: alertmanager
+    product: Alertmanager
+    service: alertmanager
+    cpe: cpe:/a:prometheus:alertmanager
+    trigger:
+      ports: [9093]
+      identified: '(?i)alertmanager'
+    requests:
+      - path: /api/v2/status
+        extract: {from: json, key: versionInfo.version, regex: '^v?(?P<version>\d+\.\d+(?:\.\d+)*)'}
+        confirm:
+          json_keys: [cluster]
+
+  - name: nats-monitoring
+    product: NATS Server
+    service: nats-monitoring
+    cpe: cpe:/a:linuxfoundation:nats-server
+    trigger:
+      ports: [8222]
+      identified: '(?i)nats'
+    requests:
+      - path: /varz
+        extract: {from: json, key: version, regex: '^v?(?P<version>\d+\.\d+(?:\.\d+)*)'}
+        confirm:
+          json_keys: [server_id, max_payload]
+
+  - name: traefik
+    product: Traefik
+    service: traefik
+    cpe: cpe:/a:traefik:traefik
+    trigger:
+      ports: [8080]
+      identified: '(?i)traefik'
+    requests:
+      - path: /api/version
+        extract: {from: json, key: Version, regex: '^v?(?P<version>\d+\.\d+(?:\.\d+)*)'}
+        confirm:
+          json_keys: [Codename]
+
+  - name: jupyter
+    product: Jupyter Server
+    service: jupyter
+    cpe: cpe:/a:jupyter:jupyter_server
+    trigger:
+      ports: [8888]
+      identified: '(?i)jupyter'
+    requests:
+      - path: /api
+        extract: {from: json, key: version, regex: '^v?(?P<version>\d+\.\d+(?:\.\d+)*)'}
+        confirm:
+          body: '^\s*\{\s*"version"'
+
+  - name: neo4j
+    product: Neo4j
+    service: neo4j
+    cpe: cpe:/a:neo4j:neo4j
+    trigger:
+      ports: [7474]
+      identified: '(?i)neo4j'
+    requests:
+      - path: /
+        extract: {from: json, key: neo4j_version, regex: '^v?(?P<version>\d+\.\d+(?:\.\d+)*)'}
+        confirm:
+          json_keys: [neo4j_edition]
+
+  - name: couchbase
+    product: Couchbase Server
+    service: couchbase
+    cpe: cpe:/a:couchbase:couchbase_server
+    trigger:
+      ports: [8091]
+      identified: '(?i)couchbase'
+    requests:
+      - path: /pools
+        extract: {from: json, key: implementationVersion, regex: '^v?(?P<version>\d+\.\d+(?:\.\d+)*)'}
+        confirm:
+          json_keys: [isAdminCreds]
+
+  - name: flink
+    product: Apache Flink
+    service: flink
+    cpe: cpe:/a:apache:flink
+    trigger:
+      ports: [8081]
+      identified: '(?i)flink'
+    requests:
+      - path: /config
+        extract: {from: json, key: flink-version, regex: '^v?(?P<version>\d+\.\d+(?:\.\d+)*)'}
+        confirm:
+          json_keys: [flink-revision]
+
+  - name: kafka-connect
+    product: Apache Kafka
+    service: kafka-connect
+    cpe: cpe:/a:apache:kafka
+    trigger:
+      ports: [8083]
+      identified: '(?i)kafka'
+    requests:
+      - path: /
+        extract: {from: json, key: version, regex: '^v?(?P<version>\d+\.\d+(?:\.\d+)*)'}
+        confirm:
+          json_keys: [kafka_cluster_id]
+
+  - name: portainer
+    product: Portainer
+    service: portainer
+    cpe: cpe:/a:portainer:portainer
+    trigger:
+      ports: [9000, 9443]
+      identified: '(?i)portainer'
+    requests:
+      - path: /api/status
+        extract: {from: json, key: Version, regex: '^v?(?P<version>\d+\.\d+(?:\.\d+)*)'}
+        confirm:
+          json_keys: [InstanceID]
+
+  - name: rancher
+    product: Rancher
+    service: rancher
+    cpe: cpe:/a:suse:rancher
+    trigger:
+      ports: [443]
+      identified: '(?i)rancher'
+    requests:
+      - path: /rancherversion
+        extract: {from: json, key: Version, regex: '^v?(?P<version>\d+\.\d+(?:\.\d+)*)'}
+        confirm:
+          json_keys: [GitCommit]
+
+  - name: hadoop-yarn
+    product: Apache Hadoop
+    service: hadoop
+    cpe: cpe:/a:apache:hadoop
+    trigger:
+      ports: [8088]
+      identified: '(?i)hadoop'
+    requests:
+      - path: /ws/v1/cluster/info
+        extract: {from: json, key: clusterInfo.hadoopVersion, regex: '^v?(?P<version>\d+\.\d+(?:\.\d+)*)'}
+        confirm:
+          json_keys: [clusterInfo.resourceManagerVersion]
+
+  - name: weaviate
+    product: Weaviate
+    service: weaviate
+    cpe: cpe:/a:weaviate:weaviate
+    trigger:
+      ports: [8080]
+      identified: '(?i)weaviate'
+    requests:
+      - path: /v1/meta
+        extract: {from: json, key: version, regex: '^v?(?P<version>\d+\.\d+(?:\.\d+)*)'}
+        confirm:
+          json_keys: [hostname, modules]
+
+  - name: ollama
+    product: Ollama
+    service: ollama
+    cpe: cpe:/a:ollama:ollama
+    trigger:
+      ports: [11434]
+      identified: '(?i)ollama'
+    requests:
+      - path: /api/version
+        extract: {from: json, key: version, regex: '^v?(?P<version>\d+\.\d+(?:\.\d+)*)'}
+        confirm:
+          body: '^\s*\{\s*"version"'
