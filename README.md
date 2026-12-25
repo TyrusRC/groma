@@ -15,6 +15,7 @@ Network vulnerability scanner. Discovers open ports, fingerprints services, chec
 - **Transport security** — TLS ports and services that upgrade in cleartext (SMTP, IMAP, POP3, FTP via STARTTLS / `AUTH TLS`; no credential, sender or recipient is sent; skipped under `--safe`) get certificate, protocol and cipher checks; SSH servers get key-exchange, host-key, cipher and MAC checks; RDP gets a negotiation-only check for whether Network Level Authentication is required (skipped under `--safe`).
 - **SMB** — an unauthenticated SMB2/SMB1 negotiate on 445 reports the dialect, `smb-signing-not-required` and `smb1-enabled`.
 - **UDP** — protocol-specific probes for DNS, NTP, SNMP, TFTP, NetBIOS, IPMI/RMCP, OpenVPN, SSDP, SIP, mDNS and memcached ; a port is reported only on a valid, protocol-correct reply (an echo of the probe is rejected), never a blind UDP sweep.
+- **Anonymous access** — asks rpcbind/NFS, DNS, MQTT, NTP, rsync and etcd what they give a client with no credentials; skipped under `--safe` (see [Anonymous-access checks](#anonymous-access-checks)).
 - **CVE matching** — built-in YAML checks plus live NVD lookup with CPE matching and on-disk caching. Fewer false positives: a CVE is never emitted without a concrete version, duplicates across sources are collapsed, and version-based matches on distro-packaged hosts are flagged *unproven* (distros backport fixes). A credentialed audit (`--auth`) reads the exact installed versions, but does not settle those matches either (see [Credentialed audits](#credentialed-audits---auth)).
 - **Default credentials** — wire protocols and common HTTP services, vendor defaults only ([SecLists](https://github.com/danielmiessler/SecLists)). Each check first tries a random credential as a negative control and reports nothing if the service accepts it (catch-all web apps, honeypots, accept-anything servers); HTTP checks do not follow redirects. A service that answers with no credential at all is reported as its own finding (`redis-no-auth`, `mongodb-no-auth`, `memcached-no-auth`, `elasticsearch-no-auth`; critical, CWE-306): for Redis that is an unauthenticated `PING` answered `+PONG` (or `INFO` answered), and the evidence is the `redis_version` line only. Only `PING`, `INFO server` and `AUTH` are ever sent to Redis.
 - **Network devices (SNMP)** — when the default-credential check finds an SNMP community, or you supply communities in `GROMA_SNMP_COMMUNITY` (comma-separated, at most 3; also tried on udp/161 when discovery saw no agent), one read-only SNMPv2c GetRequest (plus one retry) reads `sysDescr`, `sysObjectID`, `sysName` and `sysUpTime` — no SET, no walk. Signatures in `internal/devices/data/signatures.yaml` identify Cisco IOS / IOS XE / NX-OS, Junos, MikroTik, HPE ProCurve, APC, Windows, Linux and ~30 vendors by enterprise OID; the result is an informational `snmp-device-identified` finding (community masked to first character and length), and a version-bearing CPE identity feeds the check engine and NVD. Cisco train-notation versions (`15.2(4)M`) are matched by bundled checks only; NVD is skipped for them.
@@ -278,6 +279,9 @@ A zone transfer is only tried for a zone name groma can derive or was given,
 so a clean result does not cover other zones. rsync and MQTT servers log
 these connections.
 
+These checks and the newer service probes are tested against loopback test
+servers only; they have not been tried against real services.
+
 ### Credentialed audits (`--auth`)
 
 A credentialed audit logs in and matches the real installed package
@@ -350,6 +354,8 @@ It logs in to each listed Linux host over SSH (port 22), runs one fixed read-onl
 script and writes the OS release, running kernel, reboot flag and every
 installed `dpkg`, `rpm` or `apk` package. No port scan, no CVE matching. The
 format is described in [docs/inventory-format.md](docs/inventory-format.md).
+It is tested against a loopback SSH server and recorded script output; it has
+not been tried against real hosts.
 
 - `--hosts-file` holds one exact IP address per line (`#` starts a comment, at
   most 1024 hosts). Names, ranges and ports are errors.
@@ -768,6 +774,7 @@ cmd/groma/              CLI (Cobra)
 internal/
   core/                 Finding, Severity, Target
   discovery/            TCP-connect scanner, active service prober, banner fingerprinting
+  exposure/             anonymous-access checks (rpcbind/NFS, DNS, MQTT, NTP, rsync, etcd)
   detection/            legacy protocol checks (Telnet, FTP anon)
   checks/               YAML CVE check engine + observation bridges
   creds/                default-credential checkers (wire + HTTP), read-only SNMP system query
