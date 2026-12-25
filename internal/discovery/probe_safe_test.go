@@ -73,3 +73,17 @@ func TestWithoutClientFirstProbesSendsNoProtocolHello(t *testing.T) {
 		t.Errorf("safe probing still identifies web services with an HTTP GET, server saw %q", got)
 	}
 }
+
+// Under --safe none of the client-first identification probes may run, even
+// on their well-known ports.
+func TestSafeContextSkipsEveryPortProbe(t *testing.T) {
+	ctx := WithoutClientFirstProbes(context.Background())
+	for _, pp := range portProbes {
+		port, received := recordingServer(t)
+		// The reply window is what the recorder sees; only the address differs.
+		probePort(ctx, "127.0.0.1", &PortResult{Port: port, Open: true, Checked: true})
+		if strings.Contains(received(), string(pp.payload)) {
+			t.Errorf("safe probing sent the payload of the probe for port %d", pp.port)
+		}
+	}
+}

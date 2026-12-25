@@ -641,6 +641,7 @@ var cpeComponentPattern = regexp.MustCompile(`^[a-z0-9._-]*$`)
 var suffixUpdateCPEs = map[string]*regexp.Regexp{
 	"openbsd:openssh": regexp.MustCompile(`^(\d+(?:\.\d+)*)(p\d+)$`),
 	"proftpd:proftpd": regexp.MustCompile(`^(\d+(?:\.\d+)*)([a-z]|rc\d+)$`),
+	"ntp:ntp":         regexp.MustCompile(`^(\d+(?:\.\d+)*)(p\d+)$`),
 }
 
 // CPENames converts a CPE 2.2 URI (as nmap and groma's banner

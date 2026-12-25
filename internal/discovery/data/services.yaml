@@ -31,6 +31,13 @@ version: 1
 
 rules:
   # ---- SSH ------------------------------------------------------------------
+  - name: openssh-windows
+    service: ssh
+    product: OpenSSH
+    regex: '^SSH-[\d.]+-OpenSSH_for_Windows_(?P<version>\d+\.\d+(?:p\d+)?)'
+    cpe: cpe:/a:openbsd:openssh
+    ports: [22]
+    rarity: 3
   - name: openssh
     service: ssh
     product: OpenSSH
@@ -584,6 +591,678 @@ rules:
     ports: [23]
     rarity: 5
 
+  # ---- Remote access and embedded SSH ---------------------------------------
+  - name: sun-ssh
+    service: ssh
+    product: SunSSH
+    regex: '^SSH-[\d.]+-Sun_SSH_(?P<version>\d+(?:\.\d+)+)'
+    cpe: cpe:/a:oracle:sunssh
+    ports: [22]
+    rarity: 6
+  - name: apache-sshd
+    service: ssh
+    product: Apache MINA SSHD
+    regex: '^SSH-[\d.]+-APACHE-SSHD-(?P<version>\d+(?:\.\d+)+)'
+    cpe: cpe:/a:apache:sshd
+    ports: [22]
+    rarity: 6
+  - name: wolfssh
+    service: ssh
+    product: wolfSSH
+    regex: '^SSH-[\d.]+-wolfSSH'
+    cpe: cpe:/a:wolfssl:wolfssh
+    ports: [22]
+    rarity: 6
+  - name: twisted-conch
+    service: ssh
+    product: Twisted Conch
+    regex: '^SSH-[\d.]+-Twisted(?:_(?P<version>\d+(?:\.\d+)+))?'
+    cpe: cpe:/a:twistedmatrix:twisted
+    ports: [22]
+    rarity: 6
+  - name: crushftp-ssh
+    service: ssh
+    product: CrushFTP
+    regex: '^SSH-[\d.]+-CrushFTPSSHD'
+    cpe: cpe:/a:crushftp:crushftp
+    ports: [22]
+    rarity: 6
+  - name: comware-ssh
+    service: ssh
+    product: HPE Comware
+    regex: '^SSH-[\d.]+-Comware-(?P<version>\d+(?:\.\d+)+)'
+    cpe: cpe:/o:hp:comware
+    ports: [22]
+    rarity: 6
+  - name: romsshell
+    service: ssh
+    product: RomSShell
+    regex: '^SSH-[\d.]+-RomSShell_(?P<version>\d+(?:\.\d+)+)'
+    cpe: cpe:/a:allegrosoft:romsshell
+    ports: [22]
+    rarity: 6
+  - name: mocana-ssh
+    service: ssh
+    product: Mocana SSH
+    regex: '^SSH-[\d.]+-mocana-'
+    ports: [22]
+    rarity: 6
+  - name: weonlydo-ssh
+    service: ssh
+    product: WeOnlyDo SSH
+    regex: '^SSH-[\d.]+-WeOnlyDo'
+    ports: [22]
+    rarity: 6
+  - name: serv-u-ssh
+    service: ssh
+    product: Serv-U
+    regex: '^SSH-[\d.]+-Serv-U_(?P<version>\d+(?:\.\d+)+)'
+    cpe: cpe:/a:solarwinds:serv-u
+    ports: [22]
+    rarity: 6
+  # ---- File transfer ----------------------------------------------------------
+  - name: wing-ftp
+    service: ftp
+    product: Wing FTP Server
+    regex: '(?i)^220[- ].*Wing FTP Server(?:\s+v?(?P<version>\d+(?:\.\d+)+))?'
+    cpe: cpe:/a:wftpserver:wing_ftp_server
+    ports: [21]
+    rarity: 6
+  - name: crushftp
+    service: ftp
+    product: CrushFTP
+    regex: '(?i)^220[- ].*CrushFTP'
+    cpe: cpe:/a:crushftp:crushftp
+    ports: [21]
+    rarity: 6
+  - name: cerberus-ftp
+    service: ftp
+    product: Cerberus FTP Server
+    regex: '(?i)^220[- ].*Cerberus FTP'
+    cpe: cpe:/a:cerberusftp:ftp_server
+    ports: [21]
+    rarity: 6
+  - name: xlight-ftp
+    service: ftp
+    product: Xlight FTP Server
+    regex: '(?i)^220[- ].*Xlight FTP(?: Server)?\s+v?(?P<version>\d+(?:\.\d+)+)'
+    cpe: cpe:/a:xlightftpd:xlight_ftp_server
+    ports: [21]
+    rarity: 6
+  - name: glftpd
+    service: ftp
+    product: glFTPd
+    regex: '(?i)^220[- ].*glFTPd\s+(?P<version>\d+(?:\.\d+)+)'
+    cpe: cpe:/a:glftpd:glftpd
+    ports: [21]
+    rarity: 6
+  - name: titan-ftp
+    service: ftp
+    product: Titan FTP Server
+    regex: '(?i)^220[- ].*Titan FTP Server\s+(?P<version>\d+(?:\.\d+)+)'
+    cpe: cpe:/a:southrivertech:titan_ftp_server
+    ports: [21]
+    rarity: 6
+  - name: gene6-ftp
+    service: ftp
+    product: Gene6 FTP Server
+    regex: '(?i)^220[- ].*Gene6 FTP Server v(?P<version>\d+(?:\.\d+)+)'
+    cpe: cpe:/a:gene6:gene6_ftp_server
+    ports: [21]
+    rarity: 6
+  # ---- Mail -------------------------------------------------------------------
+  - name: hmailserver
+    product: hMailServer
+    regex: '(?i)^(?:220[- ]|\* OK|\+OK).*\bhMailServer\b'
+    cpe: cpe:/a:hmailserver:hmailserver
+    ports: [25, 110, 143, 587]
+    rarity: 6
+  - name: haraka
+    product: Haraka
+    regex: '(?i)^(?:220[- ]|\* OK|\+OK).*\bHaraka(?:/(?P<version>\d+(?:\.\d+)+))?'
+    cpe: cpe:/a:haraka_project:haraka
+    ports: [25, 110, 143, 587]
+    rarity: 6
+  - name: mailenable
+    product: MailEnable
+    regex: '(?i)^(?:220[- ]|\* OK|\+OK).*\bMailEnable\b(?:[^\d\r\n]*Version:\s*(?P<version>\d+(?:\.\d+)+))?'
+    cpe: cpe:/a:mailenable:mailenable
+    ports: [25, 110, 143, 587]
+    rarity: 6
+  - name: kerio-connect
+    product: Kerio Connect
+    regex: '(?i)^(?:220[- ]|\* OK|\+OK).*\bKerio Connect\s+(?P<version>\d+(?:\.\d+)+)'
+    cpe: cpe:/a:kerio:connect
+    ports: [25, 110, 143, 587]
+    rarity: 6
+  - name: mdaemon
+    product: MDaemon
+    regex: '(?i)^(?:220[- ]|\* OK|\+OK).*\bMDaemon\s+(?P<version>\d+(?:\.\d+)+)'
+    cpe: cpe:/a:altn:mdaemon
+    ports: [25, 110, 143, 587]
+    rarity: 6
+  - name: communigate
+    product: CommuniGate Pro
+    regex: '(?i)^(?:220[- ]|\* OK|\+OK).*\bCommuniGate Pro\b(?:\s+(?P<version>\d+(?:\.\d+)+))?'
+    cpe: cpe:/a:communigate:communigate_pro
+    ports: [25, 110, 143, 587]
+    rarity: 6
+  - name: zimbra
+    product: Zimbra
+    regex: '(?i)^(?:220[- ]|\* OK|\+OK).*\bZimbra\b'
+    cpe: cpe:/a:synacor:zimbra_collaboration_suite
+    ports: [25, 110, 143, 587]
+    rarity: 6
+  - name: icewarp
+    product: IceWarp
+    regex: '(?i)^(?:220[- ]|\* OK|\+OK).*\bIceWarp\s+(?P<version>\d+(?:\.\d+)+)'
+    cpe: cpe:/a:icewarp:mail_server
+    ports: [25, 110, 143, 587]
+    rarity: 6
+  # ---- Other server-first greetings -------------------------------------------
+  - name: subversion
+    service: svn
+    product: Subversion
+    regex: '^\( success \( \d+ \d+ \('
+    cpe: cpe:/a:apache:subversion
+    ports: [3690]
+    rarity: 5
+  # ---- Application and proxy Server headers ----------------------------------
+  # Webmin and Usermin both send this header and number their releases
+  # separately, so it names neither and carries no CPE.
+  - name: miniserv
+    service: http
+    product: MiniServ
+    regex: '(?i)Server:\s*MiniServ(?:/(?P<version>\d+(?:\.\d+)+))?'
+    ports: [10000]
+    rarity: 5
+  - name: cups
+    service: http
+    product: CUPS
+    regex: '(?i)Server:\s*CUPS(?:/(?P<version>\d+(?:\.\d+)+))?'
+    cpe: cpe:/a:openprinting:cups
+    ports: [631]
+    rarity: 5
+  - name: proxmox-ve
+    service: http
+    product: Proxmox VE
+    regex: '(?i)Server:\s*pve-api-daemon'
+    cpe: cpe:/a:proxmox:virtual_environment
+    ports: [8006]
+    rarity: 5
+  - name: netdata
+    service: http
+    product: Netdata
+    regex: '(?i)Server:\s*NetData Embedded HTTP Server v?(?:(?P<version>\d+(?:\.\d+)+))?'
+    cpe: cpe:/a:netdata:netdata
+    ports: [19999]
+    rarity: 5
+  - name: nexus
+    service: http
+    product: Nexus Repository Manager
+    regex: '(?i)Server:\s*Nexus(?:/(?P<version>\d+(?:\.\d+)+))?'
+    cpe: cpe:/a:sonatype:nexus_repository_manager
+    ports: [8081]
+    rarity: 5
+  - name: icecast
+    service: http
+    product: Icecast
+    regex: '(?i)Server:\s*Icecast\s*(?:(?P<version>\d+(?:\.\d+)+))?'
+    cpe: cpe:/a:xiph:icecast
+    ports: [8000]
+    rarity: 5
+  - name: rejetto-hfs
+    service: http
+    product: HTTP File Server
+    regex: '(?i)Server:\s*HFS\s*(?:(?P<version>\d+(?:\.\d+)+))?'
+    cpe: cpe:/a:rejetto:http_file_server
+    ports: [80, 443]
+    rarity: 5
+  - name: h2o
+    service: http
+    product: H2O
+    regex: '(?i)Server:\s*h2o(?:/(?P<version>\d+(?:\.\d+)+))?'
+    cpe: cpe:/a:dena:h2o
+    ports: [80, 443]
+    rarity: 5
+  - name: cherokee
+    service: http
+    product: Cherokee
+    regex: '(?i)Server:\s*Cherokee(?:/(?P<version>\d+(?:\.\d+)+))?'
+    cpe: cpe:/a:cherokee-project:cherokee
+    ports: [80, 443]
+    rarity: 5
+  - name: uwsgi
+    service: http
+    product: uWSGI
+    regex: '(?i)Server:\s*uWSGI(?:/(?P<version>\d+(?:\.\d+)+))?'
+    cpe: cpe:/a:unbit:uwsgi
+    ports: [80, 443]
+    rarity: 5
+  - name: uvicorn
+    service: http
+    product: Uvicorn
+    regex: '(?i)Server:\s*uvicorn\b'
+    cpe: cpe:/a:encode:uvicorn
+    ports: [80, 443]
+    rarity: 5
+  - name: webrick
+    service: http
+    product: WEBrick
+    regex: '(?i)Server:\s*WEBrick(?:/(?P<version>\d+(?:\.\d+)+))?'
+    cpe: cpe:/a:ruby-lang:webrick
+    ports: [80, 443]
+    rarity: 5
+  - name: puma
+    service: http
+    product: Puma
+    regex: '(?i)Server:\s*Puma\s*(?:(?P<version>\d+(?:\.\d+)+))?'
+    cpe: cpe:/a:puma:puma
+    ports: [80, 443]
+    rarity: 5
+  - name: cherrypy
+    service: http
+    product: CherryPy
+    regex: '(?i)Server:\s*CherryPy(?:/(?P<version>\d+(?:\.\d+)+))?'
+    cpe: cpe:/a:cherrypy:cherrypy
+    ports: [80, 443]
+    rarity: 5
+  - name: twisted-web
+    service: http
+    product: Twisted Web
+    regex: '(?i)Server:\s*TwistedWeb(?:/(?P<version>\d+(?:\.\d+)+))?'
+    cpe: cpe:/a:twistedmatrix:twisted
+    ports: [80, 443]
+    rarity: 5
+  - name: zope
+    service: http
+    product: Zope
+    regex: '(?i)Server:\s*Zope\b'
+    cpe: cpe:/a:zope:zope
+    ports: [80, 443]
+    rarity: 5
+  - name: resin
+    service: http
+    product: Resin
+    regex: '(?i)Server:\s*Resin(?:/(?P<version>\d+(?:\.\d+)+))?'
+    cpe: cpe:/a:caucho:resin
+    ports: [8080]
+    rarity: 5
+  - name: glassfish
+    service: http
+    product: GlassFish
+    regex: '(?i)Server:\s*GlassFish Server(?: Open Source Edition)?\s*(?:(?P<version>\d+(?:\.\d+)+))?'
+    cpe: cpe:/a:oracle:glassfish_server
+    ports: [8080, 4848]
+    rarity: 5
+  - name: payara
+    service: http
+    product: Payara
+    regex: '(?i)Server:\s*Payara Server\s*(?:(?P<version>\d+(?:\.\d+)+))?'
+    cpe: cpe:/a:payara:payara
+    ports: [8080, 4848]
+    rarity: 5
+  - name: wildfly
+    service: http
+    product: WildFly
+    regex: '(?i)Server:\s*WildFly(?:/(?P<version>\d+(?:\.\d+)+))?'
+    cpe: cpe:/a:redhat:wildfly
+    ports: [8080, 9990]
+    rarity: 5
+  - name: jboss-eap
+    service: http
+    product: JBoss EAP
+    regex: '(?i)Server:\s*JBoss-EAP(?:/(?P<version>\d+(?:\.\d+)+))?'
+    cpe: cpe:/a:redhat:jboss_enterprise_application_platform
+    ports: [8080, 9990]
+    rarity: 5
+  - name: oracle-http
+    service: http
+    product: Oracle HTTP Server
+    regex: '(?i)Server:\s*Oracle-HTTP-Server\b'
+    cpe: cpe:/a:oracle:http_server
+    ports: [80, 443]
+    rarity: 5
+  - name: domino
+    service: http
+    product: HCL Domino
+    regex: '(?i)Server:\s*(?:Lotus-)?Domino\b'
+    cpe: cpe:/a:hcltech:domino
+    ports: [80, 443]
+    rarity: 5
+  - name: appweb
+    service: http
+    product: Appweb
+    regex: '(?i)Server:\s*(?:Mbedthis-)?Appweb(?:/(?P<version>\d+(?:\.\d+)+))?'
+    cpe: cpe:/a:embedthis:appweb
+    ports: [80, 443]
+    rarity: 5
+  - name: mongoose
+    service: http
+    product: Mongoose
+    regex: '(?i)Server:\s*Mongoose(?:/(?P<version>\d+(?:\.\d+)+))?'
+    cpe: cpe:/a:cesanta:mongoose
+    ports: [80, 443]
+    rarity: 5
+  - name: miniupnpd
+    service: http
+    product: MiniUPnPd
+    regex: '(?i)Server:\s*.*MiniUPnPd(?:/(?P<version>\d+(?:\.\d+)+))?'
+    cpe: cpe:/a:miniupnp_project:miniupnpd
+    ports: [5000]
+    rarity: 5
+  - name: hikvision
+    service: http
+    product: Hikvision web server
+    regex: '(?i)Server:\s*(?:App|DNVRS)-webs\b'
+    cpe: cpe:/h:hikvision:ip_camera
+    ports: [80, 443]
+    rarity: 5
+  - name: cisco-ios-http
+    service: http
+    product: Cisco IOS HTTP server
+    regex: '(?i)Server:\s*cisco-IOS\b'
+    cpe: cpe:/o:cisco:ios
+    ports: [80, 443]
+    rarity: 5
+  - name: cisco-asa-http
+    service: http
+    product: Cisco ASA web server
+    regex: '(?i)Server:\s*Cisco ASDM\b'
+    cpe: cpe:/a:cisco:adaptive_security_device_manager
+    ports: [80, 443]
+    rarity: 5
+  - name: sonicwall
+    service: http
+    product: SonicWall
+    regex: '(?i)Server:\s*SonicWALL\b'
+    cpe: cpe:/o:sonicwall:sonicos
+    ports: [80, 443]
+    rarity: 5
+  - name: bigip
+    service: http
+    product: F5 BIG-IP
+    regex: '(?i)Server:\s*Big-?IP\b'
+    cpe: cpe:/h:f5:big-ip
+    ports: [80, 443]
+    rarity: 5
+  - name: clickhouse-proxy
+    service: http
+    product: Jolokia
+    regex: '(?i)Server:\s*Jolokia\b'
+    cpe: cpe:/a:jolokia:jolokia
+    ports: [8778]
+    rarity: 5
+  - name: undertow
+    service: http
+    product: Undertow
+    regex: '(?i)X-Powered-By:\s*Undertow(?:/(?P<version>\d+(?:\.\d+)*))?'
+    cpe: cpe:/a:redhat:undertow
+    ports: [8080]
+    rarity: 5
+  - name: nextjs
+    service: http
+    product: Next.js
+    regex: '(?i)X-Powered-By:\s*Next\.js\b(?:\s+(?P<version>\d+(?:\.\d+)+))?'
+    cpe: cpe:/a:vercel:next.js
+    ports: [3000]
+    rarity: 5
+  # ---- Admin interfaces named by their page title ------------------------------
+  # "Title: <title>" is offered only when the Server and X-Powered-By headers
+  # named no application, or named one without a version. No version is read
+  # from a title, so these identify the product only.
+  - name: title-grafana
+    service: grafana
+    product: Grafana
+    regex: '(?i)^Title:\s*Grafana$'
+    cpe: cpe:/a:grafana:grafana
+    ports: [3000]
+    rarity: 5
+  - name: title-kibana
+    service: kibana
+    product: Kibana
+    regex: '(?i)^Title:\s*Kibana$'
+    cpe: cpe:/a:elastic:kibana
+    ports: [5601]
+    rarity: 5
+  - name: title-rabbitmq
+    service: rabbitmq
+    product: RabbitMQ
+    regex: '(?i)^Title:\s*RabbitMQ Management$'
+    cpe: cpe:/a:vmware:rabbitmq
+    ports: [15672]
+    rarity: 5
+  - name: title-activemq
+    service: http
+    product: ActiveMQ
+    regex: '(?i)^Title:\s*Apache ActiveMQ$'
+    cpe: cpe:/a:apache:activemq
+    ports: [8161]
+    rarity: 5
+  - name: title-phpmyadmin
+    service: http
+    product: phpMyAdmin
+    regex: '(?i)^Title:\s*phpMyAdmin$'
+    cpe: cpe:/a:phpmyadmin:phpmyadmin
+    ports: [80, 443]
+    rarity: 5
+  - name: title-adminer
+    service: http
+    product: Adminer
+    regex: '(?i)^Title:\s*Login - Adminer$'
+    cpe: cpe:/a:adminer:adminer
+    ports: [80, 443]
+    rarity: 5
+  - name: title-pgadmin
+    service: http
+    product: pgAdmin
+    regex: '(?i)^Title:\s*pgAdmin 4$'
+    cpe: cpe:/a:pgadmin:pgadmin_4
+    ports: [80, 443]
+    rarity: 5
+  - name: title-zabbix
+    service: http
+    product: Zabbix
+    regex: '(?i)^Title:\s*(?:[\w.-]+: )?Zabbix$'
+    cpe: cpe:/a:zabbix:zabbix
+    ports: [80, 443]
+    rarity: 5
+  - name: title-nagios-xi
+    service: http
+    product: Nagios XI
+    regex: '(?i)^Title:\s*(?:Login .{0,3})?Nagios XI$'
+    cpe: cpe:/a:nagios:nagios_xi
+    ports: [80, 443]
+    rarity: 5
+  - name: title-proxmox
+    service: http
+    product: Proxmox VE
+    regex: '(?i)^Title:\s*.* - Proxmox Virtual Environment$'
+    cpe: cpe:/a:proxmox:virtual_environment
+    ports: [8006]
+    rarity: 5
+  - name: title-esxi
+    service: http
+    product: VMware ESXi
+    regex: '(?i)^Title:\s*(?:\S+ - )?VMware ESXi$'
+    cpe: cpe:/o:vmware:esxi
+    ports: [80, 443]
+    rarity: 5
+  - name: title-portainer
+    service: portainer
+    product: Portainer
+    regex: '(?i)^Title:\s*Portainer$'
+    cpe: cpe:/a:portainer:portainer
+    ports: [9000, 9443]
+    rarity: 5
+  - name: title-k8s-dashboard
+    service: http
+    product: Kubernetes Dashboard
+    regex: '(?i)^Title:\s*Kubernetes Dashboard$'
+    cpe: cpe:/a:kubernetes:dashboard
+    ports: [8443]
+    rarity: 5
+  - name: title-rancher
+    service: http
+    product: Rancher
+    regex: '(?i)^Title:\s*Rancher$'
+    cpe: cpe:/a:suse:rancher
+    ports: [80, 443]
+    rarity: 5
+  - name: title-harbor
+    service: harbor
+    product: Harbor
+    regex: '(?i)^Title:\s*Harbor$'
+    cpe: cpe:/a:linuxfoundation:harbor
+    ports: [80, 443]
+    rarity: 5
+  - name: title-traefik
+    service: traefik
+    product: Traefik
+    regex: '(?i)^Title:\s*Traefik(?: UI)?$'
+    cpe: cpe:/a:traefik:traefik
+    ports: [8080]
+    rarity: 5
+  - name: title-jupyter
+    service: jupyter
+    product: Jupyter
+    regex: '(?i)^Title:\s*(?:Jupyter(?: Notebook| Server)?|JupyterLab)$'
+    cpe: cpe:/a:jupyter:jupyter_server
+    ports: [8888]
+    rarity: 5
+  - name: title-fortigate
+    service: http
+    product: FortiOS
+    regex: '(?i)^Title:\s*(?:FortiGate|FortiOS)(?: - [\w.-]+)?$'
+    cpe: cpe:/o:fortinet:fortios
+    ports: [80, 443]
+    rarity: 5
+  - name: title-globalprotect
+    service: http
+    product: PAN-OS GlobalProtect
+    regex: '(?i)^Title:\s*GlobalProtect Portal$'
+    cpe: cpe:/o:paloaltonetworks:pan-os
+    ports: [80, 443]
+    rarity: 5
+  - name: title-pfsense
+    service: http
+    product: pfSense
+    regex: '(?i)^Title:\s*pfSense - Login$'
+    cpe: cpe:/a:netgate:pfsense
+    ports: [80, 443]
+    rarity: 5
+  - name: title-opnsense
+    service: http
+    product: OPNsense
+    regex: '(?i)^Title:\s*(?:Login \| )?OPNsense$'
+    cpe: cpe:/a:opnsense:opnsense
+    ports: [80, 443]
+    rarity: 5
+  - name: title-routeros
+    service: http
+    product: MikroTik RouterOS
+    regex: '(?i)^Title:\s*RouterOS router configuration page$'
+    cpe: cpe:/o:mikrotik:routeros
+    ports: [80, 443]
+    rarity: 5
+  - name: title-unifi
+    service: http
+    product: UniFi Network
+    regex: '(?i)^Title:\s*UniFi (?:Network|OS)$'
+    cpe: cpe:/a:ui:unifi_network_application
+    ports: [8443]
+    rarity: 5
+  - name: title-synology
+    service: http
+    product: Synology DSM
+    regex: '(?i)^Title:\s*(?:[\w.-]+ - )?Synology DiskStation$'
+    cpe: cpe:/a:synology:diskstation_manager
+    ports: [5000, 5001]
+    rarity: 5
+  - name: title-idrac9
+    service: http
+    product: Dell iDRAC
+    regex: '(?i)^Title:\s*(?:[\w.-]+ - )?iDRAC9(?: - Log ?in)?$'
+    cpe: cpe:/o:dell:idrac9_firmware
+    ports: [80, 443]
+    rarity: 5
+  - name: title-idrac8
+    service: http
+    product: Dell iDRAC
+    regex: '(?i)^Title:\s*(?:[\w.-]+ - )?iDRAC8(?: - Log ?in)?$'
+    cpe: cpe:/o:dell:idrac8_firmware
+    ports: [80, 443]
+    rarity: 5
+  - name: title-idrac7
+    service: http
+    product: Dell iDRAC
+    regex: '(?i)^Title:\s*(?:[\w.-]+ - )?iDRAC7(?: - Log ?in)?$'
+    cpe: cpe:/o:dell:idrac7_firmware
+    ports: [80, 443]
+    rarity: 5
+  - name: title-idrac
+    service: http
+    product: Dell iDRAC
+    regex: '(?i)^Title:\s*(?:[\w.-]+ - )?iDRAC\d?(?: - Log ?in)?$'
+    ports: [80, 443]
+    rarity: 5
+  - name: title-ilo
+    service: http
+    product: HPE iLO
+    regex: '(?i)^Title:\s*iLO(?: \d)?(?: - [\w.-]+)?$'
+    cpe: cpe:/o:hp:integrated_lights-out
+    ports: [80, 443]
+    rarity: 5
+  - name: title-citrix-gateway
+    service: http
+    product: Citrix NetScaler Gateway
+    regex: '(?i)^Title:\s*(?:Citrix|NetScaler) Gateway$'
+    cpe: cpe:/a:citrix:netscaler_gateway
+    ports: [80, 443]
+    rarity: 5
+  - name: title-ivanti
+    service: http
+    product: Ivanti Connect Secure
+    regex: '(?i)^Title:\s*(?:Ivanti|Pulse) Connect Secure$'
+    cpe: cpe:/a:ivanti:connect_secure
+    ports: [80, 443]
+    rarity: 5
+  - name: title-bigip
+    service: http
+    product: F5 BIG-IP
+    regex: '(?i)^Title:\s*BIG-IP(?:\x{00AE})?\s*(?:- Redirect)?$'
+    cpe: cpe:/h:f5:big-ip
+    ports: [80, 443]
+    rarity: 5
+  - name: title-openvpn-as
+    service: http
+    product: OpenVPN Access Server
+    regex: '(?i)^Title:\s*OpenVPN Access Server$'
+    cpe: cpe:/a:openvpn:openvpn_access_server
+    ports: [943]
+    rarity: 5
+  - name: title-cockpit
+    service: http
+    product: Cockpit
+    regex: '(?i)^Title:\s*Cockpit$'
+    cpe: cpe:/a:cockpit-project:cockpit
+    ports: [9090]
+    rarity: 5
+  - name: title-flink
+    service: http
+    product: Apache Flink
+    regex: '(?i)^Title:\s*Apache Flink Web Dashboard$'
+    cpe: cpe:/a:apache:flink
+    ports: [8081]
+    rarity: 5
+  - name: title-spark
+    service: http
+    product: Apache Spark
+    regex: '(?i)^Title:\s*Spark (?:Master|Worker) at \S+$'
+    cpe: cpe:/a:apache:spark
+    ports: [8080, 8081]
+    rarity: 5
+
 # Port -> service guess, used only when no banner or probe identifies the
 # port (nmap-services style). Also names TLS variants (smtps, imaps).
 port_services:
@@ -635,3 +1314,24 @@ port_services:
   - {port: 11434, service: ollama}
   - {port: 15672, service: rabbitmq}
   - {port: 27017, service: mongodb}
+  - {port: 111, service: rpcbind}
+  - {port: 631, service: ipp}
+  - {port: 990, service: ftps}
+  - {port: 1099, service: java-rmi}
+  - {port: 1723, service: pptp}
+  - {port: 1883, service: mqtt}
+  - {port: 2049, service: nfs}
+  - {port: 2379, service: etcd}
+  - {port: 3690, service: svn}
+  - {port: 4369, service: epmd}
+  - {port: 5601, service: kibana}
+  - {port: 5985, service: winrm}
+  - {port: 5986, service: winrm}
+  - {port: 8009, service: ajp}
+  - {port: 8200, service: vault}
+  - {port: 8883, service: mqtt}
+  - {port: 8983, service: solr}
+  - {port: 9042, service: cassandra}
+  - {port: 9092, service: kafka}
+  - {port: 10250, service: kubelet}
+  - {port: 61616, service: activemq}

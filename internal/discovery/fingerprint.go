@@ -47,11 +47,20 @@ type ServiceInfo struct {
 // plus any GROMA_SERVICES_FILE overlay) and returns the identified service
 // info, or nil if unrecognized. The first matching rule wins.
 func FingerprintBanner(banner string) *ServiceInfo {
+	return matchRules(banner, "")
+}
+
+// matchRules is FingerprintBanner over the rules whose name starts with
+// prefix.
+func matchRules(banner, prefix string) *ServiceInfo {
 	banner = strings.TrimSpace(banner)
 	if banner == "" {
 		return nil
 	}
 	for _, rule := range services().rules {
+		if !strings.HasPrefix(rule.name, prefix) {
+			continue
+		}
 		m := rule.re.FindStringSubmatch(banner)
 		if m == nil {
 			continue
@@ -113,6 +122,9 @@ func FingerprintByPort(port int) string {
 // banner match cannot read. Today that is the MySQL/MariaDB handshake:
 // <3-byte length><seq><protocol 0x0a><NUL-terminated version string>...
 func FingerprintRaw(raw []byte) *ServiceInfo {
+	if si := identifyOpenWire(raw); si != nil {
+		return si
+	}
 	if len(raw) < 7 || raw[4] != 0x0a {
 		return nil
 	}

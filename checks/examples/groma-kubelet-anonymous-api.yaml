@@ -1,0 +1,31 @@
+id: groma-kubelet-anonymous-api
+info:
+  name: "Kubernetes kubelet API answers anonymous requests"
+  author: groma
+  severity: critical
+  safe: true
+  description: >
+    The kubelet API (10250) serves the node's pod list to a client with no
+    credentials, so anonymous authentication is on and authorization allows
+    it. The same API can run commands in containers. Detected with a
+    read-only GET /pods request; nothing else is called.
+  reference:
+    - https://kubernetes.io/docs/reference/access-authn-authz/kubelet-authn-authz/
+  remediation: >
+    Start the kubelet with --anonymous-auth=false and
+    --authorization-mode=Webhook, and firewall port 10250 from untrusted
+    networks.
+  classification:
+    cwe-id: CWE-306
+probe:
+  ports: [10250]
+  tls: true
+  timeout: 5s
+  send: "GET /pods HTTP/1.0\r\nHost: {{Hostname}}\r\nUser-Agent: groma\r\nConnection: close\r\n\r\n"
+  read_bytes: 16384
+  matchers:
+    - type: status
+      status: [200]
+    - type: word
+      words:
+        - '"kind":"PodList"'
