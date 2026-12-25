@@ -16,6 +16,14 @@ import (
 // errNoSTARTTLS: the server answered and will not upgrade the connection.
 var errNoSTARTTLS = fmt.Errorf("%w: no STARTTLS offered", errTLSRefused)
 
+var (
+	// errSTARTTLSTemporary: the server turned the upgrade away for now. Not
+	// a refusal, so it is retried and left as a coverage gap.
+	errSTARTTLSTemporary = errors.New("temporarily refused STARTTLS")
+	// errSTARTTLSReply: a reply with no end in sight.
+	errSTARTTLSReply = errors.New("STARTTLS reply too long")
+)
+
 const (
 	maxStartTLSLine  = 1024
 	maxStartTLSLines = 64
@@ -72,7 +80,7 @@ func startTLSUpgrade(protocol string) func(net.Conn) error {
 					return line, nil
 				}
 			}
-			return "", errNoSTARTTLS
+			return "", errSTARTTLSReply
 		}
 		// exchange sends command (none for the greeting) and wants a
 		// reply that starts with ok.
@@ -85,12 +93,15 @@ func startTLSUpgrade(protocol string) func(net.Conn) error {
 			line, err := reply(final)
 			if err == nil && !strings.HasPrefix(line, ok) {
 				err = errNoSTARTTLS
+				if temporaryReply(protocol, command, line) {
+					err = errSTARTTLSTemporary
+				}
 			}
 			return err
 		}
 		// SMTP and FTP continue a reply with "250-", end it with "250 ".
-		numbered := func(s string) bool { return len(s) >= 3 && (len(s) == 3 || s[3] == ' ') }
-		tagged := func(s string) bool { return strings.HasPrefix(s, "a1 ") }
+		numbered := func(s string) bool { return replyCode(s) && (len(s) == 3 || s[3] == ' ') }
+		tagged := func(s string) bool { return strings.HasPrefix(s, "a1 ") || imapBye(s) }
 		anyLine := func(string) bool { return true }
 
 		type step struct {
@@ -119,10 +130,42 @@ func startTLSUpgrade(protocol string) func(net.Conn) error {
 	}
 }
 
+// replyCode reports whether s opens with three digits.
+func replyCode(s string) bool {
+	digit := func(b byte) bool { return b >= '0' && b <= '9' }
+	return len(s) >= 3 && digit(s[0]) && digit(s[1]) && digit(s[2])
+}
+
+func imapBye(line string) bool { return strings.HasPrefix(strings.ToUpper(line), "* BYE") }
+
+// temporaryReply reports whether line, the unwanted answer to command ("" for
+// the greeting), says "not now" rather than "no".
+func temporaryReply(protocol, command, line string) bool {
+	switch protocol {
+	case "smtp", "ftp":
+		return replyCode(line) && line[0] == '4'
+	case "imap":
+		return imapBye(line)
+	case "pop3":
+		up := strings.ToUpper(line)
+		if !strings.HasPrefix(up, "-ERR") {
+			return false
+		}
+		// An error instead of a greeting turns the client away; an error
+		// to STLS means unsupported unless its code (RFC 2449, 3206) says
+		// otherwise.
+		if command == "" {
+			return !strings.Contains(up, "[SYS/PERM]")
+		}
+		return strings.Contains(up, "[SYS/TEMP]") || strings.Contains(up, "[IN-USE]") || strings.Contains(up, "[LOGIN-DELAY]")
+	}
+	return false
+}
+
 // InspectSTARTTLS is InspectTLS for a service that starts in cleartext and
 // upgrades on request. A server that offers no upgrade yields nothing.
 func InspectSTARTTLS(ctx context.Context, host string, port int, protocol string, timeout time.Duration) ([]Weakness, error) {
-	ws, err := inspectTLSWith(ctx, &tlsProber{ctx: ctx, host: host, timeout: timeout, start: startTLSUpgrade(protocol)}, port, false)
+	ws, err := inspectTLSWith(ctx, &tlsProber{ctx: ctx, host: host, timeout: timeout, start: startTLSUpgrade(protocol)}, port, true)
 	for i := range ws {
 		ws[i].Detail = "after " + strings.ToUpper(protocol) + " STARTTLS: " + ws[i].Detail
 	}

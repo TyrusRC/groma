@@ -467,6 +467,7 @@ var safeModeSkips = []string{
 	"active YAML probe checks",
 	"client-first service probes (Redis, PostgreSQL, RDP, MongoDB, AMQP, ZooKeeper, memcached)",
 	"SMB negotiate",
+	"STARTTLS upgrades (SMTP, IMAP, POP3, FTP)",
 	"FTP anonymous-login check",
 	"every probe on industrial-control ports (102, 502, 20000, 44818)",
 }

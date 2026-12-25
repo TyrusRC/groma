@@ -159,6 +159,7 @@ func checkHygiene(ctx context.Context, host string, hd *hostDiscovery) core.Find
 	for _, r := range probeable(hd.portResults) {
 		// Only ports that may speak implicit TLS: a server that sent a
 		// cleartext greeting first cannot be an implicit-TLS listener.
+		implicitTLS := false
 		if scanTLSCheck && discovery.MaySpeakImplicitTLS(r) {
 			tctx, tracker := discovery.TrackDials(ctx)
 			ws, err := discovery.InspectTLS(tctx, host, r.Port, hygieneTimeout, hd.tlsPorts[r.Port])
@@ -170,10 +171,15 @@ func checkHygiene(ctx context.Context, host string, hd *hostDiscovery) core.Find
 			if len(ws) == 0 && !hd.tlsPorts[r.Port] {
 				err = nil
 			}
+			implicitTLS = len(ws) > 0 || hd.tlsPorts[r.Port]
 			recordInconclusive(ctx, tracker, host, r.Port, svcByPort[r.Port], "tls-inspection", err)
 		}
-		// A service that greeted in cleartext may still upgrade to TLS.
-		if proto := discovery.STARTTLSProtocol(svcByPort[r.Port], r.Port); scanTLSCheck && proto != "" && !discovery.MaySpeakImplicitTLS(r) {
+		// A service that greeted in cleartext may still upgrade to TLS. So
+		// may an identified one whose greeting came too late for the sweep.
+		// The upgrade sends protocol commands, so never under --safe.
+		proto := discovery.STARTTLSProtocol(svcByPort[r.Port], r.Port)
+		lateGreeting := !implicitTLS && discovery.STARTTLSProtocol(svcByPort[r.Port], 0) != ""
+		if scanTLSCheck && !scanSafe && proto != "" && (!discovery.MaySpeakImplicitTLS(r) || lateGreeting) {
 			tctx, tracker := discovery.TrackDials(ctx)
 			ws, err := discovery.InspectSTARTTLS(tctx, host, r.Port, proto, hygieneTimeout)
 			for _, w := range ws {

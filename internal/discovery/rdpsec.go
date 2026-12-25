@@ -16,7 +16,12 @@ const (
 	rdpProtocolSSL = 0x1 // TLS without Network Level Authentication
 )
 
-var errNotRDP = errors.New("no RDP connection confirm")
+var (
+	errNotRDP = errors.New("no RDP connection confirm")
+	// errRDPNoNegotiation: the server confirmed the connection without a
+	// negotiation structure, so it knows only the legacy layer.
+	errRDPNoNegotiation = errors.New("no RDP security negotiation")
+)
 
 // InspectRDP asks an RDP server which security layers it accepts without
 // Network Level Authentication. It stops at the negotiation: no TLS session,
@@ -25,6 +30,13 @@ var errNotRDP = errors.New("no RDP connection confirm")
 func InspectRDP(ctx context.Context, host string, port int, timeout time.Duration) ([]Weakness, error) {
 	var w []Weakness
 	accepted, err := rdpAccepts(ctx, host, port, rdpProtocolSSL, timeout)
+	if errors.Is(err, errRDPNoNegotiation) {
+		const detail = "server sent no security negotiation: legacy RDP security layer only"
+		return []Weakness{
+			{Port: port, Code: "rdp-nla-not-required", Detail: detail},
+			{Port: port, Code: "rdp-standard-security", Detail: detail},
+		}, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -72,11 +84,16 @@ func rdpAccepts(ctx context.Context, host string, port int, offered byte, timeou
 	if body[1]&0xf0 != 0xd0 {
 		return false, errNotRDP
 	}
-	// body[7:] is the negotiation structure. A server without one only
-	// knows the legacy layer.
-	if len(body) < 15 {
-		return offered == rdpProtocolRDP, nil
+	// body[7:] is the negotiation structure: 8 bytes, or none at all.
+	const negResponse, negFailure = 0x02, 0x03
+	switch {
+	case len(body) == 7:
+		if offered == rdpProtocolRDP {
+			return true, nil
+		}
+		return false, errRDPNoNegotiation
+	case len(body) < 15 || body[7] != negResponse && body[7] != negFailure:
+		return false, errNotRDP
 	}
-	const negResponse = 0x02
 	return body[7] == negResponse && body[11] == offered, nil
 }
