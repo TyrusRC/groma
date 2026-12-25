@@ -17,7 +17,7 @@ func TestServiceRulesIdentifyNewBanners(t *testing.T) {
 		{"220 mx.example ESMTP hMailServer", "hMailServer", ""},
 		{"+OK Kerio Connect 10.0.2 POP3 server ready", "Kerio Connect", "10.0.2"},
 		{"( success ( 2 2 ( ) ( edit-pipeline ) ) ) ", "Subversion", ""},
-		{"Server: MiniServ/2.105", "Webmin", "2.105"},
+		{"Server: MiniServ/2.105", "MiniServ", "2.105"},
 		{"Server: CUPS/2.4 IPP/2.1", "CUPS", "2.4"},
 		{"Server: NetData Embedded HTTP Server v1.44.0", "Netdata", "1.44.0"},
 		{"Server: WildFly/26.1.0", "WildFly", "26.1.0"},
@@ -128,5 +128,47 @@ func TestOpenWireGreeting(t *testing.T) {
 	si := FingerprintRaw(raw)
 	if si == nil || si.Product != "ActiveMQ" || si.Version != "5.18.3" {
 		t.Fatalf("got %+v", si)
+	}
+}
+
+func TestTitlesThatOnlyMentionAProduct(t *testing.T) {
+	for _, title := range []string{
+		"phpMyAdmin tutorial - My Blog", "How to harden VMware ESXi - Wiki", "Replacing the iDRAC battery - KB",
+		"FortiGate admin guide", "Apache ActiveMQ documentation", "Server: nginx/1.2.3",
+	} {
+		if got := fingerprintTitle(nil, title); got != nil {
+			t.Errorf("title %q identified as %+v", title, got)
+		}
+	}
+	for _, title := range []string{"phpMyAdmin", "FortiGate", "srv1 - iDRAC9 - Login", "Apache ActiveMQ", "BIG-IP\u00ae- Redirect"} {
+		if fingerprintTitle(nil, title) == nil {
+			t.Errorf("title %q not identified", title)
+		}
+	}
+}
+
+func TestMiniServNamesNeitherWebminNorUsermin(t *testing.T) {
+	si := FingerprintBanner("Server: MiniServ/1.820")
+	if si == nil || si.Product != "MiniServ" || len(si.CPEs) != 0 {
+		t.Fatalf("got %+v, want MiniServ with no CPE", si)
+	}
+}
+
+func TestIDRACTitleGeneration(t *testing.T) {
+	for title, cpe := range map[string]string{
+		"iDRAC7 - Login":        "cpe:/o:dell:idrac7_firmware",
+		"srv1 - iDRAC8 - Login": "cpe:/o:dell:idrac8_firmware",
+		"iDRAC9":                "cpe:/o:dell:idrac9_firmware",
+		"iDRAC":                 "",
+		"iDRAC6 - Login":        "",
+	} {
+		si := fingerprintTitle(nil, title)
+		if si == nil {
+			t.Errorf("title %q not identified", title)
+			continue
+		}
+		if got := strings.Join(si.CPEs, " "); got != cpe {
+			t.Errorf("title %q: CPE %q, want %q", title, got, cpe)
+		}
 	}
 }

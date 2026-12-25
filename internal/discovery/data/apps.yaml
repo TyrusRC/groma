@@ -337,13 +337,14 @@ apps:
     service: jupyter
     cpe: cpe:/a:jupyter:jupyter_server
     trigger:
-      ports: [8888]
-      identified: '(?i)jupyter'
+      header: Content-Security-Policy
+      header_regex: 'report-uri \S*/api/security/csp-report'
+      body: '(?i)<title>\s*Jupyter'
     requests:
       - path: /api
         extract: {from: json, key: version, regex: '^v?(?P<version>\d+\.\d+(?:\.\d+)*)'}
         confirm:
-          body: '^\s*\{\s*"version"'
+          body: '^\s*\{\s*"version"\s*:\s*"[^"]*"\s*\}\s*$'
 
   - name: neo4j
     product: Neo4j
@@ -393,7 +394,7 @@ apps:
       identified: '(?i)kafka'
     requests:
       - path: /
-        extract: {from: json, key: version, regex: '^v?(?P<version>\d+\.\d+(?:\.\d+)*)'}
+        extract: {from: json, key: version, regex: '^(?P<version>\d+\.\d+\.\d+)$'}
         confirm:
           json_keys: [kafka_cluster_id]
 
@@ -454,10 +455,9 @@ apps:
     service: ollama
     cpe: cpe:/a:ollama:ollama
     trigger:
-      ports: [11434]
-      identified: '(?i)ollama'
+      body: '^Ollama is running'
     requests:
       - path: /api/version
         extract: {from: json, key: version, regex: '^v?(?P<version>\d+\.\d+(?:\.\d+)*)'}
         confirm:
-          body: '^\s*\{\s*"version"'
+          body: '^\s*\{\s*"version"\s*:\s*"[^"]*"\s*\}\s*$'

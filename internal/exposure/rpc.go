@@ -138,7 +138,10 @@ func PortmapDump(ctx context.Context, host string, port int) ([]Mapping, error) 
 		return nil, err
 	}
 	var out []Mapping
-	for x.uint32() == 1 && len(out) < maxRPCList {
+	for x.uint32() == 1 {
+		if len(out) == maxRPCList {
+			return out, inconclusive("more than %d registrations", maxRPCList)
+		}
 		out = append(out, Mapping{x.uint32(), x.uint32(), x.uint32(), x.uint32()})
 	}
 	if x.bad {
@@ -170,9 +173,15 @@ func MountExports(ctx context.Context, host string, port int, version uint32) ([
 		return nil, err
 	}
 	var out []Export
-	for x.uint32() == 1 && len(out) < maxRPCList {
+	for x.uint32() == 1 {
+		if len(out) == maxRPCList {
+			return out, inconclusive("more than %d exports", maxRPCList)
+		}
 		e := Export{Dir: netutil.SanitizeText(x.opaque(maxRPCString), 200)}
-		for x.uint32() == 1 && len(e.Groups) < maxRPCList {
+		for x.uint32() == 1 {
+			if len(e.Groups) == maxRPCList {
+				return out, inconclusive("more than %d groups on one export", maxRPCList)
+			}
 			e.Groups = append(e.Groups, netutil.SanitizeText(x.opaque(maxRPCString), 128))
 		}
 		out = append(out, e)

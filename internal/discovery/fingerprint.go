@@ -47,11 +47,20 @@ type ServiceInfo struct {
 // plus any GROMA_SERVICES_FILE overlay) and returns the identified service
 // info, or nil if unrecognized. The first matching rule wins.
 func FingerprintBanner(banner string) *ServiceInfo {
+	return matchRules(banner, "")
+}
+
+// matchRules is FingerprintBanner over the rules whose name starts with
+// prefix.
+func matchRules(banner, prefix string) *ServiceInfo {
 	banner = strings.TrimSpace(banner)
 	if banner == "" {
 		return nil
 	}
 	for _, rule := range services().rules {
+		if !strings.HasPrefix(rule.name, prefix) {
+			continue
+		}
 		m := rule.re.FindStringSubmatch(banner)
 		if m == nil {
 			continue

@@ -579,7 +579,8 @@ func fingerprintTitle(header *ServiceInfo, title string) *ServiceInfo {
 	if title == "" || (header != nil && header.Version != "") {
 		return header
 	}
-	if si := FingerprintBanner("Title: " + netutil.SanitizeText(title, maxWebDetail)); si != nil {
+	// Only the title rules: page text must not be able to pose as a header.
+	if si := matchRules("Title: "+netutil.SanitizeText(title, maxWebDetail), "title-"); si != nil {
 		return si
 	}
 	return header

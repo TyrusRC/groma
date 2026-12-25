@@ -213,7 +213,7 @@ var appCases = []appCase{
 	{
 		sig: "jupyter", si: ServiceInfo{Product: "jupyter", Service: "http"},
 		routes: map[string]func(http.ResponseWriter){
-			"/":    htmlRoute(200, ""),
+			"/":    htmlRoute(200, "<title>Jupyter Server</title>"),
 			"/api": jsonRoute(200, `{"version":"2.12.0"}`),
 		},
 		product: "Jupyter Server", version: "2.12.0",
@@ -283,7 +283,7 @@ var appCases = []appCase{
 	{
 		sig: "ollama", si: ServiceInfo{Product: "ollama", Service: "http"},
 		routes: map[string]func(http.ResponseWriter){
-			"/":            htmlRoute(200, ""),
+			"/":            htmlRoute(200, "Ollama is running"),
 			"/api/version": jsonRoute(200, `{"version":"0.1.20"}`),
 		},
 		product: "Ollama", version: "0.1.20",
@@ -364,6 +364,16 @@ func TestProbeAppsLookalikesAreNotMisattributed(t *testing.T) {
 		banner string
 		routes map[string]func(http.ResponseWriter)
 	}{
+		{"a bare version API is not jupyter", ServiceInfo{Product: "jupyter", Service: "http"}, "", map[string]func(http.ResponseWriter){
+			"/api": jsonRoute(200, `{"version":"2.0.0"}`),
+		}},
+		{"a titled app with a richer version API is not jupyter", generic, "", map[string]func(http.ResponseWriter){
+			"/":    htmlRoute(200, "<title>Jupyter</title>"),
+			"/api": jsonRoute(200, `{"version":"2.0.0","name":"x"}`),
+		}},
+		{"a bare version API is not ollama", ServiceInfo{Product: "ollama", Service: "http"}, "", map[string]func(http.ResponseWriter){
+			"/api/version": jsonRoute(200, `{"version":"2.0.0"}`),
+		}},
 		{"forgejo is not gitea", generic, "", map[string]func(http.ResponseWriter){
 			"/":               htmlRoute(200, "<title>Gitea</title>"),
 			"/api/v1/version": jsonRoute(200, `{"version":"7.0.5+gitea-1.21.11"}`),
@@ -389,6 +399,33 @@ func TestProbeAppsLookalikesAreNotMisattributed(t *testing.T) {
 				t.Errorf("lookalike identified as %+v", got)
 			}
 		})
+	}
+}
+
+func TestProbeAppsJupyterByItsSecurityPolicy(t *testing.T) {
+	var hits int64
+	srv := appServer(t, map[string]func(http.ResponseWriter){
+		"/": func(w http.ResponseWriter) {
+			w.Header().Set("Content-Security-Policy", "frame-ancestors 'self'; report-uri /api/security/csp-report")
+		},
+		"/api": jsonRoute(200, `{"version":"2.12.0"}`),
+	}, &hits)
+	defer srv.Close()
+	got := runApp(t, srv, generic, "")[serverPort(t, srv)]
+	if got.Product != "Jupyter Server" || got.Version != "2.12.0" {
+		t.Errorf("got %+v", got)
+	}
+}
+
+func TestProbeAppsConfluentVersionIsNotApacheKafkas(t *testing.T) {
+	var hits int64
+	srv := appServer(t, map[string]func(http.ResponseWriter){
+		"/": jsonRoute(200, `{"version":"7.5.0-ccs","commit":"x","kafka_cluster_id":"y"}`),
+	}, &hits)
+	defer srv.Close()
+	got := runApp(t, srv, ServiceInfo{Product: "kafka", Service: "http"}, "")[serverPort(t, srv)]
+	if got.Product != "Apache Kafka" || got.Version != "" {
+		t.Errorf("got %+v, want Kafka Connect with no version", got)
 	}
 }
 

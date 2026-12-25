@@ -162,3 +162,24 @@ func TestExposureMetaIsComplete(t *testing.T) {
 		}
 	}
 }
+
+// A host whose time budget ran out must not look clean: every question that
+// was never asked is a gap.
+func TestExposureChecksRecordGapsOnExpiredContext(t *testing.T) {
+	defer func(safe bool) { scanSafe = safe }(scanSafe)
+	scanSafe = false
+
+	hd, _ := exposureHost(t)
+	ctx, cancel := context.WithCancel(withCoverage(context.Background(), &hd.coverage))
+	cancel()
+	checkExposures(ctx, "127.0.0.1", hd, nil)
+	gaps := map[string]bool{}
+	for _, g := range hd.coverage.list() {
+		gaps[g.Module] = true
+	}
+	for _, module := range []string{"rpcbind-dump", "mqtt-anonymous", "rsync-modules", "etcd-auth", "dns-recursion", "ntp-readvar"} {
+		if !gaps[module] {
+			t.Errorf("no coverage gap for %s: %v", module, gaps)
+		}
+	}
+}

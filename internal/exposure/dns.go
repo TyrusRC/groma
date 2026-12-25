@@ -115,6 +115,11 @@ func Recursion(ctx context.Context, host string, port int, network string) (bool
 	if err != nil {
 		return false, err
 	}
+	// A truncated datagram (response rate limiting) settles nothing: ask
+	// again over TCP.
+	if h.Truncated && network == "udp" {
+		return Recursion(ctx, host, port, "tcp")
+	}
 	switch {
 	case !h.RecursionAvailable || h.RCode == dnsmessage.RCodeRefused:
 		return false, nil
@@ -124,7 +129,7 @@ func Recursion(ctx context.Context, host string, port int, network string) (bool
 		return false, nil
 	}
 	answers, err := p.AllAnswers()
-	if err != nil && !h.Truncated {
+	if err != nil || (h.Truncated && len(answers) == 0) {
 		return false, inconclusive("malformed DNS answer")
 	}
 	return len(answers) > 0, nil

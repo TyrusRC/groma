@@ -768,12 +768,13 @@ rules:
     ports: [3690]
     rarity: 5
   # ---- Application and proxy Server headers ----------------------------------
-  - name: webmin
+  # Webmin and Usermin both send this header and number their releases
+  # separately, so it names neither and carries no CPE.
+  - name: miniserv
     service: http
-    product: Webmin
+    product: MiniServ
     regex: '(?i)Server:\s*MiniServ(?:/(?P<version>\d+(?:\.\d+)+))?'
-    cpe: cpe:/a:webmin:webmin
-    ports: [10000, 20000]
+    ports: [10000]
     rarity: 5
   - name: cups
     service: http
@@ -1034,14 +1035,14 @@ rules:
   - name: title-activemq
     service: http
     product: ActiveMQ
-    regex: '(?i)^Title:\s*Apache ActiveMQ\b'
+    regex: '(?i)^Title:\s*Apache ActiveMQ$'
     cpe: cpe:/a:apache:activemq
     ports: [8161]
     rarity: 5
   - name: title-phpmyadmin
     service: http
     product: phpMyAdmin
-    regex: '(?i)^Title:\s*phpMyAdmin\b'
+    regex: '(?i)^Title:\s*phpMyAdmin$'
     cpe: cpe:/a:phpmyadmin:phpmyadmin
     ports: [80, 443]
     rarity: 5
@@ -1055,14 +1056,14 @@ rules:
   - name: title-pgadmin
     service: http
     product: pgAdmin
-    regex: '(?i)^Title:\s*pgAdmin 4\b'
+    regex: '(?i)^Title:\s*pgAdmin 4$'
     cpe: cpe:/a:pgadmin:pgadmin_4
     ports: [80, 443]
     rarity: 5
   - name: title-zabbix
     service: http
     product: Zabbix
-    regex: '(?i)^Title:\s*(?:.*: )?Zabbix$'
+    regex: '(?i)^Title:\s*(?:[\w.-]+: )?Zabbix$'
     cpe: cpe:/a:zabbix:zabbix
     ports: [80, 443]
     rarity: 5
@@ -1083,7 +1084,7 @@ rules:
   - name: title-esxi
     service: http
     product: VMware ESXi
-    regex: '(?i)^Title:\s*.*VMware ESXi'
+    regex: '(?i)^Title:\s*(?:\S+ - )?VMware ESXi$'
     cpe: cpe:/o:vmware:esxi
     ports: [80, 443]
     rarity: 5
@@ -1132,14 +1133,14 @@ rules:
   - name: title-fortigate
     service: http
     product: FortiOS
-    regex: '(?i)^Title:\s*(?:FortiGate|FortiOS)\b'
+    regex: '(?i)^Title:\s*(?:FortiGate|FortiOS)(?: - [\w.-]+)?$'
     cpe: cpe:/o:fortinet:fortios
     ports: [80, 443]
     rarity: 5
   - name: title-globalprotect
     service: http
     product: PAN-OS GlobalProtect
-    regex: '(?i)^Title:\s*GlobalProtect Portal\b'
+    regex: '(?i)^Title:\s*GlobalProtect Portal$'
     cpe: cpe:/o:paloaltonetworks:pan-os
     ports: [80, 443]
     rarity: 5
@@ -1153,7 +1154,7 @@ rules:
   - name: title-opnsense
     service: http
     product: OPNsense
-    regex: '(?i)^Title:\s*(?:Login \| )?OPNsense\b'
+    regex: '(?i)^Title:\s*(?:Login \| )?OPNsense$'
     cpe: cpe:/a:opnsense:opnsense
     ports: [80, 443]
     rarity: 5
@@ -1167,28 +1168,48 @@ rules:
   - name: title-unifi
     service: http
     product: UniFi Network
-    regex: '(?i)^Title:\s*UniFi (?:Network|OS)\b'
+    regex: '(?i)^Title:\s*UniFi (?:Network|OS)$'
     cpe: cpe:/a:ui:unifi_network_application
     ports: [8443]
     rarity: 5
   - name: title-synology
     service: http
     product: Synology DSM
-    regex: '(?i)^Title:\s*.*Synology DiskStation'
+    regex: '(?i)^Title:\s*(?:[\w.-]+ - )?Synology DiskStation$'
     cpe: cpe:/a:synology:diskstation_manager
     ports: [5000, 5001]
+    rarity: 5
+  - name: title-idrac9
+    service: http
+    product: Dell iDRAC
+    regex: '(?i)^Title:\s*(?:[\w.-]+ - )?iDRAC9(?: - Log ?in)?$'
+    cpe: cpe:/o:dell:idrac9_firmware
+    ports: [80, 443]
+    rarity: 5
+  - name: title-idrac8
+    service: http
+    product: Dell iDRAC
+    regex: '(?i)^Title:\s*(?:[\w.-]+ - )?iDRAC8(?: - Log ?in)?$'
+    cpe: cpe:/o:dell:idrac8_firmware
+    ports: [80, 443]
+    rarity: 5
+  - name: title-idrac7
+    service: http
+    product: Dell iDRAC
+    regex: '(?i)^Title:\s*(?:[\w.-]+ - )?iDRAC7(?: - Log ?in)?$'
+    cpe: cpe:/o:dell:idrac7_firmware
+    ports: [80, 443]
     rarity: 5
   - name: title-idrac
     service: http
     product: Dell iDRAC
-    regex: '(?i)^Title:\s*.*\biDRAC\d?\b'
-    cpe: cpe:/o:dell:idrac9_firmware
+    regex: '(?i)^Title:\s*(?:[\w.-]+ - )?iDRAC\d?(?: - Log ?in)?$'
     ports: [80, 443]
     rarity: 5
   - name: title-ilo
     service: http
     product: HPE iLO
-    regex: '(?i)^Title:\s*iLO\b'
+    regex: '(?i)^Title:\s*iLO(?: \d)?(?: - [\w.-]+)?$'
     cpe: cpe:/o:hp:integrated_lights-out
     ports: [80, 443]
     rarity: 5
@@ -1202,21 +1223,21 @@ rules:
   - name: title-ivanti
     service: http
     product: Ivanti Connect Secure
-    regex: '(?i)^Title:\s*(?:Ivanti Connect Secure|Pulse Connect Secure)\b'
+    regex: '(?i)^Title:\s*(?:Ivanti|Pulse) Connect Secure$'
     cpe: cpe:/a:ivanti:connect_secure
     ports: [80, 443]
     rarity: 5
   - name: title-bigip
     service: http
     product: F5 BIG-IP
-    regex: '(?i)^Title:\s*BIG-IP\b'
+    regex: '(?i)^Title:\s*BIG-IP(?:\x{00AE})?\s*(?:- Redirect)?$'
     cpe: cpe:/h:f5:big-ip
     ports: [80, 443]
     rarity: 5
   - name: title-openvpn-as
     service: http
     product: OpenVPN Access Server
-    regex: '(?i)^Title:\s*OpenVPN Access Server\b'
+    regex: '(?i)^Title:\s*OpenVPN Access Server$'
     cpe: cpe:/a:openvpn:openvpn_access_server
     ports: [943]
     rarity: 5
@@ -1237,7 +1258,7 @@ rules:
   - name: title-spark
     service: http
     product: Apache Spark
-    regex: '(?i)^Title:\s*Spark (?:Master|Worker) at\b'
+    regex: '(?i)^Title:\s*Spark (?:Master|Worker) at \S+$'
     cpe: cpe:/a:apache:spark
     ports: [8080, 8081]
     rarity: 5

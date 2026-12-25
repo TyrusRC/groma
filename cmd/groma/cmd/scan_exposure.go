@@ -67,7 +67,9 @@ func checkExposures(ctx context.Context, host string, hd *hostDiscovery, checkLi
 
 	dnsTCPPort := 0
 	for _, r := range ports {
-		if !r.Open || ctx.Err() != nil {
+		// No early exit on an expired context: each question then fails to
+		// dial and is recorded as a gap, never skipped as if clean.
+		if !r.Open {
 			continue
 		}
 		port, service := r.Port, svc[r.Port]
@@ -95,7 +97,7 @@ func checkExposures(ctx context.Context, host string, hd *hostDiscovery, checkLi
 
 	out = append(out, checkDNS(ctx, host, hd, dnsTCPPort, udp["dns"])...)
 
-	if port := udp["ntp"]; port != 0 && ctx.Err() == nil {
+	if port := udp["ntp"]; port != 0 {
 		out = append(out, checkNTP(ctx, host, hd, port, checkList)...)
 	}
 	return out
@@ -189,7 +191,7 @@ func checkDNS(ctx context.Context, host string, hd *hostDiscovery, tcpPort, udpP
 	if port == 0 {
 		port, network = tcpPort, "tcp"
 	}
-	if port == 0 || ctx.Err() != nil {
+	if port == 0 {
 		return nil
 	}
 	open, err := exposure.Recursion(ctx, host, port, network)
@@ -206,7 +208,7 @@ func checkDNS(ctx context.Context, host string, hd *hostDiscovery, tcpPort, udpP
 		}
 		out = append(out, f)
 	}
-	if tcpPort == 0 || ctx.Err() != nil {
+	if tcpPort == 0 {
 		return out
 	}
 	var names []string
@@ -223,9 +225,6 @@ func checkDNS(ctx context.Context, host string, hd *hostDiscovery, tcpPort, udpP
 		if records > 0 {
 			out = append(out, exposureFinding("dns-zone-transfer", host, tcpPort, "tcp", "dns",
 				fmt.Sprintf("AXFR of %s answered with the zone's SOA (%d record(s) in the first message)", zone, records)))
-			break
-		}
-		if ctx.Err() != nil {
 			break
 		}
 	}

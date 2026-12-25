@@ -144,6 +144,31 @@ func TestRPCRefusalAndHostileReplies(t *testing.T) {
 }
 
 // dnsReply builds a response to query with the given header bits and answers.
+func TestRPCListsPastTheCapAreAGap(t *testing.T) {
+	ctx := context.Background()
+	list := func(n int, entry []byte) []byte {
+		var b []byte
+		for range n {
+			b = append(append(b, words(1)...), entry...)
+		}
+		return append(b, words(0)...)
+	}
+
+	dump, err := PortmapDump(ctx, lo, rpcServer(t, 0, list(maxRPCList+1, words(progMount, 3, 6, 701))))
+	if len(dump) != maxRPCList || !errors.Is(err, ErrInconclusive) {
+		t.Errorf("dump: %d entries, err=%v", len(dump), err)
+	}
+	export := append(xdrString("/srv"), words(0)...)
+	exports, err := MountExports(ctx, lo, rpcServer(t, 0, list(maxRPCList+1, export)), 3)
+	if len(exports) != maxRPCList || !errors.Is(err, ErrInconclusive) {
+		t.Errorf("exports: %d entries, err=%v", len(exports), err)
+	}
+	crowded := append(xdrString("/srv"), list(maxRPCList+1, xdrString("h"))...)
+	if _, err := MountExports(ctx, lo, rpcServer(t, 0, list(1, crowded)), 3); !errors.Is(err, ErrInconclusive) {
+		t.Errorf("groups: err=%v", err)
+	}
+}
+
 func dnsReply(query []byte, h dnsmessage.Header, answers ...dnsmessage.Resource) []byte {
 	var q dnsmessage.Message
 	if q.Unpack(query) != nil {
@@ -182,6 +207,10 @@ func TestRecursion(t *testing.T) {
 		if open != c.open || (err != nil) != c.gap {
 			t.Errorf("%s: open=%v err=%v", c.name, open, err)
 		}
+	}
+	slip := serveUDP(t, func(q []byte) []byte { return dnsReply(q, dnsmessage.Header{Truncated: true}) })
+	if open, err := Recursion(context.Background(), lo, slip, "udp"); open || err == nil {
+		t.Errorf("truncated with no TCP listener: open=%v err=%v, want a gap", open, err)
 	}
 	if _, err := Recursion(context.Background(), lo, serveUDP(t, func([]byte) []byte { return nil }), "udp"); err == nil {
 		t.Error("silence must be a coverage gap")
