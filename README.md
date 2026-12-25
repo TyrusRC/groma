@@ -15,11 +15,12 @@ Network vulnerability scanner. Discovers open ports, fingerprints services, chec
 - **Transport security** — TLS ports and services that upgrade in cleartext (SMTP, IMAP, POP3, FTP via STARTTLS / `AUTH TLS`; no credential, sender or recipient is sent; skipped under `--safe`) get certificate, protocol and cipher checks; SSH servers get key-exchange, host-key, cipher and MAC checks; RDP gets a negotiation-only check for whether Network Level Authentication is required (skipped under `--safe`).
 - **SMB** — an unauthenticated SMB2/SMB1 negotiate on 445 reports the dialect, `smb-signing-not-required` and `smb1-enabled`.
 - **UDP** — protocol-specific probes for DNS, NTP, SNMP, TFTP, NetBIOS, IPMI/RMCP, OpenVPN, SSDP, SIP, mDNS and memcached ; a port is reported only on a valid, protocol-correct reply (an echo of the probe is rejected), never a blind UDP sweep.
-- **CVE matching** — built-in YAML checks plus live NVD lookup with CPE matching and on-disk caching. Fewer false positives: a CVE is never emitted without a concrete version, duplicates across sources are collapsed, and version-based matches on distro-packaged hosts are flagged *unproven* (distros backport fixes) — a credentialed audit (`--auth`) confirms against real package versions.
+- **CVE matching** — built-in YAML checks plus live NVD lookup with CPE matching and on-disk caching. Fewer false positives: a CVE is never emitted without a concrete version, duplicates across sources are collapsed, and version-based matches on distro-packaged hosts are flagged *unproven* (distros backport fixes). A credentialed audit (`--auth`) reads the exact installed versions, but does not settle those matches either (see [Credentialed audits](#credentialed-audits---auth)).
 - **Default credentials** — wire protocols and common HTTP services, vendor defaults only ([SecLists](https://github.com/danielmiessler/SecLists)). Each check first tries a random credential as a negative control and reports nothing if the service accepts it (catch-all web apps, honeypots, accept-anything servers); HTTP checks do not follow redirects. A service that answers with no credential at all is reported as its own finding (`redis-no-auth`, `mongodb-no-auth`, `memcached-no-auth`, `elasticsearch-no-auth`; critical, CWE-306): for Redis that is an unauthenticated `PING` answered `+PONG` (or `INFO` answered), and the evidence is the `redis_version` line only. Only `PING`, `INFO server` and `AUTH` are ever sent to Redis.
 - **Network devices (SNMP)** — when the default-credential check finds an SNMP community, or you supply communities in `GROMA_SNMP_COMMUNITY` (comma-separated, at most 3; also tried on udp/161 when discovery saw no agent), one read-only SNMPv2c GetRequest (plus one retry) reads `sysDescr`, `sysObjectID`, `sysName` and `sysUpTime` — no SET, no walk. Signatures in `internal/devices/data/signatures.yaml` identify Cisco IOS / IOS XE / NX-OS, Junos, MikroTik, HPE ProCurve, APC, Windows, Linux and ~30 vendors by enterprise OID; the result is an informational `snmp-device-identified` finding (community masked to first character and length), and a version-bearing CPE identity feeds the check engine and NVD. Cisco train-notation versions (`15.2(4)M`) are matched by bundled checks only; NVD is skipped for them.
 - **Credentialed audit** — SSH in and match installed `dpkg`/`rpm` versions through the same CVE engine.
 - **Windows credentialed audit** — WinRM (NTLM; HTTPS by default, or NTLM-sealed HTTP) inventories the OS build and installed products and matches them through the same check engine. It runs on hosts an `--auth` profile with a `winrm` section matches, when the transport's port (5986 or 5985) is open. Verified against fixed-script parsing and an unreachable endpoint; not yet exercised against a live Windows host.
+- **Host inventory** — `groma inventory` logs in to approved Linux hosts with an SSH key and writes their package lists as JSON, for a system that matches vendor advisories (see [Host inventory](#host-inventory-groma-inventory)).
 - **Compliance** — Tenable `.audit` CIS/DISA-STIG policies over SSH.
 - **Triage** — optional, **off by default**: `GROMA_HARUSPEX=1` (or `GROMA_HARUSPEX_URL`, or the hidden `--haruspex`) sends findings to a [Haruspex](https://github.com/TyrusRC/haruspex) decision server for confidence scoring, fail-open. Nothing is sent to it unless you opt in.
 - **Exploit intelligence** — CVE findings are enriched with the [CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) catalog (known exploited in the wild, with CISA's due date) and [FIRST EPSS](https://www.first.org/epss/) (probability of exploitation in the next 30 days). Reports rank KEV first, then severity, then EPSS. Severity is never changed: a KEV finding rated below high gets a remediation note instead. On by default; data is cached for 24h under `~/.cache/groma/intel`, fetched over HTTPS only, and fail-open — an outage prints a warning and never drops a finding or marks the scan incomplete. `--offline` uses only the cache (any age).
@@ -257,9 +258,11 @@ skipped, and `--safe` is part of the resume signature.
 
 A credentialed audit logs in and matches the real installed package
 versions (SSH: `dpkg`/`rpm`/`apk`/`pacman`; WinRM: the Windows uninstall
-registry) through the same check engine, which confirms or clears the
-version-based *unproven* findings. Credentials are bound to hosts by a
-profile file:
+registry) through the same check engine and its built-in checks. It does not
+confirm or clear the version-based *unproven* findings of the network scan:
+the Debian and Ubuntu tracker lookup skips package inventories, so a match on
+a distribution package against an upstream version range stays *unproven*.
+Credentials are bound to hosts by a profile file:
 
 ```yaml
 # groma-auth.yaml  (chmod 600: groma refuses a file group or others can read)
@@ -311,6 +314,41 @@ Rules, enforced when the file is loaded, before anything is sent:
 Without `--auth`, `GROMA_SSH_*` / `GROMA_WINRM_*` credentials in the
 environment are used only when the scan has exactly one target host; for a
 multi-host scan groma ignores them and says so.
+
+### Host inventory (`groma inventory`)
+
+```sh
+groma inventory --hosts-file hosts.txt --key-file audit_key \
+  --known-hosts known_hosts --user limes-audit -o inventory.json
+```
+
+It logs in to each listed Linux host over SSH (port 22), runs one fixed read-only
+script and writes the OS release, running kernel, reboot flag and every
+installed `dpkg`, `rpm` or `apk` package. No port scan, no CVE matching. The
+format is described in [docs/inventory-format.md](docs/inventory-format.md).
+
+- `--hosts-file` holds one exact IP address per line (`#` starts a comment, at
+  most 1024 hosts). Names, ranges and ports are errors.
+- `--key-file` must be mode 0600 or stricter and have no passphrase. No
+  password, ssh-agent or environment variable is used.
+- `--known-hosts` must pin each host's own key. An unknown, changed or revoked
+  key is refused before authentication, and no switch turns that off. Host CAs
+  (`@cert-authority`) are not supported.
+- Hosts are visited one at a time, with one login attempt each. After 3 hosts in
+  a row refuse the key, the rest are skipped.
+- The script gets 60 seconds and 8 MiB of output. Anything cut off, failed or
+  malformed is reported as `incomplete`, never as a clean host.
+- The exit code is 0 when the report was written, even if hosts failed: read
+  each host's `status`. A new output file is created with mode 0600.
+
+The account needs no root and no sudo. To let the key do nothing else, install
+the script ([inventory/groma-inventory.sh](inventory/groma-inventory.sh), or
+`groma inventory --print-script`) on the host, root-owned and mode 0755, and
+force it in `authorized_keys`:
+
+```
+from="<worker ip>",restrict,command="/usr/local/libexec/groma-inventory" ssh-ed25519 AAAA...
+```
 
 ### Environment variables
 
@@ -702,7 +740,7 @@ internal/
   devices/              SNMP device signatures (sysDescr / sysObjectID → vendor, product, version, CPE)
   nvd/                  NVD API client with CPE 2.2→2.3 conversion + caching, client-side CVE classifier
   distro/               Debian and Ubuntu tracker verdicts for banner-identified distro packages
-  audit/                SSH/WinRM credentialed audits
+  audit/                SSH/WinRM credentialed audits, host inventory collector
   authprofile/          --auth credential profile file (scopes, env-var secret references)
   plan/                 the autopilot: scan plan from context
   compliance/           .audit CIS/DISA-STIG parser + evaluator
@@ -711,6 +749,7 @@ internal/
   reporting/            text / JSON / SARIF / CSV / HTML / CycloneDX output, report diff
   sysnet/               ulimit-aware concurrency
 checks/examples/        example CVE YAML checks
+inventory/              the script `groma inventory` runs on hosts
 ```
 
 ## License
