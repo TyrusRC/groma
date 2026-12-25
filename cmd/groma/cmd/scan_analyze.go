@@ -107,6 +107,9 @@ var weaknessMeta = map[string]struct {
 	"smb1-enabled":               {core.SeverityMedium, "SMBv1 protocol enabled", "CWE-327", "Disable SMB1: on Windows run 'Set-SmbServerConfiguration -EnableSMB1Protocol $false' (and remove the SMB1 feature); on Samba set 'server min protocol = SMB2_02'."},
 	"tls-weak-protocol":          {core.SeverityMedium, "Deprecated TLS protocol supported", "CWE-326", "Disable TLS 1.0 and 1.1; require TLS 1.2 or newer."},
 	"ssh-weak-kex":               {core.SeverityMedium, "Weak SSH key exchange offered", "CWE-326", "Disable SHA-1 and 1024-bit-group key exchanges; prefer curve25519-sha256."},
+	"ssh-weak-hostkey":           {core.SeverityLow, "Weak SSH host-key algorithm offered", "CWE-327", "Remove ssh-dss and SHA-1 ssh-rsa from HostKeyAlgorithms; use ed25519 or rsa-sha2-*."},
+	"rdp-nla-not-required":       {core.SeverityMedium, "RDP Network Level Authentication not required", "CWE-306", "Require Network Level Authentication for Remote Desktop connections."},
+	"rdp-standard-security":      {core.SeverityMedium, "Legacy RDP security layer accepted", "CWE-327", "Set the RDP security layer to TLS and require Network Level Authentication."},
 	"ssh-weak-cipher":            {core.SeverityMedium, "Weak SSH cipher offered", "CWE-327", "Disable arcfour, CBC-mode and 3DES ciphers; prefer AES-GCM or chacha20-poly1305."},
 	"ssh-weak-mac":               {core.SeverityLow, "Weak SSH MAC offered", "CWE-328", "Disable MD5-based and 96-bit MACs; prefer the hmac-sha2-*-etm algorithms."},
 	snmpDeviceFindingID:          {core.SeverityInfo, "Network device identified via SNMP", "", "Restrict SNMP to management networks, prefer SNMPv3 with authPriv, and replace default or guessable community strings."},
@@ -156,6 +159,7 @@ func checkHygiene(ctx context.Context, host string, hd *hostDiscovery) core.Find
 	for _, r := range probeable(hd.portResults) {
 		// Only ports that may speak implicit TLS: a server that sent a
 		// cleartext greeting first cannot be an implicit-TLS listener.
+		implicitTLS := false
 		if scanTLSCheck && discovery.MaySpeakImplicitTLS(r) {
 			tctx, tracker := discovery.TrackDials(ctx)
 			ws, err := discovery.InspectTLS(tctx, host, r.Port, hygieneTimeout, hd.tlsPorts[r.Port])
@@ -167,7 +171,33 @@ func checkHygiene(ctx context.Context, host string, hd *hostDiscovery) core.Find
 			if len(ws) == 0 && !hd.tlsPorts[r.Port] {
 				err = nil
 			}
+			implicitTLS = len(ws) > 0 || hd.tlsPorts[r.Port]
 			recordInconclusive(ctx, tracker, host, r.Port, svcByPort[r.Port], "tls-inspection", err)
+		}
+		// A service that greeted in cleartext may still upgrade to TLS. So
+		// may an identified one whose greeting came too late for the sweep.
+		// The upgrade sends protocol commands, so never under --safe.
+		proto := discovery.STARTTLSProtocol(svcByPort[r.Port], r.Port)
+		lateGreeting := !implicitTLS && discovery.STARTTLSProtocol(svcByPort[r.Port], 0) != ""
+		if scanTLSCheck && !scanSafe && proto != "" && (!discovery.MaySpeakImplicitTLS(r) || lateGreeting) {
+			tctx, tracker := discovery.TrackDials(ctx)
+			ws, err := discovery.InspectSTARTTLS(tctx, host, r.Port, proto, hygieneTimeout)
+			for _, w := range ws {
+				out = append(out, weaknessFinding(host, svcByPort[r.Port], w))
+			}
+			recordInconclusive(ctx, tracker, host, r.Port, svcByPort[r.Port], "tls-inspection", err)
+		}
+		// Client-first, so never under --safe.
+		if scanTLSCheck && !scanSafe && (svcByPort[r.Port] == "rdp" || r.Port == 3389) {
+			tctx, tracker := discovery.TrackDials(ctx)
+			ws, err := discovery.InspectRDP(tctx, host, r.Port, hygieneTimeout)
+			for _, w := range ws {
+				out = append(out, weaknessFinding(host, "rdp", w))
+			}
+			// A port that is not known to be RDP has nothing left undone.
+			if svcByPort[r.Port] == "rdp" {
+				recordInconclusive(ctx, tracker, host, r.Port, "rdp", "rdp-inspection", err)
+			}
 		}
 		if scanSSHAlgos && looksSSH(r.Port, svcByPort[r.Port], r.Banner) {
 			tctx, tracker := discovery.TrackDials(ctx)

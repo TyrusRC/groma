@@ -257,6 +257,10 @@ func weakSSHAlgorithms(port int, a *SSHAlgos) []Weakness {
 		w = append(w, Weakness{Port: port, Code: "ssh-weak-kex",
 			Detail: "deprecated key-exchange offered: " + strings.Join(bad, ", ")})
 	}
+	if bad := filter(a.HostKey, isWeakHostKey); len(bad) > 0 {
+		w = append(w, Weakness{Port: port, Code: "ssh-weak-hostkey",
+			Detail: "weak host-key algorithm offered: " + strings.Join(bad, ", ")})
+	}
 	if bad := filter(a.Ciphers, isWeakCipher); len(bad) > 0 {
 		w = append(w, Weakness{Port: port, Code: "ssh-weak-cipher",
 			Detail: "weak cipher offered: " + strings.Join(bad, ", ")})
@@ -284,6 +288,13 @@ func isWeakKex(name string) bool {
 	return strings.HasSuffix(name, "sha1") ||
 		strings.Contains(name, "group1-") ||
 		strings.HasPrefix(name, "rsa1024-")
+}
+
+// isWeakHostKey flags DSA and SHA-1 RSA signatures (ssh-rsa; an RSA key
+// signed as rsa-sha2-* is fine), with their certificate forms.
+func isWeakHostKey(name string) bool {
+	name = strings.TrimSuffix(name, "-cert-v01@openssh.com")
+	return name == "ssh-dss" || name == "ssh-rsa"
 }
 
 // isWeakCipher flags arcfour, single-DES, CAST, Blowfish, 3DES, and all

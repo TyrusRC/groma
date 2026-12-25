@@ -51,13 +51,20 @@ type Weakness struct {
 // Tool limits, not clean results: SSLv3, export and NULL suites are not
 // probed because Go's TLS stack cannot negotiate them at all.
 func InspectTLS(ctx context.Context, host string, port int, timeout time.Duration, known bool) ([]Weakness, error) {
-	addr := net.JoinHostPort(host, strconv.Itoa(port))
-	p := &tlsProber{ctx: ctx, addr: addr, host: host, timeout: timeout}
+	return inspectTLSWith(ctx, &tlsProber{ctx: ctx, host: host, timeout: timeout}, port, known)
+}
 
-	state, err := tlsHandshake(ctx, addr, host, tls.VersionTLS10, 0, nil, timeout)
+// inspectTLSWith runs the inspection with p, whose start func (if any) upgrades
+// each connection to the point where a ClientHello is expected.
+func inspectTLSWith(ctx context.Context, p *tlsProber, port int, known bool) ([]Weakness, error) {
+	host, timeout := p.host, p.timeout
+	p.addr = net.JoinHostPort(host, strconv.Itoa(port))
+	addr := p.addr
+
+	state, err := p.handshake(tls.VersionTLS10, 0, nil)
 	if known && isTLSCutOff(err) {
 		if werr := sleepUntil(ctx, time.Now().Add(tlsRetryWait)); werr == nil {
-			state, err = tlsHandshake(ctx, addr, host, tls.VersionTLS10, 0, nil, timeout)
+			state, err = p.handshake(tls.VersionTLS10, 0, nil)
 		}
 	}
 	if err != nil || len(state.PeerCertificates) == 0 {
@@ -68,7 +75,11 @@ func InspectTLS(ctx context.Context, host string, port int, timeout time.Duratio
 	}
 	leaf := state.PeerCertificates[0]
 
-	weaknesses := []Weakness{tlsInfo(port, state, negotiatedALPN(ctx, addr, host, timeout))}
+	alpn := ""
+	if p.start == nil {
+		alpn = negotiatedALPN(ctx, addr, host, timeout)
+	}
+	weaknesses := []Weakness{tlsInfo(port, state, alpn)}
 	weaknesses = append(weaknesses, evaluateCert(port, leaf, time.Now())...)
 	if w, ok := hostnameMismatch(port, host, leaf); ok {
 		weaknesses = append(weaknesses, w)
@@ -115,15 +126,16 @@ type tlsProber struct {
 	ctx        context.Context
 	addr, host string
 	timeout    time.Duration
-	closed     error // the server closed the connection, twice
-	err        error // timed out or unreachable: inconclusive
+	start      func(net.Conn) error // nil for implicit TLS
+	closed     error                // the server closed the connection, twice
+	err        error                // timed out or unreachable: inconclusive
 }
 
 // try reports whether the server completes a handshake bounded by [min,max]
 // with suites. One that is cut off is tried once more.
 func (p *tlsProber) try(min, max uint16, suites []uint16) (tls.ConnectionState, bool) {
 	for attempt := 0; ; attempt++ {
-		state, err := tlsHandshake(p.ctx, p.addr, p.host, min, max, suites, p.timeout)
+		state, err := p.handshake(min, max, suites)
 		if err == nil {
 			return state, true
 		}
@@ -148,7 +160,7 @@ func (p *tlsProber) try(min, max uint16, suites []uint16) (tls.ConnectionState, 
 // happened twice and an ordinary handshake still works right after.
 func (p *tlsProber) verdict() error {
 	if p.err == nil && p.closed != nil {
-		if _, err := tlsHandshake(p.ctx, p.addr, p.host, tls.VersionTLS10, 0, nil, p.timeout); err != nil {
+		if _, err := p.handshake(tls.VersionTLS10, 0, nil); err != nil {
 			return p.closed
 		}
 	}
@@ -422,16 +434,23 @@ var (
 // isTLSCutOff reports a handshake that failed without an answer.
 func isTLSCutOff(err error) bool { return err != nil && !errors.Is(err, errTLSRefused) }
 
-// tlsHandshake dials addr and attempts a TLS handshake bounded by [min,max]
+// handshake dials and attempts a TLS handshake bounded by [min,max]
 // (max == 0 means the library default), offering suites (nil = every
 // suite). The error wraps errTLSRefused when the server answered and
 // errTLSClosed when it hung up; anything else is a timeout or dial failure.
-func tlsHandshake(ctx context.Context, addr, host string, min, max uint16, suites []uint16, timeout time.Duration) (tls.ConnectionState, error) {
+func (p *tlsProber) handshake(min, max uint16, suites []uint16) (tls.ConnectionState, error) {
+	ctx, addr, host, timeout := p.ctx, p.addr, p.host, p.timeout
 	conn, err := DialTCP(ctx, addr, timeout)
 	if err != nil {
 		return tls.ConnectionState{}, err
 	}
 	defer conn.Close()
+	if p.start != nil {
+		_ = conn.SetDeadline(time.Now().Add(timeout))
+		if err := p.start(conn); err != nil {
+			return tls.ConnectionState{}, err
+		}
+	}
 
 	cfg := inspectionTLSConfig(host, min, max)
 	if suites != nil {
